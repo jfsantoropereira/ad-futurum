@@ -1,0 +1,92 @@
+/* The economy on Mars. Same rules as ui/style.css: one face, one size,
+   hairlines, the four colour variables, no backgrounds on the world. */
+.econ { position: absolute; inset: 0; pointer-events: none; }
+.econ[hidden], .econ [hidden] { display: none !important; }
+
+/* the balance line: under the crumb, one line, a 40 px target */
+.econ-line { position: absolute; top: calc(var(--pad-t) + 34px); left: calc(var(--pad) - 6px); max-width: calc(100% - 2 * var(--pad) + 12px);
+  pointer-events: auto; appearance: none; background: none; border: 0; min-height: 40px; padding: 0 6px; cursor: pointer;
+  display: flex; align-items: center; gap: 7px; white-space: nowrap; overflow: hidden; color: var(--ink); }
+.econ-line i { font-style: normal; color: var(--dim); }
+.econ-line b { font-weight: 500; }
+.econ-line .go { color: var(--dim); margin-left: 2px; }
+.econ-line:empty { display: none; }
+
+/* the card: what a tap landed on, under the line, never over the middle of the frame */
+.econ-card { position: absolute; top: calc(var(--pad-t) + 78px); left: var(--pad); width: min(340px, calc(100% - 2 * var(--pad)));
+  display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+.econ-card:empty { display: none; }
+.econ-card > * { pointer-events: auto; }
+.econ-head { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding-top: 2px; }
+.econ-head b { font-weight: 500; }
+.econ-head span { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.econ-x { margin-left: auto; min-height: 32px; }
+.econ-kv { display: flex; gap: 6px 10px; flex-wrap: wrap; align-items: baseline; }
+.econ-kv i { font-style: normal; color: var(--dim); }
+.econ-kv b { font-weight: 500; }
+
+/* hairline tables */
+.econ-t { width: 100%; border-collapse: collapse; }
+.econ-t th { font-weight: 400; color: var(--dim); text-align: left; padding: 0 6px 2px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.econ-t td { padding: 3px 6px 3px 0; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 8.5em; }
+.econ-t .n { text-align: right; }
+.econ-t th:last-child, .econ-t td:last-child { padding-right: 0; }
+.econ-t tr.tap { cursor: pointer; }
+.econ-t tr.tap td { height: 26px; }
+.econ-t tr.mark td { color: var(--accent); }
+.econ-t tr.more td { max-width: none; white-space: normal; padding: 4px 0 8px; }
+.econ-label { display: flex; justify-content: space-between; gap: 10px; color: var(--dim); margin-top: 14px; }
+.econ-label:first-child { margin-top: 0; }
+.econ-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.econ-act { display: inline-flex; gap: 8px; align-items: center; }
+.econ-note:empty { display: none; }
+.econ-card .econ-acts .btn { min-height: 40px; padding: 0 10px; }
+
+/* the sheet: ledger and market, over the dimmed world, only when opened */
+body.econ-open #gl { opacity: 0.18; transition: opacity .25s; }
+body.econ-open .hud .bl, body.econ-open .hud .br, body.econ-open .hud .hint { visibility: hidden; }
+body.econ-open .econ-line, body.econ-open .econ-card { visibility: hidden; }
+body.econ-open .hud, .econ-sheet { --ink: #f4efe6; --dim: rgba(244, 239, 230, 0.6); --line: rgba(244, 239, 230, 0.28); color: var(--ink); }
+.econ-sheet { position: absolute; inset: calc(var(--pad-t) + 34px) 0 0 0; display: flex; flex-direction: column; pointer-events: auto; }
+.econ-tabs { display: flex; align-items: center; gap: 4px; padding: 0 calc(var(--pad) - 6px); border-bottom: 1px solid var(--line); }
+.econ-tabs .btn.on { color: var(--ink); }
+.econ-tabs .econ-site { margin-left: auto; color: var(--dim); padding-right: 4px; }
+.econ-body { flex: 1; overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  padding: 12px var(--pad) calc(var(--pad-b) + 24px); }
+.econ-form { margin-top: 6px; }
+.econ-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; margin-bottom: 8px; }
+.econ-fields .field { min-width: 0; text-transform: none; }
+.econ-fields .field::placeholder { text-transform: uppercase; }
+.econ-select { font: inherit; letter-spacing: inherit; appearance: none; -webkit-appearance: none; color: var(--ink); cursor: pointer; text-transform: uppercase; }
+.econ-select option { background: #0b0d14; color: #f4efe6; }
+.econ-t tr.more .field { width: 6em; height: 40px; }
+.econ-t tr.more .econ-select { width: 10em; }
+.econ-sheet .field { user-select: text; -webkit-user-select: text; color-scheme: dark; }
+/* on the way down from orbit and between scenes, nothing of it shows */
+#ui:has(.hud.crossing) .econ { visibility: hidden; }
+/* a list inside the card (what a fabricator can build): it scrolls, the world stays */
+.econ-scroll { max-height: 40vh; overflow-y: auto; touch-action: pan-y; overscroll-behavior: contain; pointer-events: auto; }
+/* a narrow phone (360 px) and large figures (TJ): the line keeps to one line by closing up, never by cutting */
+/* (index.js sets .tight when the line would not fit as it is) */
+.econ-line.tight { gap: 3px; letter-spacing: 0; padding-right: 0; }
+.econ-line.tight .num { letter-spacing: 0; }
+.econ-line.tight .go { display: none; }
+/* in the sheet the ink is always light (the world behind is dimmed): a primary button is outlined, never filled, by day too */
+.econ-sheet .btn.primary, .theme-light .econ-sheet .btn.primary { background: none; border-color: var(--accent); color: var(--accent); }
+/* Readable over anything the world puts behind it (a hull, a bank, bright ground, a shadow, by day and by night):
+   a thin halo in the opposite tone round each letter of the line and the card, and nothing behind the words. */
+/* (The dim ink is made solid here: a see-through letter takes the colour of a dark hull under it, halo or not.) */
+.econ-line, .econ-card { --halo: rgba(11, 13, 20, 0.9); --dim: #aaa49b; text-shadow: 0 0 1px var(--halo), 0 0 1px var(--halo), 0 0 3px var(--halo), 0 0 3px var(--halo), 0 0 6px var(--halo); }
+.theme-light .econ-line, .theme-light .econ-card { --halo: rgba(250, 244, 234, 0.95); --dim: #55514b; }
+.econ-card .btn, .econ-card .econ-t th, .econ-card .econ-t td, .econ-card .econ-head { box-shadow: 0 1px 2px -1px var(--halo); }
+.econ-card .btn { box-shadow: 0 0 3px var(--halo), inset 0 0 3px var(--halo); }
+.theme-light .econ-card .btn.primary { text-shadow: none; }
+/* ... and, behind the words only, the lightest wash of the same tone: a black hull by day under dark ink. */
+.econ-line, .econ-card { --wash: rgba(11, 13, 20, 0.42); }
+.theme-light .econ-line, .theme-light .econ-card { --wash: rgba(250, 244, 234, 0.55); }
+.econ-line :is(b, i, span), .econ-card :is(.econ-head, .econ-kv) > :is(b, i, span), .econ-card :is(th, td) > span, .econ-card .econ-label > span {
+  background: var(--wash); box-shadow: 0 0 3px 1px var(--wash); }
+.econ-card .btn:not(.primary) { background: var(--wash); }
+.econ-note-line { margin: 2px 0 6px; white-space: normal; }
+.econ-line .owed { color: var(--accent); }
+.econ-note-line.mark { color: var(--accent); }

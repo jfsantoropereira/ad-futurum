@@ -1,0 +1,32 @@
+/* Mars Factory DOM. Only what the HUD cannot do: the list of designs, the
+   envelope and site switches, warning labels, the numbers beside the
+   pallets and the paste box. */
+.fx-col { position: absolute; top: calc(var(--pad-t) + 30px); left: calc(var(--pad) - 6px); display: flex; flex-direction: column; width: min(48vw, 250px); }
+.fx-col[hidden], .fx-col [hidden], .fx-float[hidden], .fx-tag[hidden] { display: none !important; }
+.fx-switch { display: flex; }
+.fx-switch .btn { color: var(--dim); }
+.fx-switch .btn.on { color: var(--ink); }
+.fx-names { pointer-events: auto; overflow-y: auto; max-height: max(80px, min(200px, calc(100dvh - 280px))); scrollbar-width: none; touch-action: pan-y; margin-top: 2px; }
+.fx-names::-webkit-scrollbar { display: none; }
+.fx-name.btn { display: block; width: 100%; text-align: left; border: 0; border-left: 1px solid transparent; padding: 0 6px 0 10px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fx-name.btn.on { color: var(--ink); border-left-color: var(--ink); }
+.fx-name.btn.new { color: var(--accent); border-left-color: var(--accent); }
+.fx-name.btn.add, .fx-name.btn.del { border-left-color: transparent; margin-top: 4px; }
+.fx-name.btn.del + .fx-name.btn.add { margin-top: 0; }
+
+.fx-float { position: absolute; }
+.fx-env { top: calc(var(--pad-t) + 29px); right: calc(var(--pad) - 6px); }
+.layer.fx-off { opacity: 0; }
+.fx-warn { left: var(--pad); display: flex; flex-direction: column; gap: 2px; color: var(--dim); }
+
+.fx-tag { position: absolute; left: 0; top: 0; color: var(--dim); white-space: pre; line-height: 16px; will-change: transform; }
+.fx-tag.on { color: var(--ink); }
+.fx-tag.bad { color: var(--accent); }
+
+/* the paste box ends in a hairline; the model is framed below it, never under it */
+.fx-paste { left: var(--pad); right: var(--pad); top: calc(var(--pad-t) + 44px); max-width: 560px; display: flex; flex-direction: column; border-bottom: 1px solid var(--line); }
+.fx-paste textarea { pointer-events: auto; user-select: text; -webkit-user-select: text; touch-action: pan-y; resize: none; height: min(30vh, 260px); background: none; color: var(--ink); border: 1px solid var(--line); border-bottom: 0; border-radius: 0; outline: none; padding: 10px; font: 400 11px/1.5 var(--font); text-transform: none; letter-spacing: 0.02em; }
+.fx-paste textarea:focus { border-color: var(--ink); }
+.fx-paste .err { height: 32px; line-height: 32px; padding: 0 10px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); color: var(--dim); white-space: nowrap; overflow: hidden; }
+.fx-paste.bad .err { color: var(--accent); }
+@media (pointer: fine) { .fx-name.btn { min-height: 30px; } .fx-names { max-height: max(60px, min(300px, calc(100dvh - 280px))); } }

@@ -1,0 +1,170 @@
+[
+ {
+  "out": "korolev-wide-1640-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1500,
+   "tz": -800,
+   "yaw": 130,
+   "pitch": 14,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-base-1640-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1610,
+   "tz": -650,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 700
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-ground-1640-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1480,
+   "tz": -900,
+   "yaw": 150,
+   "pitch": 8,
+   "dist": 8
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-cliff-1640-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1130,
+   "tz": -260,
+   "yaw": 200,
+   "pitch": 6,
+   "dist": 300
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-scarp-near-1640-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1300,
+   "tz": -1010,
+   "yaw": 150,
+   "pitch": 5,
+   "dist": 110
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-wide-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1500,
+   "tz": -800,
+   "yaw": 130,
+   "pitch": 14,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-base-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1610,
+   "tz": -650,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 700
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-ground-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1480,
+   "tz": -900,
+   "yaw": 150,
+   "pitch": 8,
+   "dist": 8
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-cliff-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1130,
+   "tz": -260,
+   "yaw": 200,
+   "pitch": 6,
+   "dist": 300
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-scarp-near-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1300,
+   "tz": -1010,
+   "yaw": 150,
+   "pitch": 5,
+   "dist": 110
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-scarp-far-noon-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1250,
+   "tz": -950,
+   "yaw": 150,
+   "pitch": 8,
+   "dist": 650
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "korolev-night-phone.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 23.5,
+  "orbit": {
+   "tx": -4,
+   "tz": -8,
+   "yaw": 104,
+   "pitch": 9,
+   "dist": 225
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ }
+]

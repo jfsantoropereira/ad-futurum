@@ -1,0 +1,313 @@
+{
+  "label": "old",
+  "when": "2026-11-27T18:03:20.713Z",
+  "viewport": "390x844 touch, software GL",
+  "bodies": {
+    "earth": {
+      "open": {
+        "radii": 5.843,
+        "limbPx": 169,
+        "drag": {
+          "fingerPx": 136,
+          "duringPx": 48.63,
+          "heldPx": 58.61,
+          "coastPx": 0.04,
+          "turnDeg": 61.749,
+          "turnGain": 1.59
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 2.288,
+          "gain": 2.04,
+          "pictureRatio": 2.24,
+          "midDuringPx": 47.31,
+          "midHeldPx": 54.47,
+          "coast": 1
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.487,
+          "gain": 1.78,
+          "pictureRatio": 0.491,
+          "midDuringPx": 20.61,
+          "midHeldPx": 21.87,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 84,
+          "duringPx": 84.34,
+          "heldPx": 84.34,
+          "altitudeRatio": 1
+        },
+        "limbOut": {
+          "limbPx": 169,
+          "inner": 7.67,
+          "nearLimb": 8.16,
+          "justOutside": 8.16,
+          "outside": 8.16,
+          "peak": 8.16,
+          "biggestStep": 0.54,
+          "turnedBack": false
+        },
+        "limbIn": {
+          "limbPx": 169,
+          "inner": 8.16,
+          "nearLimb": 8.16,
+          "justOutside": 8.16,
+          "outside": 7.88,
+          "peak": 8.16,
+          "biggestStep": 0.54,
+          "turnedBack": false
+        }
+      },
+      "far": {
+        "radii": 14.993,
+        "limbPx": 65,
+        "drag": {
+          "fingerPx": 52,
+          "duringPx": 27.35,
+          "heldPx": 25.34,
+          "coastPx": 0,
+          "turnDeg": 22.947,
+          "turnGain": 0.53
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 1.999,
+          "gain": 1.71,
+          "pictureRatio": 1.982,
+          "midDuringPx": 15.65,
+          "midHeldPx": 17.73,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 32,
+          "duringPx": 32.45,
+          "heldPx": 32.45,
+          "altitudeRatio": 1
+        }
+      },
+      "middle": {
+        "radii": 2,
+        "limbPx": 560,
+        "drag": {
+          "fingerPx": 228,
+          "duringPx": null,
+          "heldPx": null,
+          "coastPx": 0.31,
+          "turnDeg": 107.34,
+          "turnGain": 7.96
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 14.958,
+          "gain": 6.67,
+          "pictureRatio": 14.309,
+          "midDuringPx": 298.69,
+          "midHeldPx": 591.61,
+          "coast": 1.002
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.364,
+          "gain": 2.49,
+          "pictureRatio": 0.365,
+          "midDuringPx": 25.88,
+          "midHeldPx": 27.07,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 120,
+          "duringPx": 119.54,
+          "heldPx": 119.54,
+          "altitudeRatio": 1
+        }
+      },
+      "closest": {
+        "radii": 1.045,
+        "limbPx": 3199,
+        "drag": {
+          "fingerPx": 228,
+          "duringPx": null,
+          "heldPx": null,
+          "coastPx": 6.79,
+          "turnDeg": 107.334,
+          "turnGain": 176.9
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.047,
+          "gain": 7.54,
+          "pictureRatio": 0.047,
+          "midDuringPx": 40.43,
+          "midHeldPx": 40.67,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 120,
+          "duringPx": 87.62,
+          "heldPx": 87.62,
+          "altitudeRatio": 0.497
+        },
+        "live": {
+          "fingerPx": 212,
+          "duringPx": null,
+          "heldPx": null
+        }
+      }
+    },
+    "mars": {
+      "open": {
+        "radii": 5.843,
+        "limbPx": 169,
+        "drag": {
+          "fingerPx": 136,
+          "duringPx": 48.65,
+          "heldPx": 58.63,
+          "coastPx": 0.04,
+          "turnDeg": 61.758,
+          "turnGain": 1.59
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 2.288,
+          "gain": 2.04,
+          "pictureRatio": 2.24,
+          "midDuringPx": 47.31,
+          "midHeldPx": 54.47,
+          "coast": 1
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.487,
+          "gain": 1.78,
+          "pictureRatio": 0.491,
+          "midDuringPx": 20.61,
+          "midHeldPx": 21.87,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 84,
+          "duringPx": 84.33,
+          "heldPx": 84.33,
+          "altitudeRatio": 1
+        },
+        "limbOut": {
+          "limbPx": 169,
+          "inner": 7.67,
+          "nearLimb": 8.16,
+          "justOutside": 8.16,
+          "outside": 8.16,
+          "peak": 8.16,
+          "biggestStep": 0.54,
+          "turnedBack": false
+        },
+        "limbIn": {
+          "limbPx": 169,
+          "inner": 8.16,
+          "nearLimb": 8.16,
+          "justOutside": 8.16,
+          "outside": 7.88,
+          "peak": 8.16,
+          "biggestStep": 0.54,
+          "turnedBack": false
+        }
+      },
+      "far": {
+        "radii": 14.993,
+        "limbPx": 65,
+        "drag": {
+          "fingerPx": 52,
+          "duringPx": 27.35,
+          "heldPx": 25.34,
+          "coastPx": 0,
+          "turnDeg": 22.944,
+          "turnGain": 0.53
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 1.999,
+          "gain": 1.71,
+          "pictureRatio": 1.982,
+          "midDuringPx": 15.65,
+          "midHeldPx": 17.73,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 32,
+          "duringPx": 32.45,
+          "heldPx": 32.45,
+          "altitudeRatio": 1
+        }
+      },
+      "middle": {
+        "radii": 2,
+        "limbPx": 560,
+        "drag": {
+          "fingerPx": 228,
+          "duringPx": null,
+          "heldPx": null,
+          "coastPx": 0.31,
+          "turnDeg": 107.336,
+          "turnGain": 7.96
+        },
+        "pinchIn": {
+          "spreadRatio": 1.5,
+          "altitudeRatio": 14.958,
+          "gain": 6.67,
+          "pictureRatio": 14.312,
+          "midDuringPx": 297.35,
+          "midHeldPx": 589.16,
+          "coast": 1.002
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.364,
+          "gain": 2.49,
+          "pictureRatio": 0.365,
+          "midDuringPx": 25.93,
+          "midHeldPx": 27.12,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 120,
+          "duringPx": 119.89,
+          "heldPx": 119.89,
+          "altitudeRatio": 1
+        }
+      },
+      "closest": {
+        "radii": 1.045,
+        "limbPx": 3199,
+        "drag": {
+          "fingerPx": 228,
+          "duringPx": null,
+          "heldPx": null,
+          "coastPx": 6.79,
+          "turnDeg": 107.334,
+          "turnGain": 176.9
+        },
+        "pinchOut": {
+          "spreadRatio": 0.667,
+          "altitudeRatio": 0.047,
+          "gain": 7.54,
+          "pictureRatio": 0.047,
+          "midDuringPx": 40.44,
+          "midHeldPx": 40.68,
+          "coast": 1
+        },
+        "pan": {
+          "fingerPx": 120,
+          "duringPx": 89.4,
+          "heldPx": 89.4,
+          "altitudeRatio": 0.497
+        },
+        "live": {
+          "fingerPx": 212,
+          "duringPx": null,
+          "heldPx": null
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "format": "adf/0",
+  "name": "Polar solar tower",
+  "kind": "structure",
+  "parts": [
+    { "type": "solar_panel", "size": [3.6, 10], "tech": "silicon", "pos": [0, 7, 1.04], "rot": [-90, 0, -180] },
+    { "type": "solar_panel", "size": [3.6, 10], "tech": "silicon", "pos": [-0.901, 7, -0.52], "rot": [-90, 0, -300] },
+    { "type": "solar_panel", "size": [3.6, 10], "tech": "silicon", "pos": [0.901, 7, -0.52], "rot": [-90, 0, -420] },
+    { "type": "cylinder", "radius": 0.16, "radius_top": 0.12, "height": 12.4, "pos": [0, 6.2, 0], "material": "aluminum", "shell": 0.006, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 0.06, "pos": [1.039, 1.4, 0.6], "rot": [0, -30, 42.51], "height": 3.256, "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
+    { "type": "cylinder", "radius": 0.06, "pos": [-1.039, 1.4, 0.6], "rot": [0, -150, 42.51], "height": 3.256, "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
+    { "type": "cylinder", "radius": 0.06, "pos": [0, 1.4, -1.2], "rot": [0, -270, 42.51], "height": 3.256, "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
+    { "type": "cylinder", "radius": 0.5, "height": 0.25, "pos": [0, 12.5, 0], "material": "aluminum", "shell": 0.004, "color": "#ff7a45" },
+    { "type": "light", "radius": 0.12, "power_w": 30, "pos": [0, 12.75, 0], "color": "#ff7a45" },
+    { "type": "box", "size": [0.05, 0.05, 0.91], "pos": [0, 6, 0.575], "material": "aluminum", "shell": 0.002 },
+    { "type": "box", "size": [0.05, 0.05, 0.91], "pos": [0.498, 6, -0.2875], "rot": [0, 120, 0], "material": "aluminum", "shell": 0.002 },
+    { "type": "box", "size": [0.05, 0.05, 0.91], "pos": [-0.498, 6, -0.2875], "rot": [0, -120, 0], "material": "aluminum", "shell": 0.002 }
+  ]
+}

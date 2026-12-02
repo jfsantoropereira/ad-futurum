@@ -1,0 +1,17 @@
+{
+  "format": "adf/0",
+  "name": "Greenhouse dome",
+  "kind": "structure",
+  "parts": [
+    { "type": "cylinder", "radius": 3.75, "height": 1, "pos": [0, 0.5, 0], "material": "aluminum", "shell": 0.01, "color": "#f1ece1" },
+    { "type": "hemisphere", "radius": 3.7, "pos": [0, 1, 0], "material": "polycarbonate", "shell": 0.025 },
+    { "type": "cylinder", "radius": 3.327, "height": 0.12, "pos": [0, 2.737, 0], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 2.129, "height": 0.12, "pos": [0, 4.067, 0], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 0.55, "height": 0.35, "pos": [0, 4.75, 0], "material": "aluminum", "shell": 0.004, "color": "#ff7a45" },
+    { "type": "cylinder", "radius": 3.3, "height": 0.5, "pos": [0, 1.25, 0], "material": "hdpe", "shell": 0.01, "color": "#7c9a5b" },
+    { "type": "light", "radius": 0.25, "power_w": 4000, "pos": [0, 3.6, 0], "color": "#ffd9f0" },
+    { "type": "box", "size": [1.8, 2.3, 1.7], "pos": [4.3, 1.15, 0], "material": "aluminum", "shell": 0.008, "color": "#f1ece1" },
+    { "type": "box", "size": [0.08, 1.9, 1.1], "pos": [5.22, 1, 0], "material": "aluminum", "shell": 0.006, "color": "#2b2d31" },
+    { "type": "light", "radius": 0.1, "power_w": 40, "pos": [5.25, 2.15, 0] }
+  ]
+}

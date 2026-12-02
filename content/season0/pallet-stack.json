@@ -1,0 +1,9 @@
+{
+  "format": "adf/0",
+  "name": "Pallet decks",
+  "kind": "structure",
+  "parts": [
+    { "type": "cylinder", "radius": 4, "height": 0.15, "pos": [0, 0.075, 0], "material": "aluminum", "shell": 0.0046, "color": "#8d9197", "array": {"count": [1, 10, 1], "step": [0, 0.15, 0]} },
+    { "type": "cylinder", "radius": 4.02, "height": 0.04, "pos": [0, 0.13, 0], "material": "aluminum", "shell": 0.002, "open": true, "color": "#ff7a45", "array": {"count": [1, 10, 1], "step": [0, 0.15, 0]} }
+  ]
+}

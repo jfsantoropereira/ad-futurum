@@ -1,0 +1,29 @@
+{
+  "name": "ad-futurum",
+  "version": "0.0.1",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "description": "Ad Futurum: an open-source Mars colony priced in joules.",
+  "scripts": {
+    "dev": "node server/index.js --dev",
+    "build": "vite build",
+    "start": "NODE_ENV=production node server/index.js",
+    "shot": "node tools/shot.mjs",
+    "test": "node --test '{shared,server}/**/*.test.{js,mjs,cjs}'"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
+    "@fontsource/ibm-plex-mono": "^5.3.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "sharp": "^0.35.5",
+    "simplex-noise": "^4.0.3",
+    "three": "^0.187.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1",
+    "vite": "^8.3.8"
+  }
+}

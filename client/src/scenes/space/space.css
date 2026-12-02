@@ -1,0 +1,50 @@
+.space-tag.btn {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  top: 0;
+  left: 0;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  color: var(--dim);
+  touch-action: none;
+}
+
+.space-tag[hidden] {
+  display: none;
+}
+
+.space-tag > span {
+  white-space: nowrap;
+}
+
+.space-tag.dot::before {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  top: var(--mark-y);
+  left: var(--mark-x);
+  width: 4px;
+  height: 4px;
+  background: currentColor;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.space-tag.world-route {
+  color: var(--ink);
+}
+
+.space-tag.site {
+  color: var(--accent);
+}
+
+.space-tag:hover,
+.space-tag:focus-visible {
+  color: var(--ink);
+}
+
+.space-tag:focus-visible > span {
+  text-decoration: underline;
+}

@@ -1,0 +1,142 @@
+[
+ {
+  "out": "jezero-gate-1640-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-wide-1640-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -500,
+   "tz": -900,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-base-1640-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -700,
+   "tz": -1280,
+   "yaw": 150,
+   "pitch": 11,
+   "dist": 950
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-ground-1640-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -520,
+   "tz": -1010,
+   "yaw": 150,
+   "pitch": 8,
+   "dist": 9
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-cliff-1640-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -1215,
+   "tz": -905,
+   "yaw": 190,
+   "pitch": 5,
+   "dist": 320
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-wide-noon-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": -500,
+   "tz": -900,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-base-noon-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": -700,
+   "tz": -1280,
+   "yaw": 150,
+   "pitch": 11,
+   "dist": 950
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-ground-noon-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": -520,
+   "tz": -1010,
+   "yaw": 150,
+   "pitch": 8,
+   "dist": 9
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-cliff-noon-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": -1215,
+   "tz": -905,
+   "yaw": 190,
+   "pitch": 5,
+   "dist": 320
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ },
+ {
+  "out": "jezero-night-phone.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 23,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)",
+  "mobile": true
+ }
+]

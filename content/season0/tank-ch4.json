@@ -1,0 +1,20 @@
+{
+  "format": "adf/0",
+  "name": "Methane tank module",
+  "kind": "structure",
+  "parts": [
+    { "type": "tank", "radius": 1.06, "height": 6.52, "pos": [0, 1.5, 0], "rot": [0, 0, 90], "material": "stainless", "shell": 0.006, "contents": "methane", "fill": 0, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 1.2, "height": 6.8, "pos": [0, 1.5, 0], "rot": [0, 0, 90], "material": "insulation", "shell": 0.02, "color": "#f1ece1" },
+    { "type": "box", "size": [0.5, 0.75, 2.2], "pos": [-2.2, 0.375, 0], "material": "steel", "shell": 0.01, "color": "#2b2d31", "mirror": "x" },
+    { "type": "cylinder", "radius": 1.21, "height": 0.4, "pos": [-1, 1.5, 0], "rot": [0, 0, 90], "material": "stainless", "shell": 0.004, "color": "#ff7a45" },
+    { "type": "cylinder", "radius": 1.21, "height": 0.4, "pos": [1, 1.5, 0], "rot": [0, 0, 90], "material": "stainless", "shell": 0.004, "color": "#8d9197" },
+    { "type": "box", "size": [0.6, 0.7, 0.3], "pos": [0, 0.35, 1.3], "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
+    { "type": "cylinder", "radius": 0.09, "height": 0.6, "pos": [0, 0.9, 1.3], "material": "stainless", "shell": 0.004 },
+    { "type": "cylinder", "radius": 0.1, "height": 0.3, "pos": [3.55, 2, 0], "rot": [0, 0, 90], "material": "stainless", "shell": 0.004, "color": "#ff7a45" },
+    { "type": "motor", "power_w": 3500, "radius": 0.2, "pos": [2.2, 0.95, 0.9], "rot": [90, 0, 0], "color": "#8d9197" },
+    { "type": "computer", "size": [0.3, 0.3, 0.3], "power_w": 50, "pos": [-0.75, 0.35, 1.3] },
+    { "type": "starlink", "size": [0.3, 0.26], "pos": [-0.75, 0.53, 1.3] },
+    { "type": "box", "size": [4.8, 2.1, 0.04], "pos": [0, 3.8, 0], "material": "aluminum", "shell": 0.0015, "color": "#2b2d31", "stowed": {"pos": [0, 1.36, -1.45]} },
+    { "type": "light", "radius": 0.07, "power_w": 10, "pos": [-3.45, 2.1, 0] }
+  ]
+}

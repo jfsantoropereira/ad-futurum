@@ -1,0 +1,46 @@
+--- a/server/world.js
++++ b/server/world.js
+@@ -2202,6 +2202,43 @@
+       add([thing], time);
+       return { ...record(thing, time, owner), ...(granted && { parcel: granted.parcel }) };
+     },
++    /**
++     * Ships come down (server/landing.js plans it, docs/ECONOMY.md's seam): for
++     * each landing a plot and its things, deployed with full batteries, all in
++     * one transaction. A ship whose plot exists is skipped, so running a plan
++     * again changes nothing. A plot the land rules refuse stops the whole plan.
++     */
++    landShips({ time: at, landings }) {
++      const time = Math.max(at, now()), parcels = [], batch = [], landed = [], skipped = [], count = new Map();
++      for (const { ship_id, site: id, owner: who, rect, things: pieces } of landings) {
++        const site = siteFor(id), owner = { id: who.id, name: who.name }, plotId = 'plot-' + ship_id;
++        if (site.land.parcels.has(plotId)) { skipped.push(ship_id); continue; }
++        const problem = site.land.problem(owner, rect, 'plot', surroundings(site, time));
++        if (problem) refuse(409, `landing_${problem}`);
++        count.set(owner.id, (count.get(owner.id) ?? ships(owner.id)) + 1);
++        parcels.push([site, { id: plotId, kind: 'plot', site: id, owner, rect, open: false, ship: count.get(owner.id), created: time, worked: time }]);
++        for (const { id: thingId, design_id, pos, heading } of pieces) {
++          const spec = model(design_id), design = db.design(design_id);
++          batch.push(newThing({ id: thingId, site: id, owner, design_id, name: design.name, pos, heading,
++            kind: design.kind === 'structure' ? 'placement' : 'machine', battery_Wh: spec.battery_Wh, time }));
++        }
++        landed.push(ship_id);
++      }
++      for (const thing of batch) if (things.has(thing.id)) refuse(409, 'landing_thing_exists');
++      if (!parcels.length) return { landed, skipped };
++      transact(() => {
++        for (const [site, parcel] of parcels) {
++          db.writeParcel(parcel);
++          addParcel(site, parcel);
++          turn.undo.push(() => site.land.remove(parcel.id));
++          publish(site, time, { v: 2, things: [], land: [parcelView(parcel)], box: parcel.rect, note: 'landed' });
++        }
++        for (const thing of batch) write(siteFor(thing.site), time, { ...thing, powerTime: time });
++      });
++      for (const [site, parcel] of parcels) site.reach.invalidate(parcel.rect);
++      schedule();
++      return { landed, skipped };
++    },
+     close() {
+       if (closed) return;
+       closed = true;

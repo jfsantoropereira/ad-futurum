@@ -1,0 +1,80 @@
+[
+ {
+  "out": "jezero-wide-1640-desktop.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -500,
+   "tz": -900,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1);(()=>{const A=window.__adf;return {calls:A.renderer.info.render.calls,tris:A.renderer.info.render.triangles,stats:A.scene.terrain.stats,tex:A.renderer.info.memory.textures}})()"
+ },
+ {
+  "out": "jezero-base-1640-desktop.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -700,
+   "tz": -1280,
+   "yaw": 150,
+   "pitch": 11,
+   "dist": 950
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)"
+ },
+ {
+  "out": "jezero-wide-noon-desktop.png",
+  "hash": "#/mars/jezero?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": -500,
+   "tz": -900,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)"
+ },
+ {
+  "out": "korolev-wide-1640-desktop.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1500,
+   "tz": -800,
+   "yaw": 130,
+   "pitch": 14,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1);(()=>{const A=window.__adf;return {calls:A.renderer.info.render.calls,tris:A.renderer.info.render.triangles,stats:A.scene.terrain.stats,tex:A.renderer.info.memory.textures}})()"
+ },
+ {
+  "out": "korolev-base-1640-desktop.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 1610,
+   "tz": -650,
+   "yaw": 140,
+   "pitch": 12,
+   "dist": 700
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)"
+ },
+ {
+  "out": "korolev-wide-noon-desktop.png",
+  "hash": "#/mars/korolev?look=ac",
+  "ltst": 12,
+  "orbit": {
+   "tx": 1500,
+   "tz": -800,
+   "yaw": 130,
+   "pitch": 14,
+   "dist": 1500
+  },
+  "eval": "window.__adf.scene.light&&window.__adf.scene.light.heightShadow.setSun({x:0,y:1,z:0},-1)"
+ }
+]

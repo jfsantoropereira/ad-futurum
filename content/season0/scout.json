@@ -1,0 +1,18 @@
+{
+  "format": "adf/0",
+  "name": "Swift",
+  "kind": "vehicle",
+  "parts": [
+    { "type": "box", "size": [1.4, 0.22, 0.7], "pos": [0, 0.5, 0], "material": "aluminum", "shell": 0.003, "color": "#f1ece1" },
+    { "type": "wheel", "radius": 0.3, "width": 0.16, "motor_w": 500, "steer": true, "pos": [0.6, 0.3, 0.52], "mirror": "z" },
+    { "type": "wheel", "radius": 0.3, "width": 0.16, "motor_w": 500, "pos": [-0.6, 0.3, 0.52], "mirror": "z" },
+    { "type": "battery", "chem": "nmc", "size": [0.6, 0.1, 0.5], "pos": [-0.1, 0.66, 0], "color": "#2b2d31" },
+    { "type": "solar_panel", "size": [0.9, 0.9], "tech": "triple_junction", "pos": [-0.3, 0.9, 0] },
+    { "type": "cylinder", "radius": 0.025, "height": 0.2, "pos": [-0.3, 0.8, 0], "material": "aluminum" },
+    { "type": "cylinder", "radius": 0.02, "height": 0.95, "pos": [0.55, 1.08, -0.26], "material": "cfrp" },
+    { "type": "box", "size": [0.14, 0.12, 0.3], "pos": [0.56, 1.6, -0.26], "material": "aluminum", "shell": 0.002, "color": "#ff7a45" },
+    { "type": "light", "radius": 0.04, "power_w": 20, "pos": [0.72, 0.52, 0.22], "mirror": "z" },
+    { "type": "computer", "size": [0.2, 0.1, 0.4], "pos": [0.5, 0.66, 0] },
+    { "type": "starlink", "size": [0.4, 0.26], "pos": [0.5, 0.74, 0] }
+  ]
+}

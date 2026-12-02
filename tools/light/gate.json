@@ -1,0 +1,198 @@
+[
+ {
+  "out": "a-mobile.png",
+  "hash": "#/mars/jezero?look=a",
+  "mobile": true,
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "b-mobile.png",
+  "hash": "#/mars/jezero?look=b",
+  "mobile": true,
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "c-mobile.png",
+  "hash": "#/mars/jezero?look=c",
+  "mobile": true,
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "a-desktop.png",
+  "hash": "#/mars/jezero?look=a",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  },
+  "eval": "(()=>{const A=window.__adf,s=A.scene;let cast=0,castTris=0;s.scene.traverse(o=>{if(o.isMesh&&o.visible&&(o.layers.mask&(1<<20))){cast++;const g=o.geometry;castTris+=((g.index?g.index.count:g.attributes.position.count)/3)*(o.isInstancedMesh?o.count:1);}});return {castMeshes:cast,castTris:Math.round(castTris),mainCalls:A.renderer.info.render.calls,mainTris:A.renderer.info.render.triangles}})()"
+ },
+ {
+  "out": "b-desktop.png",
+  "hash": "#/mars/jezero?look=b",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "c-desktop.png",
+  "hash": "#/mars/jezero?look=c",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "a-close.png",
+  "hash": "#/mars/jezero?look=a",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -68,
+   "tz": -52.5,
+   "yaw": 150,
+   "pitch": 14,
+   "dist": 10
+  }
+ },
+ {
+  "out": "b-close.png",
+  "hash": "#/mars/jezero?look=b",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -68,
+   "tz": -52.5,
+   "yaw": 150,
+   "pitch": 14,
+   "dist": 10
+  }
+ },
+ {
+  "out": "c-close.png",
+  "hash": "#/mars/jezero?look=c",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": -68,
+   "tz": -52.5,
+   "yaw": 150,
+   "pitch": 14,
+   "dist": 10
+  }
+ },
+ {
+  "out": "a-midday.png",
+  "hash": "#/mars/jezero?look=a",
+  "ltst": 12.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "b-midday.png",
+  "hash": "#/mars/jezero?look=b",
+  "ltst": 12.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "c-midday.png",
+  "hash": "#/mars/jezero?look=c",
+  "ltst": 12.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "a-night.png",
+  "hash": "#/mars/jezero?look=a",
+  "ltst": 23.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "b-night.png",
+  "hash": "#/mars/jezero?look=b",
+  "ltst": 23.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "c-night.png",
+  "hash": "#/mars/jezero?look=c",
+  "ltst": 23.0,
+  "orbit": {
+   "tx": 120,
+   "tz": -60,
+   "yaw": 145,
+   "pitch": 14,
+   "dist": 310
+  }
+ },
+ {
+  "out": "default-nolook.png",
+  "hash": "#/mars/jezero",
+  "ltst": 16.667,
+  "orbit": {
+   "tx": 4,
+   "tz": -4,
+   "yaw": 255,
+   "pitch": 9,
+   "dist": 225
+  }
+ }
+]

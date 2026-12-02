@@ -1,0 +1,9 @@
+{
+  "placements": [
+    {"key":"bank","file":"battery-bank.json","pos":[20,0]}
+  ],
+  "machines": [
+    {"key":"digger","file":"starter-digger.json","pos":[0,0],
+     "program":[{"kind":"wait","seconds":0.05},{"kind":"go_to","pos":[2,0]}]}
+  ]
+}

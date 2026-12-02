@@ -1,0 +1,8 @@
+{
+  "areas": [
+    { "id": "north-district", "kind": "district", "name": "North district", "polygon": [[200, -60], [260, -60], [260, 0], [200, 0]] },
+    { "id": "quarry", "kind": "quarry", "polygon": [[300, 40], [360, 40], [380, 90], [300, 100]] },
+    { "id": "stockpile-a", "kind": "stockpile", "polygon": [[300, 120], [340, 120], [340, 150], [300, 150]] },
+    { "id": "landing-zone", "kind": "landing_zone", "closed": true, "polygon": [[400, -100], [520, -100], [520, 20], [400, 20]] }
+  ]
+}

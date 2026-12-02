@@ -1,0 +1,21 @@
+{
+  "format": "adf/0",
+  "name": "Gnat",
+  "kind": "vehicle",
+  "parts": [
+    { "type": "rotor", "radius": 1, "blades": 6, "chord": 0.08, "motor_w": 1100, "pos": [1.2, 0.892, 1.2], "mirror": "xz" },
+    { "type": "cylinder", "radius": 0.023, "pos": [0.651, 0.675, 0.651], "rot": [0, -45, -81.143], "height": 1.572, "material": "cfrp", "shell": 0.0008, "mirror": "xz" },
+    { "type": "cylinder", "radius": 0.043, "height": 0.162, "pos": [1.2, 0.796, 1.2], "material": "cfrp", "shell": 0.001, "color": "#ff7a45", "mirror": "xz" },
+    { "type": "capsule", "radius": 0.18, "height": 1.2, "pos": [0, 0.5, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 0.185, "height": 0.09, "pos": [0.264, 0.5, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#ff7a45" },
+    { "type": "cylinder", "radius": 0.029, "height": 0.84, "pos": [-0.936, 0.554, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#f1ece1" },
+    { "type": "box", "size": [0.234, 0.306, 0.02], "pos": [-1.296, 0.68, 0], "rot": [0, 0, 20], "material": "cfrp", "shell": 0.0008, "color": "#ff7a45" },
+    { "type": "sphere", "radius": 0.058, "pos": [0.396, 0.329, 0], "material": "aluminum", "shell": 0.002, "color": "#2b2d31" },
+    { "type": "computer", "size": [0.04, 0.06, 0.14], "pos": [0.57, 0.5, 0] },
+    { "type": "starlink", "size": [0.24, 0.16], "pos": [0.24, 0.73, 0] },
+    { "type": "solar_panel", "size": [0.5, 0.24], "tech": "triple_junction", "pos": [-0.192, 0.71, 0] },
+    { "type": "battery", "chem": "nmc", "size": [0.3, 0.06, 0.15], "pos": [0, 0.31, 0], "color": "#2b2d31" },
+    { "type": "cylinder", "radius": 0.013, "height": 0.9, "pos": [0, 0.013, 0.32], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.001, "mirror": "z" },
+    { "type": "cylinder", "radius": 0.009, "height": 0.41, "pos": [0.264, 0.209, 0.26], "rot": [-17.021, 0, 0], "material": "cfrp", "shell": 0.001, "mirror": "xz" }
+  ]
+}

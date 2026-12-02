@@ -1,0 +1,70 @@
+import { LIMITS, computeDesign } from '../shared/design.js';
+import { ApiError, DESIGN_BYTES, DESIGN_NAME, designContent, requireValue } from './input.js';
+
+const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const text = (value) => typeof value === 'string';
+const number = Number.isFinite;
+const bool = (value) => typeof value === 'boolean';
+const vector = (length) => (value) =>
+  Array.isArray(value) && value.length === length && value.every(number);
+const xyz = vector(3);
+const common = { type: text, pos: xyz, rot: xyz, color: text, mirror: text };
+const fields = (keys, check) => Object.fromEntries(keys.split(' ').map((key) => [key, check]));
+const shell = { material: text, shell: number };
+const radial = { radius: number, height: number };
+const load = { ...shell, size: xyz };
+const parts = {
+  box: load, wedge: load, cylinder: { ...shell, ...radial, radius_top: number, open: bool },
+  capsule: { ...shell, ...radial }, sphere: { ...shell, radius: number }, hemisphere: { ...shell, radius: number },
+  battery: { size: xyz, ...radial, chem: text },
+  motor: { power_w: number, radius: number },
+  wheel: { ...fields('radius width motor_w', number), steer: bool, material: text },
+  rotor: fields('radius blades motor_w chord', number),
+  scoop: { ...fields('width depth motor_w', number), material: text },
+  hopper: load, solar_panel: { size: vector(2), tech: text }, reactor: { power_w: number }, fabricator: { size: xyz },
+  tank: { ...shell, ...radial, contents: text, fill: number },
+  computer: { size: xyz, power_w: number }, light: { radius: number, power_w: number },
+  antenna: { radius: number }, starlink: { size: vector(2) },
+};
+const arrayFields = { count: xyz, step: xyz };
+const stowedFields = { pos: xyz, rot: xyz, size: xyz };
+
+function invalidField(reason, field) {
+  const error = new ApiError(400, reason);
+  error.field = field;
+  throw error;
+}
+
+function check(value, schema, path) {
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(schema, key)) invalidField('unknown_design_field', path + key.slice(0, 64));
+    if (!schema[key](value[key])) invalidField('bad_design_field', path + key);
+  }
+}
+
+// Only incoming designs use the storage schema. Previously stored content keeps
+// its original bytes and id and is recomputed by storage as needed.
+export function validateIncomingDesign(design) {
+  if (!object(design) || !Array.isArray(design.parts) || !design.parts.length ||
+      design.parts.length > LIMITS.max_parts || !design.parts.every(object)) return { stats: computeDesign(design) };
+  check(design, { format: text, name: text, kind: text, parts: Array.isArray }, '');
+  requireValue(typeof design.name === 'string' && design.name === design.name.trim() &&
+    design.name.length <= LIMITS.max_name && DESIGN_NAME.pattern.test(design.name),
+  'bad_design_name');
+  for (const [i, part] of design.parts.entries()) {
+    if (typeof part.type !== 'string' || !Object.hasOwn(parts, part.type)) return { stats: computeDesign(design) };
+    const path = `parts[${i}].`;
+    check(part, { ...common, ...parts[part.type], array: object, stowed: object }, path);
+    if (part.array) check(part.array, arrayFields, path + 'array.');
+    if (part.stowed) check(part.stowed, stowedFields, path + 'stowed.');
+  }
+  const content = designContent(design);
+  if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw new ApiError(413, 'design_too_large');
+  return { ...content, stats: computeDesign(design) };
+}
+
+export function newDesign(design) {
+  const entry = validateIncomingDesign(design);
+  if (!entry.stats.ok) throw new ApiError(400, entry.stats.errors[0]);
+  return entry;
+}

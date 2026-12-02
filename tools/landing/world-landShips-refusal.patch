@@ -1,0 +1,59 @@
+--- a/server/world.js
++++ b/server/world.js
+@@ -2924,20 +2924,23 @@
+     drafts.clear();
+     try { while (runTurn(time)) { /* Drain jobs through the closing instant, then land. */ } }
+     finally { replayingLanding = false; }
++    const refused = [];
+     transact(() => {
+       for (const { ship_id, site: id, owner: who, rect, things: pieces } of pending) {
+         const site = siteFor(id), owner = playerOwner(who), plotId = 'plot-' + ship_id;
+         if (hasPlot(ship_id)) { skipped.push(ship_id); continue; }
++        // A ship the land rules refuse stays in transit and the others land: one
++        // bad plot must never hold the landing, or the world, for everyone.
+         const side = site.land.config.plot_side_m;
+-        if (!Array.isArray(rect) || rect.length !== 4 || rect[2] - rect[0] !== side || rect[3] - rect[1] !== side) refuse(400, 'bad_input');
++        if (!Array.isArray(rect) || rect.length !== 4 || rect[2] - rect[0] !== side || rect[3] - rect[1] !== side) { refused.push({ ship_id, reason: 'bad_input' }); continue; }
+         const problem = site.land.problem(owner, rect, 'plot', surroundings(site, time, true));
+-        if (problem) refuse(409, 'landing_' + problem);
++        if (problem) { refused.push({ ship_id, reason: 'landing_' + problem }); continue; }
++        if (pieces.some(({ id: thingId }) => things.has(thingId))) { refused.push({ ship_id, reason: 'landing_thing_exists' }); continue; }
+         saveParcel(site, { id: plotId, kind: 'plot', site: id, owner, rect, open: false,
+           ship: ships(owner.id) + 1, created: time, worked: time }, time, 'landed');
+         for (const { id: thingId, design_id, pos, heading } of pieces) {
+           const { current: spec } = designModels(design_id);
+           if (!spec) continue;
+-          if (things.has(thingId)) refuse(409, 'landing_thing_exists');
+           const design = db.design(design_id);
+           write(site, time, newThing({ id: thingId, site: id, owner, design_id, name: design.name, pos, heading,
+             kind: design.kind === 'structure' ? 'placement' : 'machine', battery_Wh: spec.battery_Wh * LANDING.charge_fraction, time }));
+@@ -2947,7 +2950,19 @@
+     });
+     landingAt = null;
+     schedule();
+-    return { landed, skipped };
++    return { landed, skipped, ...(refused.length && { refused }) };
++  }
++
++  /**
++   * Move a landing hold the world can no longer apply (its last write is at or
++   * past it) to a later time. The landing job calls this after a landing_late,
++   * with the time it has recorded; nothing else may move the hold.
++   */
++  function moveLanding(time) {
++    if (landingAt === null || !Number.isSafeInteger(time) || time <= db.latestTime()) refuse(400, 'bad_input');
++    landingAt = time;
++    schedule();
++    return { landingAt };
+   }
+ 
+   function dropParcel(site, parcel, time, note) {
+@@ -3371,7 +3386,7 @@
+   schedule();
+   return {
+     enabled: true, mode, epoch, land, limits: { budget, land: landConfig }, founder: { id: founder, name: 'FOUNDER' },
+-    runTurn, wake: schedule, add, landShips, setOwner, setParcelOwner, chargePlanning, atomic, closeEnergyOrder, closeSoilOrder, gridEnergyReserved,
++    runTurn, wake: schedule, add, landShips, moveLanding, setOwner, setParcelOwner, chargePlanning, atomic, closeEnergyOrder, closeSoilOrder, gridEnergyReserved,
+     gridEndpoint, gridHasGeneration, settleGridPower, gridElapsed, gridTransfer, snapshot, tiles, tilesText, connect, scan, near, list, devPlacement, time: now, changesText, region,
+     bankEnergy(id, time = now()) {
+       const site = siteFor(id), energy = new Map();

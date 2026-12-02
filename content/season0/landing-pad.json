@@ -1,0 +1,15 @@
+{
+  "format": "adf/0",
+  "name": "Landing pad",
+  "kind": "structure",
+  "parts": [
+    { "type": "cylinder", "radius": 18.2, "height": 0.14, "pos": [0, 0.01, 0], "material": "regolith", "color": "#9a5a41" },
+    { "type": "cylinder", "radius": 17, "height": 0.04, "pos": [0, 0.1, 0], "material": "regolith" },
+    { "type": "cylinder", "radius": 6.4, "height": 0.05, "pos": [0, 0.145, 0], "material": "regolith", "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 5.7, "height": 0.05, "pos": [0, 0.195, 0], "material": "regolith" },
+    { "type": "box", "size": [5, 0.05, 0.7], "pos": [13.2, 0.145, 0], "material": "regolith", "color": "#ff7a45", "mirror": "x" },
+    { "type": "box", "size": [0.7, 0.05, 5], "pos": [0, 0.145, 13.2], "material": "regolith", "color": "#ff7a45", "mirror": "z" },
+    { "type": "light", "radius": 0.16, "power_w": 30, "pos": [16.26, 0.2, 6.735], "mirror": "xz" },
+    { "type": "light", "radius": 0.16, "power_w": 30, "pos": [6.735, 0.2, 16.26], "mirror": "xz" }
+  ]
+}

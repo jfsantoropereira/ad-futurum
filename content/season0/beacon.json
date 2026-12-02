@@ -1,0 +1,19 @@
+{
+  "format": "adf/0",
+  "name": "Beacon",
+  "kind": "structure",
+  "parts": [
+    { "type": "cylinder", "radius": 0.07, "height": 5.5, "pos": [0, 3.25, 0], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "box", "size": [0.36, 0.4, 0.36], "pos": [0, 0.3, 0], "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
+    { "type": "battery", "chem": "lfp", "size": [0.34, 0.34, 0.34], "pos": [0, 0.76, 0], "color": "#2b2d31" },
+    { "type": "sphere", "radius": 0.25, "pos": [0, 5.5, 0], "material": "aluminum", "shell": 0.002, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 0.26, "height": 0.1, "pos": [0, 5.5, 0], "material": "aluminum", "shell": 0.002, "color": "#ff7a45" },
+    { "type": "solar_panel", "size": [0.8, 1], "tech": "silicon", "pos": [0, 4.2, 0.33], "rot": [60, 0, 0], "stowed": {"pos": [0, 4.2, 0.1], "rot": [90, 0, 0]} },
+    { "type": "computer", "size": [0.12, 0.2, 0.12], "power_w": 3, "pos": [0, 5.86, 0] },
+    { "type": "antenna", "radius": 0.18, "pos": [0, 6.02, 0] },
+    { "type": "light", "radius": 0.12, "power_w": 5, "pos": [0, 6.2, 0], "color": "#ff7a45" },
+    { "type": "cylinder", "radius": 0.035, "height": 1.568, "pos": [0.54, 0.665, 0], "rot": [0, 0, -144.08], "material": "aluminum", "shell": 0.003, "color": "#8d9197", "stowed": {"pos": [0.135, 2.05, 0], "rot": [0, 0, 0]} },
+    { "type": "cylinder", "radius": 0.035, "height": 1.568, "pos": [-0.27, 0.665, 0.468], "rot": [0, -120, -144.08], "material": "aluminum", "shell": 0.003, "color": "#8d9197", "stowed": {"pos": [-0.067, 2.05, 0.117], "rot": [0, 0, 0]} },
+    { "type": "cylinder", "radius": 0.035, "height": 1.568, "pos": [-0.27, 0.665, -0.468], "rot": [0, -240, -144.08], "material": "aluminum", "shell": 0.003, "color": "#8d9197", "stowed": {"pos": [-0.068, 2.05, -0.117], "rot": [0, 0, 0]} }
+  ]
+}

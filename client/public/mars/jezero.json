@@ -1,0 +1,29 @@
+{
+ "site": "jezero",
+ "lat": 18.4447,
+ "lon": 77.4508,
+ "n": 256,
+ "spacing_m": 376.47058823529414,
+ "extent_m": 96000.0,
+ "projection": "azimuthal equidistant about (lat, lon), R 3396 km; row 0 north, +x east, +z south",
+ "units": "int16 little-endian metres above MOLA areoid",
+ "min": -3102,
+ "max": -522,
+ "origin_elevation": -2570.0224070380973,
+ "crater": {
+  "lat": 18.38,
+  "lon": 77.58,
+  "diameter_m": 45000,
+  "xz": [
+   7267,
+   3832
+  ]
+ },
+ "source": "MGS MOLA MEGDR megt44n000hb.img (128 px/deg)",
+ "detail": {
+  "n": 1024,
+  "spacing_m": 26.0,
+  "units": "int16 little-endian decimetres above MOLA areoid",
+  "source": "USGS Mars 2020 TRN CTX DTM mosaic, 20 m/px, feathered into MOLA over the outer 2 km"
+ }
+}

@@ -1,0 +1,125 @@
+/* Ad Futurum interface. Rules: docs/STYLE.md. One typeface, hairlines, corners. */
+:root {
+  --ink: #f4efe6;
+  --dim: rgba(244, 239, 230, 0.56);
+  --line: rgba(244, 239, 230, 0.3);
+  --accent: #ff7a45;
+  --pad: max(16px, env(safe-area-inset-left));
+  --pad-t: max(14px, env(safe-area-inset-top));
+  --pad-b: max(16px, env(safe-area-inset-bottom));
+  --font: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+}
+.theme-light { --ink: #1c1a17; --dim: rgba(28, 26, 23, 0.6); --line: rgba(28, 26, 23, 0.32); }
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0d14; overscroll-behavior: none; }
+body { font: 400 11px/1.5 var(--font); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink); -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; touch-action: none; }
+/* The browser pans, pinches and double-tap-zooms nothing here: the scenes read
+   the fingers themselves. Said on the page, the canvas and the interface layer,
+   each for itself (a browser that does not carry it down from the body). A list
+   that scrolls says pan-y for itself (factory.css); a text field keeps its own
+   panning, and selecting in it is not a pan. main.js refuses what is left. */
+html, #gl, #ui { touch-action: none; }
+input, textarea { touch-action: pan-x pan-y; }
+#gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; }
+#ui { position: fixed; inset: 0; pointer-events: none; }
+#ui > * { pointer-events: none; }
+.layer { position: absolute; inset: 0; }
+.layer[hidden] { display: none; }
+
+/* shared pieces */
+button, input { font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; }
+.btn { pointer-events: auto; appearance: none; background: none; border: 1px solid var(--line); border-radius: 0; min-height: 40px; min-width: 40px; padding: 0 14px; cursor: pointer; transition: border-color .15s, color .15s; }
+.btn:hover, .btn:focus-visible { border-color: var(--ink); outline: none; }
+.btn.primary { border-color: var(--accent); color: var(--accent); }
+/* on bright scenes orange on orange disappears: fill instead */
+.theme-light .btn.primary { background: var(--ink); border-color: var(--ink); color: #f4efe6; }
+.btn.quiet { border-color: transparent; color: var(--dim); padding: 0 6px; }
+.btn.quiet:hover { color: var(--ink); }
+.btn[disabled] { opacity: .35; cursor: default; }
+.field { pointer-events: auto; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; height: 40px; padding: 0 2px; outline: none; width: 100%; }
+.field:focus { border-color: var(--ink); }
+.field::placeholder { color: var(--dim); }
+.dim { color: var(--dim); }
+.num { font-variant-numeric: tabular-nums; text-transform: none; letter-spacing: 0.02em; }
+
+/* hud: four corners */
+.hud { position: absolute; inset: 0; transition: opacity .25s; }
+.hud .tl, .hud .tr, .hud .bl, .hud .br { position: absolute; display: flex; gap: 10px; }
+.hud .tl { top: var(--pad-t); left: var(--pad); align-items: flex-start; }
+.hud .tr { top: calc(var(--pad-t) - 11px); right: calc(var(--pad) - 6px); align-items: center; }
+.hud .bl { bottom: var(--pad-b); left: var(--pad); flex-direction: column; gap: 2px; }
+.hud .br { bottom: var(--pad-b); right: var(--pad); align-items: flex-end; }
+/* narrow screens only (hud.js fit): actions that do not fit beside the stats
+   take a second row, or the stats move up above the actions */
+.hud .br.up { bottom: calc(var(--pad-b) + 50px); }
+.hud .br.up:empty { display: none; }
+.hud.stack .bl { bottom: calc(var(--pad-b) + var(--br-h, 40px) + 14px); }
+.hud .back { margin: -11px 0 0 -12px; }
+.hud .crumb { display: flex; flex-direction: column; gap: 1px; }
+.hud .crumb b { font-weight: 500; }
+.hud .crumb span { color: var(--dim); text-transform: uppercase; letter-spacing: 0.08em; }
+/* while the sign-in screen is up, nothing else is on screen */
+#gl:has(+ #ui.login-open) { opacity: 0.45; }
+#ui.login-open > .layer, #ui.login-open > .hud { opacity: 0; pointer-events: none; }
+#ui.login-open > .layer * { pointer-events: none !important; }
+#ui > .layer { transition: opacity .25s; }
+.hud .stat { display: flex; gap: 14px; }
+.hud .stat i { font-style: normal; color: var(--dim); min-width: 64px; }
+.hud .hint { position: absolute; left: 0; right: 0; bottom: calc(var(--pad-b) + 64px); text-align: center; color: var(--dim); opacity: 0; transition: opacity .4s; }
+.hud .hint.on { opacity: 1; }
+
+/* scene change */
+#veil { position: fixed; inset: 0; background: #0b0d14; opacity: 0; pointer-events: none; transition: opacity .35s ease; }
+#veil.progress { background: transparent; opacity: 1; }
+#veil.on { background: #0b0d14; opacity: 1; }
+.hud.crossing .crumb, .hud.crossing .tr, .hud.crossing .bl, .hud.crossing .br { visibility: hidden; }
+#veil::after { content: ''; position: absolute; left: 0; bottom: 0; height: 1px; width: var(--p, 0%); background: var(--ink); opacity: .7; transition: width .2s; }
+
+/* login */
+/* auto margins centre the form and, when it is taller than the screen (ten keys
+   on a small phone, the play screen), keep its top in reach of the scroll */
+.login { position: absolute; inset: 0; display: flex; overflow-y: auto; touch-action: pan-y; scrollbar-width: thin; scrollbar-color: var(--line) transparent; pointer-events: auto; }
+.login form { width: min(260px, 72vw); margin: auto; padding: 12px 0; display: flex; flex-direction: column; gap: 14px; }
+.login h1 { font: 500 11px/1 var(--font); letter-spacing: 0.42em; margin: 0 0 22px; text-align: center; padding-left: 0.42em; }
+.login .row { display: flex; gap: 10px; }
+.login .row .btn { flex: 1; padding-inline: 9px; }
+.login .account-providers { flex-wrap: wrap; }
+.login { color: var(--ink); --ink: #f4efe6; --dim: rgba(244, 239, 230, 0.68); --line: rgba(244, 239, 230, 0.38); }
+.login [hidden] { display: none; }
+.login .field { text-transform: none; color-scheme: dark; user-select: text; -webkit-user-select: text; }
+.login .field::placeholder { text-transform: uppercase; }
+.login .account-status { text-align: center; }
+.login .account-name { overflow-wrap: anywhere; }
+.login .account-details:empty { display: none; }
+.login .account-details .row { align-items: center; justify-content: space-between; }
+.login .account-details .row .btn { flex: none; }
+.login .account-details .row.even .btn { flex: 1; }
+.login .account-details .row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a key in the list: its label gives way (ellipsis) before the end of the key, which tells it apart */
+.login .account-details .key-name { display: flex; gap: 0.8em; min-width: 0; }
+.login .account-details .key-name span:last-child { flex: none; }
+@media (max-height: 450px) {
+  .login form { gap: 8px; }
+  .login h1 { margin-bottom: 8px; }
+}
+/* the play screen: the one place with sentences, so it is wider and set to be read */
+.login.play { padding: var(--pad-t) var(--pad) var(--pad-b); }
+.login.play form { width: min(440px, 100%); padding: 18px 0; gap: 14px; }
+/* sentences and key names over a lit scene are hard to read: the picture steps further back */
+#gl:has(+ #ui.login-read) { opacity: 0.2; }
+.login .play-text { margin: 0; font-size: 13px; line-height: 1.6; letter-spacing: 0.01em; text-transform: none; }
+.login .play-text:empty { display: none; }
+.login .play-text strong { font-weight: 500; }
+.login .play-heading { font: 500 11px/1.5 var(--font); letter-spacing: 0.08em; margin: 8px 0 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.login .play-link { min-height: 40px; align-items: flex-end; flex-wrap: wrap; }
+/* the masked link and COPY share a line while the link fits on it whole; on a narrow phone COPY takes the next line */
+.login .play-link .btn { flex: 1 0 84px; }
+.login .play-mask { flex: 100 1 220px; min-width: 0; min-height: 40px; display: flex; align-items: center; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.login .play-state { min-height: 40px; display: flex; align-items: center; white-space: nowrap; }
+/* the title takes the focus when the play screen opens, so a reader starts at its top: not a control, no ring */
+.login h1:focus { outline: none; }
+.login .play-full { pointer-events: auto; resize: none; background: none; color: var(--ink); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; outline: none; padding: 8px 2px; font: inherit; line-height: 1.6; overflow-wrap: anywhere; word-break: break-all; color-scheme: dark; user-select: text; -webkit-user-select: text; }
+.login .play-full:focus { border-color: var(--ink); }
+#ui > .login { pointer-events: auto; }
+.theme-light .login .btn.primary { background: none; border-color: var(--accent); color: var(--accent); }

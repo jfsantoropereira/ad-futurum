@@ -1,0 +1,254 @@
+# Design format `adf/0`
+
+A design is JSON: a name and a flat list of parts. You give geometry and
+choices (material, chemistry, motor power). The server derives mass, energy
+cost in joules and performance from physics. You cannot set mass or price.
+
+    {
+      "format": "adf/0",
+      "name": "Mole 1",                 // up to 48 characters
+      "kind": "vehicle",                // vehicle | structure | machine (label only)
+      "parts": [ ... ]                  // up to 600 after array/mirror expansion
+    }
+
+## Frame and units
+Metres, degrees, watts. **+X forward, +Y up, +Z right.** Ground is y = 0, so
+wheels of radius r sit at y = r. Every part has:
+
+    "pos": [x, y, z]      centre of the part (default [0,0,0])
+    "rot": [rx, ry, rz]   degrees, applied X then Y then Z (default [0,0,0])
+    "color": "#rrggbb"    optional; default comes from the material
+    "mirror": "z"         optional: also place a mirrored copy across that axis
+                          ("z" = left/right pair). Can combine: "xz" makes 4.
+    "array": { "count": [nx, ny, nz], "step": [dx, dy, dz] }   optional grid of copies
+
+Use `mirror` and `array` instead of repeating parts. Give a repeated axis a
+nonzero step and enough space for the parts.
+
+Validation refuses copies with coincident geometry. It also refuses a solid
+box through opposing walls of a concentric box shell and coplanar rotors
+whose swept disks intersect. Touching parts and ordinary mounting joints
+are allowed. A substantial intersection of rectangular solids produces
+a warning. This is a geometry check with conservative envelopes, so a valid
+design can still have collisions between other shapes.
+
+Parts more than 5 cm apart by their oriented envelopes can be reported as
+disconnected. Add a mount or bring the parts together. The mount check uses
+the rotor hub and lets a wheel's axle reach past its rim by up to its width
+or 15 cm, whichever is less. On a static design, nearby modules may each sit
+on the ground. The allowable gap in plan view is the wider of the modules'
+shorter footprint dimensions, measured from the main assembly through
+grounded neighbors. The main assembly is the connected group with the most
+mass. Static bases can extend up to 10 cm below the ground plane when they
+also reach the surface. Vehicles and aircraft allow 5 cm at the lowest
+non-scoop part.
+
+## Stowed and deployed
+
+A part's normal fields describe it on Mars. Add a `stowed` object with
+`pos` and/or `rot` to move the same part for shipping. These values replace
+the position or rotation in the same design frame. Omitted fields keep their deployed
+values. The same array steps and mirror transforms apply to both states.
+Whether a mirrored copy exists is decided by the deployed position.
+
+Stowing may increase the overlap depth between the same two part copies by
+at most 1 µm. Depth is the smallest penetration across the separating axes
+of their oriented envelopes. Touching faces are allowed. Shells are treated
+as solid.
+
+For a structural part of `fabric` with a positive `shell`, `stowed.size`
+may give the enclosing box of the folded fabric. The game assumes folded
+fabric fills at most half its box, so the box needs at least twice the
+fabric's material volume. Give its centre as `stowed.pos` and use
+`stowed.rot` to orient it as needed.
+
+    { "type": "hemisphere", "material": "fabric", "shell": 0.004, "radius": 4.5,
+      "stowed": { "pos": [0, 0.25, 0], "size": [2, 0.5, 2] } }
+
+Mass, cost, centre of mass and performance are computed from the deployed
+parts. The game uses the stowed geometry for packing. The two states describe
+the final shapes and poses of the same parts. Each state's bounding box must
+enclose at least the total material volume of the parts, with overlapping
+parts counted separately. This includes equipment and motors. The ship
+packs with the actual stowed dimensions.
+
+Call `expandParts(design, 'stowed')` for shipping meshes and
+`expandParts(design, 'deployed')` for Mars meshes. The default is `'deployed'`.
+Draw the returned parts using their types, sizes and poses. A packed fabric
+part comes back as a `box` for drawing. Use the deployed list for per-part
+physical properties. Use `stats.states?.[state] ?? stats` for the selected
+state's bounding box and hull.
+
+## Structural parts
+All need `"material"`. Optional `"shell": t` makes the part hollow with wall
+thickness t metres (omit for solid). A hollow part is far lighter and cheaper;
+real machines are mostly shells and tubes. A positive wall thickness must
+leave a cavity. Set `shell: 0` to make a solid part.
+
+Minimum positive wall thicknesses are game values. Use 0.8 mm for fiber
+composites (carbon, glass and basalt), 2 mm for glass, concrete, sintered
+regolith and insulation, and 1 mm for fabric and other materials.
+
+    box         "size": [x, y, z]
+    wedge       "size": [x, y, z]      ramp: full height at +X, zero at -X
+    cylinder    "radius", "height"     axis along Y. Optional "radius_top" (cone/taper),
+                                       "open": true (tube without end caps)
+    sphere      "radius"
+    hemisphere  "radius"               dome; pos is the centre of the flat base
+    capsule     "radius", "height"     total height, axis along Y
+
+Materials (density kg/m3, embodied energy MJ/kg):
+steel 7850/25, stainless 8000/56, aluminum 2700/155, titanium 4430/500,
+copper 8960/60, cfrp 1600/290, gfrp 1900/100, hdpe 950/80,
+polycarbonate 1200/110, rubber 1100/100, glass 2500/15, concrete 2400/1.1,
+insulation 300/150, fabric 1400/130, electronics 2000/3000,
+regolith 1900/3 (sintered Mars soil), basalt_fiber 2700/20.
+
+## Functional parts
+    battery      "size": [x,y,z] or "radius"+"height"; "chem": "nmc" | "lfp"
+                 Any shape. Capacity = volume x density x Wh/kg
+                 (nmc 180 Wh/kg, 2200 kg/m3, 3C; lfp 130 Wh/kg, 2000 kg/m3, 4C).
+    motor        "power_w"; optional "radius". Mass = power / 1500 W/kg (Mars air
+                 cools poorly). Size follows from mass. Axis along Y.
+    wheel        "radius", "width", "motor_w" (0 = unpowered), "steer": true|false
+                 Axle along Z. Optional "material" for the rim (default aluminum).
+                 For the Mars engine the wheel must have a rim within 5 cm
+                 of y=0 and an axle within 30° of horizontal.
+    rotor        "radius", "blades" (2-8), "motor_w"; optional "chord"
+                 Thrust axis +Y. Thrust comes from momentum theory in Mars air
+                 (0.020 kg/m3) with a tip-speed limit, so flying needs very
+                 large, light rotors. When blades × chord reaches π × radius,
+                 reduce chord or count to leave room between blades.
+    scoop        "width", "depth" (max cut depth), "motor_w"; optional "material"
+                 Opens toward +X. Put it low at the front of a vehicle.
+                 The lip is at local [1.35 × depth, −0.75 × depth, 0]
+                 before applying rot and pos. It can lower by four cutting
+                 depths. Keep the parked lip near or above ground. The scoop
+                 motor lifts soil into the hopper.
+    hopper       "size": [x,y,z]; optional "material", "shell". Open-top bin
+                 that holds what the scoop digs.
+    solar_panel  "size": [x, z]; "tech": "silicon" | "triple_junction"
+                 Flat, facing +Y. 500 W/m2 at Mars noon x efficiency (0.20 / 0.29).
+    reactor      "power_w" (1,000 to 40,000 W electrical output).
+                 Mass, radiator and site clearance follow from the rating.
+    fabricator   "size": [x,y,z]. A box with draw derived from its volume.
+    tank         "radius", "height"; optional "material", "shell",
+                 "contents": water | oxygen | methane | hydrogen | empty, "fill": 0-1
+                 Capsule shape. Height includes the ends, with a minimum
+                 effective height of two radii (a sphere).
+    computer     "size": [x,y,z]; optional "power_w". A rack of compute.
+    light        "radius" (default 0.08), "power_w". Lamps are lit at night.
+    antenna      "radius". A dish, opening toward +Y.
+    starlink     optional "size": [x, z] (default [0.59, 0.38]). Flat link dish facing +Y.
+                 This is how a machine is reached and operated remotely.
+
+Every machine with motors needs a `computer` (what the battery and motors
+connect to; a small box is enough for a vehicle) and a `starlink` dish with
+a clear view of the sky. Without them the stats carry a warning.
+
+### Reactor
+
+NASA estimates about 400 kg at 0.8 kWe and 1,304 kg at 8 kWe for Kilopower, with
+25% conversion at 8 kWe. NASA Fission Surface Power targets a 40 kWe system
+within 6,000 kg. The game uses 5,900 kg at 40 kWe and linearly interpolates
+between the three mass points. [NASA Kilopower concepts](https://ntrs.nasa.gov/citations/20140011723),
+[NASA 8 kWe system estimate](https://ntrs.nasa.gov/citations/20190029259),
+[NASA Fission Surface Power concept](https://ntrs.nasa.gov/citations/20220007008)
+
+The game uses 25% conversion across the range, so the radiator rejects three
+watts of heat per watt of electricity. Both panel faces radiate. The model
+uses a panel at 450 K, surroundings at 210 K and emissivity 0.9. Panel area
+is the physical area of one side. The cylindrical body proportions and
+0.08 m panel thickness are game values, as is manufacturing cost at 80 MJ/kg.
+The game assigns a keep-out radius of 100 m at 10 kWe and scales it with the
+square root of power. Each reactor's siting radius has no effect on cargo packing.
+
+| Electrical power (kWe) | Mass (kg) | Waste heat (kW) | Panel area (m²) | Keep-out radius (m) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 425.11 | 3 | 0.75 | 31.62 |
+| 10 | 1,591.25 | 30 | 7.52 | 100 |
+| 40 | 5,900 | 120 | 30.10 | 200 |
+
+For drawing, use `reactorGeometry(part)` from `shared/design.js`. Draw a
+cylinder along Y with `body_diameter_m` and `body_height_m`, and a square
+plate `radiator_side_m` across and `radiator_thickness_m` thick directly above
+it. Centre the combined envelope `size` at the part's `pos` and apply its
+`rot` around that centre.
+
+### Fabricator
+
+The box adds 350 kg per m³ and costs 100 MJ per kg to make. Each cubic metre
+adds 25 kW of rated draw. Several fabricator parts add their ratings. A
+deployed structure needs a hopper, computer, and `starlink` to build on Mars.
+The stock Fabricator packs as a structure and can take enough soil for the
+stock battery bank. Its operation and a worked build are in [WORLD.md](WORLD.md).
+
+## What comes back (`stats`)
+    ok, errors[], warnings[]
+    mass_kg, solid_volume_m3, cost_J (make-energy)
+    bbox { min, max, size }, hull { x, y, z }, com [x,y,z], parts_count, counts { type: n }
+    states? { stowed: { bbox, hull }, deployed: { bbox, hull } }
+    perf: weight_mars_N, battery_Wh, battery_max_W, solar_W, compute_W, aux_W,
+          wheels, ground_wheels, drive_rated_W, drive_W, drive_surface, top_speed_mps, range_km,
+          rotor_rated_thrust_N, rotor_thrust_N, hover_power_W, can_fly, hover_minutes,
+          scoop_rated_W, scoop_W, dig { surface, width_m, max_depth_m, usable_depth_m,
+            force_N, traction_N, rate_m3_h, speed_mps?, Wh_per_m3?, limit? },
+          hopper_m3, hopper_kg, tank_contents_kg,
+          reactor_W, reactor_radiator_m2, reactor_keep_out_radius_m, fabricator_W
+Read the warnings for parts that need mounts, loads that exceed wheel or
+ground capacity, and ways to improve drive, flight or digging.
+
+- `drive_rated_W` totals installed wheel motors. `drive_W` is the power
+  budget for contacting wheel motors after subtracting `aux_W` (computer and
+  link draw) from battery output. `ground_wheels` counts contacting wheels.
+  The model shares the weight equally across them. It checks rim yield with
+  a 6 mm rim and checks ground capacity at one wheel radius of sinkage.
+- `top_speed_mps` and `range_km` are for an empty machine on level
+  `drive_surface: "loose"` soil. Speed accounts for rolling resistance,
+  slip, motor efficiency and the ride limit. Range uses the battery energy
+  and consumption at that speed, including the time spent powering the
+  computer and link. Roads, slopes and carried soil change both figures.
+- `scoop_rated_W` totals installed scoop motors. `scoop_W` is the rated
+  draw of the scoops that reach the ground. `dig.max_depth_m` is their
+  shared reachable depth. `usable_depth_m`, `force_N` (cutting resistance),
+  `traction_N` (available pull after rolling losses) and `rate_m3_h` give
+  the engine's empty-hopper cutting pass on level loose soil. Scoop power
+  limits the lifting rate. Wheel pull limits the depth, and the two motors
+  share battery output. The simulation uses the local soil, slope and load
+  for each pass. A partial cut depth is an expected soil limit. A vehicle
+  can carry a blade without a hopper. Its excavation rate is zero. Rate
+  covers cutting time. Travel and unloading add time.
+- `rotor_rated_thrust_N` sums each disk's motor- and tip-limited static
+  thrust. `rotor_thrust_N` applies available battery output after auxiliary
+  draw. The ideal shaft power is `T × √(T / (2 × air density × disk area))`
+  for thrust `T`. Electrical input accounts for motor efficiency and a
+  figure of merit of 0.55. The tip-speed ceiling is 70% of the speed of sound.
+  `hover_power_W` estimates the electrical draw to hover, including the
+  computer and link, and is null if the motors cannot produce enough thrust
+  at rating. A craft can fly with upright rotor hubs mounted to its battery
+  assembly, at least 15% thrust reserve at rotor rating and 10% at available
+  battery power. `hover_minutes` assumes a full battery and steady hover
+  in the browser test range.
+
+`cost_J` is the energy to make the design. Earth cargo is free and subject
+to the ship’s mass, volume and landing-plot limits.
+
+The top-level `bbox` and `hull` describe the deployed design. The hull gives
+the enclosing radius in each plane perpendicular to that axis, measured from
+the bounding-box centre. `states` is present when a part supplies `stowed`.
+The three reactor fields appear on designs with reactors. They give the total
+rated electrical power, total panel area and largest individual siting radius.
+`fabricator_W` appears on designs with fabricator parts and gives their combined rated draw.
+
+Site-level roads and cables go in the site's layout file. See the Mars sites
+section in [API.md](API.md).
+
+## Making it look good
+The game is cel-shaded with flat colour. Designs read best with clear big
+shapes, a few accent colours and visible function: you should be able to
+tell what a machine does from its silhouette. Avoid dozens of tiny parts.
+Typical scales: a rover is 2-5 m long, a habitat module 4-9 m across. A
+Starship cargo bay is 8 m in diameter and 17.2 m tall, 100 t payload.
+
+## Example
+See `content/season0/pathfinder-rover.json`.

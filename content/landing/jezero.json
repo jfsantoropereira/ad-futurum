@@ -1,0 +1,1163 @@
+{
+ "format": "adf-landing/2",
+ "site": "jezero",
+ "note": "Made by tools/landing/spots.mjs from content/season0/site-jezero.json, with the reactors tools/landing/reach.mjs found each spot to reach; do not edit by hand. Spots are given out in this order (server/landing.js).",
+ "plot_side_m": 120,
+ "rules": {
+  "gap_m": 8,
+  "program_m": 11,
+  "ground_step_m": 4,
+  "max_rough": 0.15,
+  "max_steep": 0.05,
+  "steep": 0.3,
+  "travel_m": 4096,
+  "reactor_stand_m": 12,
+  "reactor_lane_m": 8,
+  "reactor_flat_m": 12,
+  "reactor_step_m": 25
+ },
+ "spots": [
+  {
+   "id": "jezero-022",
+   "pos": [750, -3450],
+   "gate_m": 1217,
+   "reactor_m": 1455,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-012",
+   "pos": [2100, -3000],
+   "gate_m": 1273,
+   "reactor_m": 1373,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-020",
+   "pos": [950, -3550],
+   "gate_m": 1282,
+   "reactor_m": 1304,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0.02
+   },
+   "reactors": [1, 2]
+  },
+  {
+   "id": "jezero-016",
+   "pos": [1800, -3450],
+   "gate_m": 1394,
+   "reactor_m": 1262,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-034",
+   "pos": [750, -3650],
+   "gate_m": 1411,
+   "reactor_m": 1267,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0.01
+   },
+   "reactors": [1, 3]
+  },
+  {
+   "id": "jezero-029",
+   "pos": [2450, -2600],
+   "gate_m": 1433,
+   "reactor_m": 929,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-037",
+   "pos": [2500, -2400],
+   "gate_m": 1450,
+   "reactor_m": 819,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-050",
+   "pos": [2500, -1950],
+   "gate_m": 1480,
+   "reactor_m": 846,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-043",
+   "pos": [2550, -2200],
+   "gate_m": 1496,
+   "reactor_m": 750,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-048",
+   "pos": [600, -3800],
+   "gate_m": 1594,
+   "reactor_m": 1201,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-041",
+   "pos": [800, -3850],
+   "gate_m": 1599,
+   "reactor_m": 1064,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-040",
+   "pos": [2650, -2650],
+   "gate_m": 1639,
+   "reactor_m": 777,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-049",
+   "pos": [2700, -2450],
+   "gate_m": 1654,
+   "reactor_m": 641,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-063",
+   "pos": [2700, -2050],
+   "gate_m": 1660,
+   "reactor_m": 625,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-066",
+   "pos": [2800, -2250],
+   "gate_m": 1745,
+   "reactor_m": 501,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-039",
+   "pos": [1800, -3850],
+   "gate_m": 1745,
+   "reactor_m": 1092,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-062",
+   "pos": [650, -4000],
+   "gate_m": 1775,
+   "reactor_m": 1006,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-047",
+   "pos": [1300, -4050],
+   "gate_m": 1795,
+   "reactor_m": 779,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0.02
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-044",
+   "pos": [1550, -4000],
+   "gate_m": 1797,
+   "reactor_m": 887,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-077",
+   "pos": [2900, -2050],
+   "gate_m": 1858,
+   "reactor_m": 437,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-067",
+   "pos": [2900, -2550],
+   "gate_m": 1865,
+   "reactor_m": 515,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-080",
+   "pos": [3000, -2250],
+   "gate_m": 1945,
+   "reactor_m": 301,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-070",
+   "pos": [1150, -4250],
+   "gate_m": 1980,
+   "reactor_m": 580,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-065",
+   "pos": [1550, -4200],
+   "gate_m": 1990,
+   "reactor_m": 704,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-068",
+   "pos": [1350, -4250],
+   "gate_m": 2000,
+   "reactor_m": 588,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-072",
+   "pos": [2950, -2950],
+   "gate_m": 2012,
+   "reactor_m": 805,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-069",
+   "pos": [2850, -3200],
+   "gate_m": 2020,
+   "reactor_m": 950,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-061",
+   "pos": [2450, -3750],
+   "gate_m": 2032,
+   "reactor_m": 1630,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0.02
+   },
+   "reactors": [1, 3]
+  },
+  {
+   "id": "jezero-078",
+   "pos": [3050, -2700],
+   "gate_m": 2040,
+   "reactor_m": 537,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-064",
+   "pos": [2150, -4000],
+   "gate_m": 2046,
+   "reactor_m": 716,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-081",
+   "pos": [950, -4350],
+   "gate_m": 2081,
+   "reactor_m": 549,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-090",
+   "pos": [3150, -2500],
+   "gate_m": 2107,
+   "reactor_m": 313,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [2, 3]
+  },
+  {
+   "id": "jezero-071",
+   "pos": [2350, -3950],
+   "gate_m": 2119,
+   "reactor_m": 539,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-075",
+   "pos": [2850, -3400],
+   "gate_m": 2120,
+   "reactor_m": 750,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-073",
+   "pos": [1850, -4250],
+   "gate_m": 2132,
+   "reactor_m": 849,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-074",
+   "pos": [2650, -3700],
+   "gate_m": 2141,
+   "reactor_m": 492,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-076",
+   "pos": [2050, -4200],
+   "gate_m": 2169,
+   "reactor_m": 802,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-079",
+   "pos": [1500, -4400],
+   "gate_m": 2174,
+   "reactor_m": 506,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0.03
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-084",
+   "pos": [3050, -3150],
+   "gate_m": 2179,
+   "reactor_m": 958,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0.01
+   },
+   "reactors": [1, 3]
+  },
+  {
+   "id": "jezero-086",
+   "pos": [1250, -4450],
+   "gate_m": 2187,
+   "reactor_m": 376,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-088",
+   "pos": [3150, -2900],
+   "gate_m": 2187,
+   "reactor_m": 691,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [2, 3]
+  },
+  {
+   "id": "jezero-083",
+   "pos": [1700, -4400],
+   "gate_m": 2223,
+   "reactor_m": 637,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-082",
+   "pos": [2600, -3900],
+   "gate_m": 2244,
+   "reactor_m": 354,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-085",
+   "pos": [2850, -3650],
+   "gate_m": 2263,
+   "reactor_m": 500,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-089",
+   "pos": [3050, -3350],
+   "gate_m": 2267,
+   "reactor_m": 825,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-098",
+   "pos": [1050, -4550],
+   "gate_m": 2278,
+   "reactor_m": 326,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-087",
+   "pos": [2400, -4150],
+   "gate_m": 2310,
+   "reactor_m": 450,
+   "ground": {
+    "rough": 0.06,
+    "steep": 0.02
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-091",
+   "pos": [2000, -4400],
+   "gate_m": 2328,
+   "reactor_m": 884,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-094",
+   "pos": [2800, -3850],
+   "gate_m": 2352,
+   "reactor_m": 304,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-092",
+   "pos": [2250, -4300],
+   "gate_m": 2354,
+   "reactor_m": 618,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0
+   },
+   "reactors": [2, 3]
+  },
+  {
+   "id": "jezero-099",
+   "pos": [1450, -4600],
+   "gate_m": 2361,
+   "reactor_m": 318,
+   "ground": {
+    "rough": 0.1,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-097",
+   "pos": [3050, -3550],
+   "gate_m": 2369,
+   "reactor_m": 632,
+   "ground": {
+    "rough": 0.02,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "jezero-100",
+   "pos": [1850, -4550],
+   "gate_m": 2413,
+   "reactor_m": 683,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  }
+ ],
+ "public_reactors": {
+  "owner": "PUBLIC",
+  "design_file": "reactor-unit.json",
+  "keep_out_m": 200,
+  "positions": [
+   {
+    "pos": [1225, -4825]
+   },
+   {
+    "pos": [2850, -4150]
+   },
+   {
+    "pos": [3300, -2225]
+   }
+  ]
+ },
+ "rejected": [
+  {
+   "id": "jezero-001",
+   "pos": [1900, -2750],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-002",
+   "pos": [1900, -2550],
+   "why": [
+    "placement",
+    "program",
+    "road"
+   ]
+  },
+  {
+   "id": "jezero-003",
+   "pos": [1900, -3000],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-004",
+   "pos": [1800, -3250],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-005",
+   "pos": [1600, -3300],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-006",
+   "pos": [1400, -3400],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-007",
+   "pos": [1150, -3300],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-008",
+   "pos": [2100, -2750],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-009",
+   "pos": [2100, -2550],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-010",
+   "pos": [900, -3300],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-011",
+   "pos": [900, -3050],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-013",
+   "pos": [1200, -3500],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-014",
+   "pos": [1600, -3500],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-015",
+   "pos": [2050, -3200],
+   "why": [
+    "program",
+    "ground"
+   ]
+  },
+  {
+   "id": "jezero-017",
+   "pos": [700, -3200],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-018",
+   "pos": [1400, -3600],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-019",
+   "pos": [2300, -2750],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-021",
+   "pos": [2300, -2450],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-023",
+   "pos": [2050, -3450],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-024",
+   "pos": [2250, -3200],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-025",
+   "pos": [1750, -3650],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-026",
+   "pos": [1200, -3700],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-027",
+   "pos": [2350, -3000],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-028",
+   "pos": [1550, -3750],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-030",
+   "pos": [1000, -3750],
+   "why": [
+    "founder_area",
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-031",
+   "pos": [2000, -3650],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-032",
+   "pos": [2500, -2800],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-033",
+   "pos": [1350, -3850],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-035",
+   "pos": [2250, -3500],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-036",
+   "pos": [2450, -3200],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-038",
+   "pos": [2550, -3000],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-042",
+   "pos": [2000, -3850],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-045",
+   "pos": [2200, -3750],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-046",
+   "pos": [2450, -3500],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-051",
+   "pos": [2250, -1900],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-052",
+   "pos": [2000, -2000],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-053",
+   "pos": [1800, -2150],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-054",
+   "pos": [1750, -1950],
+   "why": [
+    "placement",
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-055",
+   "pos": [2650, -3250],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-056",
+   "pos": [1050, -4050],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-057",
+   "pos": [2750, -3000],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-058",
+   "pos": [1850, -4050],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-059",
+   "pos": [2650, -3450],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-060",
+   "pos": [2850, -2750],
+   "why": [
+    "program"
+   ]
+  },
+  {
+   "id": "jezero-093",
+   "pos": [750, -4400],
+   "why": [
+    "placement"
+   ]
+  },
+  {
+   "id": "jezero-095",
+   "pos": [2600, -4100],
+   "why": [
+    "placement"
+   ]
+  },
+  {
+   "id": "jezero-096",
+   "pos": [3100, -2050],
+   "why": [
+    "placement"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+  "format": "adf/0",
+  "name": "Pup",
+  "kind": "vehicle",
+  "parts": [
+    { "type": "box", "size": [1.5, 0.2, 0.8], "pos": [0, 0.55, 0], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "wheel", "radius": 0.34, "width": 0.22, "motor_w": 600, "steer": true, "pos": [0.6, 0.34, 0.62], "mirror": "z" },
+    { "type": "wheel", "radius": 0.34, "width": 0.22, "motor_w": 600, "pos": [-0.6, 0.34, 0.62], "mirror": "z" },
+    { "type": "battery", "chem": "lfp", "size": [0.7, 0.14, 0.6], "pos": [-0.15, 0.72, 0], "color": "#2b2d31" },
+    { "type": "computer", "size": [0.3, 0.26, 0.56], "pos": [0.5, 0.78, 0], "color": "#ff7a45" },
+    { "type": "starlink", "size": [0.45, 0.3], "pos": [-0.25, 1, 0] },
+    { "type": "cylinder", "radius": 0.02, "height": 0.2, "pos": [-0.25, 0.89, 0], "material": "aluminum" },
+    { "type": "light", "radius": 0.05, "power_w": 20, "pos": [0.76, 0.6, 0.25], "mirror": "z" }
+  ]
+}

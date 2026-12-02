@@ -1,0 +1,20 @@
+{
+  "format": "adf/0",
+  "name": "Propellant plant: Sabatier",
+  "kind": "machine",
+  "parts": [
+    { "type": "box", "size": [6.4, 0.25, 2.8], "pos": [0, 0.125, 0], "material": "aluminum", "shell": 0.008, "color": "#2b2d31" },
+    { "type": "cylinder", "radius": 0.8, "height": 4.6, "pos": [-1.3, 2.55, -0.5], "material": "stainless", "shell": 0.012, "color": "#f1ece1", "stowed": {"pos": [-0.75, 1.05, -0.5], "rot": [0, 0, 90]} },
+    { "type": "cylinder", "radius": 0.83, "height": 0.35, "pos": [-1.3, 4.2, -0.5], "material": "stainless", "shell": 0.004, "color": "#ff7a45", "stowed": {"pos": [-2.4, 1.08, -0.5], "rot": [0, 0, 90]} },
+    { "type": "cylinder", "radius": 0.42, "height": 1.9, "pos": [2.5, 1.2, -0.85], "material": "aluminum", "shell": 0.006, "color": "#8d9197", "array": {"count": [1, 1, 2], "step": [0, 0, 1]} },
+    { "type": "box", "size": [1.4, 1.2, 1], "pos": [0.9, 0.85, 0.85], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "box", "size": [1.42, 0.12, 1.02], "pos": [0.9, 1.5, 0.85], "material": "aluminum", "shell": 0.003, "color": "#2b2d31" },
+    { "type": "motor", "power_w": 3000, "radius": 0.2, "pos": [-0.6, 0.45, 0.95], "rot": [90, 0, 0] },
+    { "type": "box", "size": [3, 0.04, 2.8], "pos": [1.7, 2.64, 0], "material": "aluminum", "shell": 0.0015, "color": "#f1ece1" },
+    { "type": "cylinder", "radius": 0.04, "height": 2.37, "pos": [3.15, 1.435, 1.3], "material": "aluminum", "shell": 0.003, "color": "#8d9197", "mirror": "z" },
+    { "type": "cylinder", "radius": 0.04, "height": 2.37, "pos": [1.75, 1.435, 1.3], "material": "aluminum", "shell": 0.003, "color": "#8d9197", "mirror": "z" },
+    { "type": "computer", "size": [0.4, 0.3, 0.4], "pos": [-2.75, 0.4, 0.95] },
+    { "type": "starlink", "size": [0.59, 0.38], "pos": [1.7, 2.69, 0.85] },
+    { "type": "light", "radius": 0.11, "power_w": 60, "pos": [3, 0.6, 1.2] }
+  ]
+}
