@@ -132,7 +132,8 @@ test('full manifests and design lists reuse stored stats and refresh stale rows 
   store.refreshDesignStats = () => assert.fail('A current row should never be recomputed');
   assert.deepEqual(await game.manifest(player), manifest);
   assert.deepEqual(await game.list(query, player), list);
-  assert.deepEqual((await game.get(saved[0].id, player)).stats, saved[0].stats);
+  const { can_ship, cannot_ship, keep_out_m, ...gotStats } = (await game.get(saved[0].id, player)).stats;
+  assert.deepEqual(gotStats, saved[0].stats);
 
   const stale = db.prepare("UPDATE design_stats SET version = ?, stats_json = '{}', summary_json = '{}' WHERE design_id = ?");
   for (const { id } of saved) stale.run(DESIGN_STATS_VERSION - 1, id);

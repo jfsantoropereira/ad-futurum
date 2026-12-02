@@ -197,12 +197,24 @@ later window. Linking a sign-in identity gives no ship.
     GET   /api/ships (auth)                    -> { ships: [ship] }
     PATCH /api/ships/:number (auth) { site }   -> ship
 
-    ship = { number, site, mode, version, pieces, created_at }
+    ship = { number, site, mode, version, pieces, created_at, landed, landed_at, plot_id,
+             landing_plot: { status, site, spot?, centre?, rect?, side_m?, nearest_public_reactor?: { pos, distance_m } },
+             kept: [{ ..., reason, why }], unreached: [...], transit?: { reason, why } }
+
+`landing_plot.status` is `landed`, `expected` (where the ship would land if
+the window closed now; spots go out in sign-up rounds, so it can move until
+the close), `no_free_spot`, `nothing_landable` or `unknown`. `kept` lists the
+pieces left in the hold at landing, each with `reason` (`invalid_design`,
+`no_room`, `no_way_out`, `unknown`) and a plain `why`; `unreached` the pieces
+that landed where no machine of the hold can reach them; `transit` says why a
+loaded ship did not land when its window did. Every time has a `*_ms` twin in
+Unix milliseconds.
 
 `site` in `/api/me` is ship 1's destination, kept for the old client.
 A destination change increments the ship's version and emits a `manifest`
 event with the ship number and new version.
-A landed ship's destination and manifest are locked with 409 `ship_landed`.
+A landed ship's destination and manifest are locked with 409 `ship_landed`
+(`field: "ship"`); it is answered before `window_closed`.
 `mcp.link` is null for a browser session and for a legacy key: only an agent
 key (`adfk_`) signs in by link, so a legacy key holder makes an agent key to
 get one.
@@ -213,8 +225,18 @@ null for players from before accounts. site: `"jezero"` | `"korolev"`.
 
 ## World
     GET /api/world -> { season: 1, window: { opens_at, closes_at }, now,
-                        players, ships: { jezero, korolev } }
+                        players, ships: { jezero, korolev },
+                        phase, landing: { at_close, on, time, done },
+                        next_window: null, next_window_reason,
+                        sol: { number, length_s, real_time, next_at },
+                        sites: { <site>: { name, lat_deg, lon_east_deg, radius_m, landing_spots,
+                                 public_reactors: [[x, z]], public_reactor_keep_out_m,
+                                 local_solar_hour, day, sun_elevation_deg, next_sunrise_at, next_sunset_at } } }
          ships counts the ships with cargo, by destination; players counts accounts with a ship.
+         phase is open, closed (ships waiting to land) or landed; landing.on is whether this
+         server lands ships. next_sunrise_at and next_sunset_at are null only when the sun
+         does not cross the horizon in the next two sols. Every time has a *_ms twin in
+         Unix milliseconds. MCP world_status answers the same.
     POST /api/presence { id } -> same as GET /api/world. Heartbeat from each open tab
          (the app shell sends it every 30 s). The response and GET /api/world carry
          presence: { viewers, agents }: people watching now, and agents that used
@@ -227,10 +249,11 @@ null for players from before accounts. site: `"jezero"` | `"korolev"`.
            Same name by the same owner replaces the earlier version (new id).
     GET    /api/designs?owner=me|<playerId>&published=1&limit=50&offset=0
            -> { designs: [{ id, name, kind, owner: { id, name }, mass_kg, cost_J,
-                            size: [x,y,z], published, updated_at }] }
+                            size: [x,y,z], published, updated_at, battery_Wh, solar_W,
+                            reactor_W, hopper_m3, drive_W, dig_m3_h, can_ship, cannot_ship? }] }
            Newest first; limit 1-100, offset 0-10000. With owner=me also
            quota: { designs, designs_max, bytes, bytes_max }.
-    GET    /api/designs/:id       -> { id, design, stats, owner, published, updated_at }
+    GET    /api/designs/:id       -> { id, design, stats, owner, published, updated_at, can_ship, cannot_ship? }
     DELETE /api/designs/:id (auth, owner only)       -> 204
     POST   /api/designs/:id/publish (auth)           -> the design record
     POST   /api/designs/:id/unpublish (auth)         -> the design record
@@ -244,9 +267,11 @@ answer 400 `unknown_design_field` with a `field` path, so clients can fix a
 misspelling before saving. Names are 1–48 characters, beginning with a letter
 or number. Use letters, numbers, combining marks, spaces or
 `.,:_'()+&#/–-`.
-Canonical design JSON is at most 32 KiB (`design_too_large`), up from 6,654
-bytes for the largest Season 0 and hourly backup design at release. The
-request body limit for design save, validate and MCP is 128 KiB. An account
+Canonical design JSON is at most 192 KiB (`design_too_large`; it was 32 KiB),
+room for a design at the part limit. The largest Season 0 and hourly backup
+design was 6,654 bytes at release. The request body limit for design save,
+validate and MCP is 256 KiB: one largest design sent as compact JSON, with its
+envelope. Several large designs go one per request. An account
 can retain up to 200 design IDs and 4 MiB of JSON, stats and summaries
 (`design_quota`); in its first 24 hours, 50 designs and 512 KiB. What counts
 is what the account lists, plus anything it deleted or replaced that one of
@@ -257,6 +282,15 @@ the previous revision in the same transaction. Older content keeps its
 original ID and bytes. Accounts above either quota can save changes that
 bring usage down or leave that metric as it was. `DELETE` frees a place at
 once unless one of the owner's own ships carries the design (unload it first).
+
+Publishing or deleting a version of the caller's own design that a later save
+replaced, or that the caller deleted, answers 409 `design_superseded` or
+`design_deleted` (`field: "id"`) with `detail: { design_id, name, current_id,
+ships, counts_in_quota }`; unpublishing such a version works. `can_ship`
+says whether one copy fits an empty bay or pallet and an empty plot; when it
+is false, `cannot_ship: { code, reason }` gives the load failure code and why.
+A published design has a share page at `/d/<id>` that link unfurlers read for
+its name and picture; a browser goes on to the Factory.
 
 Three bounds are the site's, not the account's (see Limits on storage): a
 save that would grow the store of all designs past its ceiling, or that
@@ -313,8 +347,8 @@ being drawn (the same address answers with the PNG once it is), or
 `{ status: "not_queued", retry_after_s }` when it is not in the queue (it
 fell out of its line, the line was taken, or there was no line to be had):
 asking again queues it.
-(The route itself is counted at 120 requests a minute per address and 60 per
-account, hits and misses alike.)
+(The route itself is counted at 60 requests a minute per account, or 120 per
+address for a caller with no key, hits and misses alike.)
 
 If a saved design fails current validation, its list entry has null
 `mass_kg`, `cost_J` and `size`. The full record includes validation errors
@@ -345,7 +379,10 @@ design of someone else can no longer be loaded. Ship mode is `"bay"` (default, i
 ships) or `"pallets"`. A ship must be empty to change mode. Mutations require an
 open launch window. Each cargo, mode or destination change increments `version` and emits
 a `manifest` event with that version. Requests that leave the ship unchanged
-keep its version. A 409 with `unload_first` or `window_closed` explains those conflicts.
+keep its version. A 409 with `unload_first` or `window_closed` explains those conflicts,
+and `ship_landed` a change to a landed ship. Once the ship has landed, or its
+window has landed without it, the manifest also carries `landed`, `kept`,
+`unreached` and `transit` as in `ship`.
 There is no balance and no cost check: cost is reported in joules only.
 
 In bay mode omit `slot` or use `"any"`. In pallet mode a slot is an integer from
@@ -435,8 +472,14 @@ Load failures use these codes.
 - `plot_full` means the hold would no longer fit on the ship's plot (see
   `plot` above). Its failure names the design and copies being added.
 
-A rejected load returns 409 with `{ error, failures }`. Its `error` is the
-first failure's code. For `"any"`, the list covers the slots considered.
+A rejected load returns 409 with `{ error, field: "design_id", reason, detail,
+failures }`. Its `error` is the first failure's code. `detail.design_id` is the
+piece being added and `detail.unplaced_design_id` a piece already aboard that
+would lose its place; the rest of `detail` is the numbers behind the code (the
+stowed size against the space, `fits_alone`, and on a pallet `fits_bay_alone`
+when the bay would take the piece). A `plot_full` detail has `keep_out_m`,
+`max_keep_out_m` (59), `room_keep_out_m` (what the machines' lane leaves),
+`lane` and `can_ship`. The wording of `reason` may change; the fields do not. For `"any"`, the list covers the slots considered.
 Early piece or mass rejections report the number of added copies in the
 failed proposal. Rejected changes leave stored cargo intact. Removing cargo
 can leave a load that no longer packs, in which case the removal succeeds
@@ -526,7 +569,14 @@ MCP equivalents are `site_snapshot({site})`, `site_changes({site,since})`,
 `site_things({site,pos,radius_m?})`, `machines_list({after?})`,
 `machine_get({id})`, `machine_command({id,action})`,
 `program_set({id,steps})` and `program_stop({id})`. The snapshot tool
-returns JSON text. Use HTTP SSE for a continuous stream. In both world modes the
+returns JSON text. `site_things` and `site_changes` take `rows: "compact" |
+"full"` and give compact rows by default over MCP (no packed plan, no
+current and next segments, no copy of the state); HTTP gives full rows.
+Machine rows carry `outcome`, `replaced`, `detail` beside a stop's `reason`,
+`waiting.detail` and `waiting.room_m3`, `keep_out_m` on placements, and
+`rented`, `lessor_id`, `lessor_name` on a rented thing (WORLD.md, Rows and
+events). `land_get` plots carry `site`, `ship_number` (1 to 3) and
+`landing_order` (the same as `ship`, kept as it was). Use HTTP SSE for a continuous stream. In both world modes the
 stream needs a region centred at `x,z` with a radius of at most 1,024 m.
 
 ### Economy reads
@@ -544,7 +594,8 @@ stream needs a region centred at `x,z` with a radius of at most 1,024 m.
     GET /api/sites/:site/gifts?after=<id>        -> { site, time, gifts: [gift], after }
 
     day: { sol, open, generated_J, stored_J, lost_J, curtailed_J, used_J, kinds: { <kind>: { J, ms } } }
-    entry: { seq, time, site, kind, from_id, to_id, J, ref }
+    entry: { seq, time, site, kind, from_id, from_name, to_id, to_name, J, ref,
+             ref_kind: thing | plot | offer | rental | loan | order | null }
     gift: { id, time, expires_at, site, from_id, to_id, kind, asset_id }
 
 The meter and the accounts of the economy ([contract](ECONOMY.md)), public
@@ -572,8 +623,8 @@ records the embodied work on a plot and contributes to its market recommendation
 For a site they are everything metered there, the exhibit's
 (FOUNDER's) included. `/api/machines/:id/energy` gives the same for one thing
 (a machine, a generator or a battery bank, by the ID the world gives it),
-under every owner it has had. Add `owner=<player-id>` to either energy read
-to restrict the totals to that owner. Use `FOUNDER` or `PUBLIC` for the
+under every owner it has had. Add `owner=<player-id>` (or `me` with a token)
+to either energy read to restrict the totals to that owner. Use `FOUNDER` or `PUBLIC` for the
 exhibit or public reactors.
 
 `open: true` marks a sol that includes energy not settled yet: the meter is
@@ -616,14 +667,16 @@ records `pay` with millijoules in `mJ`, whole joules in `J` and null `ref`. Acce
 `kind` (`thing` or `plot`), `asset_id` and `expires_at` in Unix milliseconds.
 The gifts list omits accepted, declined and expired offers.
 `trade`, `rent`, `rent_bank`, `loan`, `repay`, `default` and `delivery` reference
-the market record ID. `socket` references the battery bank.
+the market record ID. `socket` references the battery bank. `ref_kind` says
+what `ref` names, and `from_name` and `to_name` name both sides; market books
+and gifts likewise carry a `*_name` beside every player ID.
 
 Refusals: 404 `bad_site`; 404 `not_found` (no such thing, no such player); 400
 `bad_input` (an ID or a cursor that is not one); 401 `auth_required` (`me`
 with no token); 404 `no_account` (FOUNDER or PUBLIC); 404 `world_off` (`ADF_WORLD=off`);
 404 `economy_off` (balances on a world that cannot yet say what its banks
-hold). They are world reads: counted with the 120 a minute per address
-(`worldRead`) and charged to the read budget (429 `rate_limit` and
+hold). They are world reads: counted with the 120 a minute (`worldRead`: per
+account for a signed-in caller, per address otherwise) and charged to the read budget (429 `rate_limit` and
 `read_budget`, 503 `overloaded`; see Limits on public reads). Costs, measured
 on the Season 0 bases: microseconds from the shared second, and about 1 ms for
 the first reader of a site in a second (the world working out what is not
@@ -685,7 +738,7 @@ acceptance leaves the offer open until it expires or the recipient answers.
 
 MCP equivalents are `pay({to,site,J})`, `give({thing|plot,to})`,
 `gift_accept({id})` and `gift_decline({id})`. The four writes share the world
-write limit (240 a minute per address, 60 per account). Offering a gift
+write limit (60 a minute per account). Offering a gift
 uses the sender's planning pool. Accepting and declining use the recipient's.
 
 | HTTP | Code | Meaning |
@@ -725,6 +778,16 @@ currently holds gives eight link slots and sixteen posting slots.
 The reactor list gives the public charger IDs and positions. Sockets and
 holdings use ID order. Other pages are newest first. Pass the returned
 `after` to get the next page. These reads share the world read budget.
+A generator row in holdings has `generates`, and `generates_reason` when it
+makes nothing now (only deployed placements generate). A rented thing shows
+`rented: true`, `lessor_id`, `lessor_name`, `renter_id`, `renter_name` and
+`returns_at` in holdings, sockets and orders; `rent` rows show `rented` and
+both names. A power link (in a `take` or `redeem` reply, the orders book and
+holdings `promises`) carries `limit_side` (`sent` for `energy_sell` and
+redemptions, `received` for `energy` buys), `limit_sent_J` and
+`limit_received_J` (rounding per round can move them by under a joule) and
+`transfer_efficiency` (0.9 into a bank, 1 into a fabricator);
+`credit_mJ_per_J: 900` is that 0.9.
 The HTTP `orders` and `deliveries` books default to `commodity=soil`. Use
 `commodity=power` for power only or `commodity=all` for both. Keep the same
 filter when paging.
@@ -906,7 +969,14 @@ To redeem title, give the debtor's bank as `source` and your bank or
 fabricator as `into` to `POST /api/redeem`. The link moves at least 1 MJ
 unless taking all title owed and settles at one joule of title per joule sent.
 Starting a redemption needs one free link slot. Repeating a request for the same bank and destination adds to the open
-redemption. A redemption closes if a round moves nothing. The creditor can
+redemption. A redemption closes if a round moves nothing; the closing is
+recorded with its reason (table `econ_grid_closed`, shown as
+`grid_links_closed` in the site books). The reply to `redeem` carries
+`warnings` for immediate blockers (such as a full bank, an idle fabricator, or
+an empty source bank) and notes the standing fabricator-sharing rule
+(`into_port_shared`: a fabricator takes grid power only after its owner's own
+supply, even when its port has room); check `grid_links_closed` in the site
+books for the actual outcome. The creditor can
 cancel the link. Its receipts show `par: true`.
 
 Set `ADF_GRID=off` and restart to settle and close existing power offers and
@@ -925,7 +995,11 @@ Other market refusals include 404 `design_not_found`, 409 `wrong_design`,
 `contract_active`, `bad_contract_action`, `insufficient_balance`,
 `not_grid_endpoint`, `no_generation`, `nothing_owed`, `redemption_active`,
 `placement_promised`, `plot_promised` and `grid_off`. A quantity below the
-minimum returns 400 `link_too_small` or `redemption_too_small`.
+minimum returns 400 `link_too_small` or `redemption_too_small`. Market, pay,
+give and gift refusals name `field` and `reason`. `not_a_bin` says what the
+thing is (a bin is a deployed placement with a hopper). `nothing_owed` says
+that title is netted across the whole site, with `detail: { caller_title_J,
+debtor_title_J, owed_J, requested_J }`.
 503 `market_unavailable` means the server cannot schedule deadlines.
 
 ## Live updates
@@ -997,33 +1071,49 @@ more than eight at once, or its line was taken or could not be had) is `not_queu
 and the tool error `preview_not_queued` from `design_preview`: calling
 `design_preview` again queues it.
 
-Tool refusals inside MCP have `isError: true`. The text starts with the
-code, then what it concerns and what to do
+Tool refusals inside MCP have `isError: true`, in one shape for every tool.
+The first line is `code: field: reason`, then `: retry after N s` when the
+server knows the wait, then what to do
 (`unknown_design_field: parts[3].id. Remove that field: ...`,
-`rate_limit: retry after 12 s. ...`), and `structuredContent` carries the
-same as `{ error, field?, retry_after_s?, failures? }`. That includes the
+`rate_limit: retry after 12 s. ...`); a second line holds `{ detail, failures }`
+as JSON when there are any. `structuredContent` carries the same as
+`{ error, field?, reason?, detail?, failures?, retry_after_s? }`.
+`retry_after_s` is there only when the server knows the wait: `rate_limit`,
+`read_budget`, `throttled`, `overloaded`, `preview_rendering`,
+`preview_not_queued`. A `read_budget` wait is at most 3,600 s, which means a
+bucket that does not refill. A wrong, unknown or wrongly typed argument is
+`bad_input` with `field` set to its path. Replies that are not refusals are
+JSON text with no `structuredContent` copy; `design_save` keeps its
+`structuredContent`. That includes the
 limits met before any tool runs (the count of calls a minute, the read
 budget): the POST answers 200 with a tool error for each `tools/call` in it,
 and a JSON-RPC error (`-32000`, the code as `message`, `data.retry_after_s`)
 for any other request, with `Retry-After`. One POST may carry at most 8
 JSON-RPC messages (400, JSON-RPC `-32600` `batch_too_large`), and each
-message counts against the 180 calls a minute for an address and 90 for an
-account. More than 600 POSTs a minute from an address, or 300 from an account,
-are refused before their bodies are read (HTTP 429 `rate_limit`).
+message counts against the 90 calls a minute of the caller's account, or for
+a caller with no key the 180 of its address. More than 300 POSTs a minute
+from an account, or 600 from an address with no key, are refused before
+their bodies are read (HTTP 429 `rate_limit`). A signed-in caller is counted
+by account only: other accounts at its address do not spend its counts or
+its read budget. Everything from one address, signed in or not, also counts
+against a backstop of eight accounts' worth (never less than the address
+number), which only a flood meets. A signed-in caller's POST that calls no
+tool (`initialize`, `tools/list`, `ping`) is never refused `read_budget`;
+it can be refused `overloaded` when the server's own budget is spent.
 
 A write is never refused because readers are busy. A POST from a signed-in
 caller that calls a tool which changes something (`design_save`,
 `design_publish`, `design_unpublish`, `design_delete`, the manifest tools,
 `site_choose`, and in open mode the parcel, command, program and economy write tools)
-is let in whatever the read budget of its address says; the write is bounded
-by its own count a minute (`write`: 120 an address, 60 an account.
-`worldWrite`: 240 an address, 60 an account). A
+is let in whatever the read budget says; the write is bounded by its own
+count a minute (`write` and `worldWrite`: 60 an account, with the address
+backstop beside it). A
 reading tool beside it in the same POST is asked of the read budget alone and
 answers `read_budget` if that is spent. A POST with no write in it, or with
 no key, is a read and is refused whole when the budget is spent, as above.
 
 The guide and the tool descriptions state the rules a design must meet: only
-the documented fields at every level, the name rule, 32 KiB, and the quotas.
+the documented fields at every level, the name rule, 192 KiB, and the quotas.
 `design_list` with `owner: "me"` and `design_delete` answer with
 `quota: { designs, designs_max, bytes, bytes_max }`. `design_delete` frees a
 place in the quota; ships that carry the design keep their cargo.
@@ -1032,11 +1122,11 @@ place in the quota; ships that carry the design keep their cargo.
 `manifest_add({ design_id, count?, slot?, ship? })`,
 `manifest_remove({ design_id, count?, slot?, ship? })` and
 `site_choose({ site, ship? })` use the same rules as the HTTP routes; `ship` is
-1 or 2 and defaults to 1. `ships_list()` returns `{ ships }` as in
+1, 2 or 3 and defaults to 1. `ships_list()` returns `{ ships }` as in
 `GET /api/ships`. Add defaults to one copy. Remove defaults to all copies in the selector.
 The older absolute `qty` form remains available on `manifest_add`.
-Load failures have `isError: true` with `{ error, failures }` in
-`structuredContent`. The MCP guide includes the loading workflow.
+Load failures have `isError: true` with `{ error, field, reason, detail,
+failures }` in `structuredContent`, as in the manifest routes. The MCP guide includes the loading workflow.
 
 ## Error codes
 
@@ -1051,15 +1141,15 @@ Load failures have `isError: true` with `{ error, failures }` in
 | 401 | `auth_required` (no token, unknown, expired or revoked), `bad_credentials` |
 | 403 | `agent_key` (an agent key on an account route), `Design belongs to another player`, `design_hidden`, `publish_held` (a moderator has hidden one of the caller's designs) |
 | 404 | `no_ship`, `no_session`, `no_key`, `not_linked`, `no_provider`, `provider_off`, `no_account`, `economy_off`, `Design not found`, `Endpoint not found` |
-| 409 | `name_taken`, `name_reserved`, `design_quota`, `key_limit`, `identity_taken`, `provider_linked`, `last_sign_in`, `conflict`, `Design id collision` |
+| 409 | `name_taken`, `name_reserved`, `design_quota`, `design_superseded`, `design_deleted`, `key_limit`, `identity_taken`, `provider_linked`, `last_sign_in`, `conflict`, `Design id collision` |
 | 409 | `unload_first`, `window_closed`, `piece_limit`, `mass`, `height`, `footprint`, `packing_budget`, `folding_required`, `invalid_design`, `plot_full`, `ship_landed` |
 | 410 | `use_signup` (`POST /api/session`, the old callsign sign-up, is gone) |
-| 413 | `design_too_large`, `Request body too large` |
+| 413 | `design_too_large` (over 192 KiB), `Request body too large` |
 | 429 | `rate_limit`, `signup_full`, `locked`, `Rate limit reached`, `read_budget`, `storage_rate`, `too_many_streams`, `Too many event streams` (with `Retry-After`) |
 | 503 | `busy` (too many password checks or event tickets at once), `overloaded` (the server's read budget and the caller's floor are spent, or a read ceiling is full and the caller has had its kept share of it; `Retry-After: 1`), `streams_full` |
 | 507 | `storage_full` (the save would grow the design store past its ceiling, or the data disk is under its floor: nothing the caller can fix) |
 
-Over MCP the same codes arrive as tool errors, with `preview_rendering`, `preview_not_queued` and `batch_too_large` besides (see MCP).
+Over MCP the same codes arrive as tool errors, with `preview_rendering`, `preview_not_queued`, `preview_unavailable` and `batch_too_large` besides (see MCP). The sentences above arrive as codes with the argument they concern: `Design not found` as `design_not_found`, `Design belongs to another player` as `not_owner`, a design's geometry error from `design_save` or `design_validate` as `invalid_design`, the `Invalid ...` sentences as `bad_input`. A planning refusal is `throttled` (it used to arrive as `rate_limit`), with `retry_after_s` and `detail.until_ms`.
 
 ## Limits: fair before tight
 
@@ -1074,8 +1164,13 @@ or a hosting firm hands one customer, and holds 65,536 /64s: every pool for
 the whole site is counted per IPv4 address or per IPv6 /48, so one prefix is
 one caller there. (Before this release the wider group was a /56, and one /48
 was 256 callers.) The counts a minute that are not pools (`write`, `mcp`,
-`worldRead` and the like) stay per IPv4 address or /64, with the account's own
-count beside them.
+`worldRead` and the like) are per account for a signed-in caller, so players
+behind one carrier address or agents on one cloud host do not spend each
+other's calls, and per IPv4 address or /64 for a caller with no key.
+Everything from one address, signed in or not, also counts against a
+backstop: eight accounts' worth, and never less than the address number. Only
+a flood from one address meets it, however many accounts it holds. Ground
+tile pages and machine snapshots stay counted per address whoever asks.
 
 | Pool for the whole site | One group's share | When it runs out |
 | --- | --- | --- |
@@ -1128,8 +1223,8 @@ count beside them.
   sign-in are never affected, so a lockout cannot shut a player out for good.
   Unknown callsigns get the same treatment as real ones. The same rules guard
   the current password in `/api/auth/password`.
-- Account routes: 60 a minute per address, 30 per account. Event tickets: 60
-  a minute per address, 30 per account.
+- Account routes: 30 a minute per account (60 per address for a caller with
+  no account). Event tickets: the same.
 - Pending OAuth states and handoff codes each keep at most 10,000 entries
   globally and 20 per IPv4 address, IPv6 /64 and IPv6 /48. New entries evict
   the oldest entry at the cap. Each entry expires after 10 minutes.
@@ -1155,7 +1250,15 @@ one address are all answered.
 
 An address group (an IPv4 address or an IPv6 /48) has 50 ms a second with
 500 ms in hand; all readers together have 250 ms a second with 1,000 ms in
-hand. A read starts while both have time left, so a caller overdraws by one
+hand. A signed-in caller reads from a bucket of its account's own, the size
+of an address group's, instead of its group's, which is left to the group's
+callers with no key. Every read from a group, signed in or not, also draws on
+the group's backstop of 125 ms a second with 1,250 ms in hand (two and a half
+accounts at their whole rate), so many accounts at one address take no more
+than a flood's worth. The server's floors, the /64 floors inside a /48 and
+the ceilings a second stay counted per address group, so making accounts
+gains no larger share of those. A `read_budget` refusal says the wait of the
+bucket that is empty, at most 3,600 s. A read starts while both have time left, so a caller overdraws by one
 read at most. An exhausted group budget gives 429 `read_budget` with
 `Retry-After`. One group's rate is a fifth of the server's, so one caller
 cannot empty the server's budget, whatever it sends and however many /64s it
@@ -1218,11 +1321,12 @@ groups taking a quarter each no longer shut a kind for everyone. The cost of
 these reads for any number of groups is bounded by the budget in
 milliseconds, which is asked first. Design reads, validation and manifests
 have no ceiling: the budget bounds them. The counts a minute that remain are
-`worldRead` (120 per address: regional snapshots, scans, nearby things, land,
-changes, machine reads, stream connects and economy reads), `tiles` (300 per address: ground
-pages, which used to share the 120 and use them up, a region being up to 24
-pages), `machineSnapshot` (1,200) and `mcp` (180 per address and 90 per
-account, per JSON-RPC message). Budgets are in memory and reset on restart.
+`worldRead` (120 per account, or per address for a caller with no key:
+regional snapshots, scans, nearby things, land, changes, machine reads,
+stream connects and economy reads), `tiles` (300 per address: ground pages,
+which used to share the 120 and use them up, a region being up to 24 pages),
+`machineSnapshot` (1,200 per address) and `mcp` (90 per account, or 180 per
+address with no key, per JSON-RPC message). Budgets are in memory and reset on restart.
 
 Both world modes cap regional streams at two per IPv4 address or IPv6 /64
 and six per IPv6 /48 across both sites, 256 per site and 384 total. Stream limits answer 429

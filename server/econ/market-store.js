@@ -38,6 +38,10 @@ export function makeMarketStore(db, sql, settlePayments) {
       site TEXT NOT NULL, id INTEGER NOT NULL, time INTEGER NOT NULL, error TEXT NOT NULL,
       PRIMARY KEY(site, time, id)
     ) STRICT, WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS econ_grid_closed (
+      site TEXT NOT NULL, id INTEGER NOT NULL, time INTEGER NOT NULL, note TEXT NOT NULL,
+      PRIMARY KEY(site, time, id)
+    ) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS econ_holds (
       id INTEGER PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT NOT NULL, mJ INTEGER NOT NULL CHECK(mJ > 0),
       J REAL GENERATED ALWAYS AS (mJ / 1000.0) VIRTUAL,
@@ -138,6 +142,12 @@ export function makeMarketStore(db, sql, settlePayments) {
       ON CONFLICT(site) DO UPDATE SET next = excluded.next, sample = excluded.sample`).run(site, next, JSON.stringify(sample)),
     clearGridClock: (site) => sql('DELETE FROM econ_grid_clock WHERE site = ?').run(site),
     stopGridLink: (site, id, time, error) => sql('INSERT INTO econ_grid_stopped VALUES (?, ?, ?, ?)').run(site, id, time, error),
+    // Links the grid closed by its rules (not failures, which go to econ_grid_stopped
+    // and fail the audit): { id, time, code, reason, detail }.
+    closeGridLink: (site, id, time, note) => sql('INSERT OR REPLACE INTO econ_grid_closed VALUES (?, ?, ?, ?)')
+      .run(site, id, time, JSON.stringify(note)),
+    closedGridLinks: (site) => sql('SELECT id, time, note FROM econ_grid_closed WHERE site = ? ORDER BY time DESC, id LIMIT 50').all(site)
+      .map(({ id, time, note }) => ({ id, time, ...JSON.parse(note) })),
     stoppedGridLinks: (site) => sql('SELECT id, time, error FROM econ_grid_stopped WHERE site = ? ORDER BY time DESC, id LIMIT 50').all(site),
     gridMeter: (site, owner, sol) => sql(`SELECT thing_id, kind, mJ FROM econ_meter
       WHERE site = ? AND sol = ? AND kind IN ('curtailed','stored','store_loss','deposit','deposit_loss','discharged','build','grid_surplus')
@@ -189,8 +199,10 @@ export function makeMarketStore(db, sql, settlePayments) {
       terms.renter_mJ = Math.max(0, renter_mJ + mJ + fromLessor);
       this.setTerms(rental.id, terms);
     },
+    // A rental is always of a thing. Naming the asset kind lets the (asset_kind, asset_id) index
+    // answer this: holdings and sockets ask it for every row they show.
     rental: (id) => sql(`SELECT owner_id AS lessor_id, taker_id AS renter_id, due AS returns_at FROM econ_market
-      WHERE kind = 'rent' AND asset_id = ? AND taker_id IS NOT NULL`).get(id),
+      WHERE asset_kind = 'thing' AND asset_id = ? AND kind = 'rent' AND taker_id IS NOT NULL`).get(id),
     placementPledge: (id, owner, time) => sql(`SELECT 1 FROM econ_market WHERE kind = 'loan' AND asset_kind = 'thing'
       AND asset_id = ? AND owner_id = ? AND ${live} LIMIT 1`).get(id, owner, time),
     estates: (owner, site) => sql(`SELECT id FROM things WHERE owner_id = ? AND site = ?

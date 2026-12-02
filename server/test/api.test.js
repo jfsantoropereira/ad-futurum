@@ -13,6 +13,9 @@ const box = (name, size = [1, 1, 1], material = 'aluminum') => ({
   format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material }],
 });
 
+// Refusals also carry field, reason and detail (server/test/play-cargo-load.test.js checks those).
+const codeAndFailures = ({ error, failures }) => ({ error, failures });
+
 test('sessions, bearer keys, ship destination, catalog and persistent world', async (t) => {
   const f = await fixture(t, { publicUrl: 'https://colony.example/' });
   const initial = await f.json('/api/world');
@@ -62,13 +65,16 @@ test('canonical design ids, ownership, publishing, replacement and deletion', as
   const bob = await f.signup('Bob');
   const design = box('Tiny');
   const validated = await f.json('/api/designs/validate', { method: 'POST', body: { design } });
-  assert.deepEqual(validated, computeDesign(design));
+  // Beside the stats: whether it could ship and its keep-out (play-cargo-ship.test.js).
+  const { can_ship, keep_out_m, ...validatedStats } = validated;
+  assert.deepEqual([can_ship, keep_out_m], [true, 0.71]);
+  assert.deepEqual(validatedStats, computeDesign(design));
   await f.json('/api/designs', { method: 'POST', body: { design } }, 401);
   const save = (token, design) => f.json('/api/designs', { method: 'POST', token, body: { design, stats: { mass_kg: 0 } } });
   const a = await save(alice.token, design);
   const canonical = '{"format":"adf/0","kind":"structure","name":"Tiny","parts":[{"material":"aluminum","size":[1,1,1],"type":"box"}]}';
   assert.equal(a.id, createHash('sha256').update(canonical).digest('hex').slice(0, 12));
-  assert.deepEqual(a.stats, validated);
+  assert.deepEqual(a.stats, validatedStats);
   const same = { parts: [{ size: [1, 1, 1], material: 'aluminum', type: 'box' }], name: 'Tiny', kind: 'structure', format: 'adf/0' };
   assert.equal((await save(bob.token, same)).id, a.id);
   const b = await f.json(`/api/designs/${a.id}`, { token: bob.token });
@@ -140,7 +146,7 @@ test('manifest constraints, retained revisions, SSE and transactional errors', a
   const heavy = await save(box('Heavy', [5, 5, 5], 'steel'));
   const costly = await save(box('Costly', [4, 3, 4], 'titanium'));
   const oversized = await save(box('Oversized', [8, 0.01, 8], 'hdpe'));
-  assert.deepEqual(await set(heavy.id, 1, 409), {
+  assert.deepEqual(codeAndFailures(await set(heavy.id, 1, 409)), {
     error: 'mass', failures: [{ design_id: heavy.id, qty: 1, reason: 'mass' }],
   });
   assert.equal((await set(costly.id, 1, 409)).error, 'mass');
@@ -204,7 +210,7 @@ test('relative changes apply to what the server holds and every change bumps the
   assert.equal((await post({ add: -1, slot: 0 })).version, v);
   assert.equal((await post({ add: 0 })).version, v);
   // the same limits and failure codes, and a refusal leaves the version alone
-  assert.deepEqual(await post({ add: 51, slot: 2 }, 409), {
+  assert.deepEqual(codeAndFailures(await post({ add: 51, slot: 2 }, 409)), {
     error: 'piece_limit', failures: [{ design_id: id, qty: 51, reason: 'piece_limit', slot: 2 }],
   });
   assert.equal((await get()).version, v);
@@ -307,7 +313,7 @@ test('piece caps apply to a bay, each pallet and the whole ship', async (t) => {
   await set(id, 0);
   await f.json('/api/manifest', { method: 'PATCH', token, body: { mode: 'pallets' } });
   assert.equal((await set(id, PALLET.max_pieces, 0)).placements.length, PALLET.max_pieces);
-  assert.deepEqual(await set(other.id, 1, 0, 409), {
+  assert.deepEqual(codeAndFailures(await set(other.id, 1, 0, 409)), {
     error: 'piece_limit', failures: [{ design_id: other.id, qty: 1, slot: 0, reason: 'piece_limit' }],
   });
   assert.equal((await set(id, 2 * PALLET.max_pieces)).items[1].slot, 1);

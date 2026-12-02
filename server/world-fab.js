@@ -32,6 +32,41 @@ export function startBuild(site, thing, spec, designId, time) {
     started: time, total_mJ, used_mJ: 0, soil_mJ, soil: thing.state.soil.map((v) => v * Math.min(1, fraction)) };
 }
 
+/**
+ * What would stop a build of `designId` on this fabricator, for refusing the order when it
+ * arrives: { stop, reason, detail }, or null. `full` (a command, which runs at once) also
+ * judges what may change before a program's step runs: the fabricator's plot and its
+ * owner, and whether the design exists. Without it, only what never changes: the machine
+ * is no fabricator, or the product is wider than any plot.
+ */
+export function buildRefusal(site, thing, spec, designId, { full = true } = {}) {
+  if (!isFabricator({ ...thing, deployed: true }, spec)) {
+    return { stop: 'not_fabricator', reason: 'only a fabricator builds: a placement with a fabricator, a hopper, a computer and a link',
+      detail: { thing: thing.id, kind: thing.kind, fabricator_W: spec.fabricator_W ?? 0, hopper_m3: spec.hopper_m3 ?? 0 } };
+  }
+  const plot = fabricatorPlot(site, thing);
+  if (!plot && full) return { stop: 'no_rights', reason: 'the fabricator stands on no plot of its owner, so it has nowhere to put what it builds', detail: { thing: thing.id } };
+  const design = site.buildDesign(designId, thing.owner.id);
+  if (!design) return full ? { stop: 'design_not_found', reason: 'no saved design of yours with this id that can be built', detail: { design_id: designId } } : null;
+  const kind = design.kind === 'structure' ? 'placement' : 'machine';
+  if (full && rentedPlacement(thing, plot, kind)) {
+    return { stop: 'placement_on_rented_plot', reason: 'a rented fabricator builds machines only: a structure would stay on the lessor\'s plot',
+      detail: { plot: plot.id, design_id: designId } };
+  }
+  // The same grid placeProduct searches: a product wider than the plot never finds room.
+  const model = site.model(designId), { step_m: step, inset_m: inset } = LANDING;
+  const radius = kind === 'placement' ? model.structure_radius_m : model.radius_m;
+  // Any plot is as wide as the fabricator's own.
+  const side = site.land.config.plot_side_m;
+  const margin = radius + inset, [x0, z0, x1, z1] = plot?.rect ?? [0, 0, side, side];
+  const start = Math.ceil(margin / step), cols = Math.floor((x1 - x0 - margin) / step), rows = Math.floor((z1 - z0 - margin) / step);
+  if (start > cols || start > rows) {
+    return { stop: 'no_room', reason: 'the product is too wide for the fabricator\'s plot ever to hold it',
+      detail: { design_id: designId, product_radius_m: radius, ...(plot && { plot: plot.id }), plot_side_m: Math.min(x1 - x0, z1 - z0), inset_m: inset } };
+  }
+  return null;
+}
+
 function sent(leg, time) {
   const { direct, discharged } = chargeReading(leg, time);
   return direct + discharged;
@@ -133,15 +168,49 @@ function* placeProduct(site, thing, build, time) {
   return { wait: 'no_room' };
 }
 
+/**
+ * About where a machine built now would be put: placeProduct() takes the free spot
+ * nearest the fabricator, which is just outside the fabricator's keep-out. Looked for
+ * on a few rings of sixteen points there, no more spots than `budget.spots` has left
+ * (shared by the caller across its designs). Null when none of those is free: it is a
+ * read for a warning, not the placing.
+ */
+export function productSpot(site, thing, designId, time, budget) {
+  const plot = fabricatorPlot(site, thing);
+  if (!plot) return null;
+  const model = site.model(designId), spec = site.model(thing.design_id);
+  const radius = model.radius_m, [x, z] = thing.state.pos, [x0, z0, x1, z1] = plot.rect;
+  const first = spec.structure_radius_m + radius + LANDING.gap_m + LANDING.step_m;
+  const margin = radius + LANDING.inset_m;
+  for (let ring = 0; ring < 3; ring++) {
+    const d = first + ring * 2;
+    for (let k = 0; k < 16; k++) {
+      const a = k * Math.PI / 8, pos = [x + d * Math.cos(a), z + d * Math.sin(a)];
+      if (pos[0] < x0 + margin || pos[0] > x1 - margin || pos[1] < z0 + margin || pos[1] > z1 - margin) continue;
+      if (budget.spots-- <= 0) return null;
+      if (site.clearBuild(pos, radius, 'machine', time, thing.owner.id, plot.id)) return pos;
+    }
+  }
+  return null;
+}
+
 export function* buildAction(site, thing, spec, step, time, segment) {
+  const fresh = !thing.fabrication;
   const build = thing.fabrication ?? startBuild(site, thing, spec, step.design_id, time);
   if (build.stop) return build;
   if (!site.buildable(build.design_id, thing.owner.id)) return { stop: 'design_not_found' };
+  if (fresh || build.used_mJ === 0) {
+    // Find room for the product before any soil or energy goes into it, and again
+    // while nothing has (after a wait for power, the plot may have filled). It is
+    // placed for real when done; until there is room now, nothing starts.
+    const room = yield* placeProduct(site, thing, build, time);
+    if (!room.product) return room;
+  }
   thing.fabrication = build;
   if (build.used_mJ === build.total_mJ) return yield* placeProduct(site, thing, build, time);
   power.readPower(site);
   const rounds = power.buildRounds, supply = yield* sourceFor(site, thing, time, rounds.ROUND_MS);
-  if (!supply) return { wait: 'charger_empty' };
+  if (!supply) return { wait: 'charger_empty', detail: { why: 'no bank or generator of the owner at this site has energy to spare' } };
   const { source, storage_mJ } = supply, remaining = build.total_mJ - build.used_mJ;
   const running = rounds.underWay(site, source, time, thing.id);
   const end = running.reduce((latest, leg) => Math.max(latest, leg.t1), 0);
@@ -154,6 +223,9 @@ export function* buildAction(site, thing, spec, step, time, segment) {
   const start = Math.floor((end ? Math.min(...running.map((leg) => leg.t0)) : time) / rounds.ROUND_MS) * rounds.ROUND_MS;
   const round = yield* rounds.shares(site, source, start, end);
   if (!round) return queue;
+  // A round worked out before this fabricator's wait ended left it out (a leg of it is
+  // still under way): it is counted from the next one, as a charger is.
+  if (!round.apportioned.has(thing.id)) return { ...queue, until: Math.max(round.end, rounds.nextRound(time)) };
   const grant = round.apportioned.get(thing.id) ?? 0;
   const roster = site.power.get(thing.owner.id);
   const bank = roster.banks.size > 0, storageW = bank ? grant : 0;
@@ -164,7 +236,7 @@ export function* buildAction(site, thing, spec, step, time, segment) {
   const live = yield* power.buildGeneration(site, source, time, time + span, liveGrant);
   const watts = Math.min(spec.fabricator_W, live.watts + storageW);
   const wanted = Math.floor(Math.min(remaining, watts * span, live.watts * span + storage_mJ));
-  if (!(wanted > 0)) return { ...queue, wait: 'charger_empty' };
+  if (!(wanted > 0)) return { ...queue, wait: 'charger_empty', detail: { source: source.id, stored_J: Math.floor(storage_mJ / 1000), live_W: Math.round(live.watts) } };
   let duration = Math.min(span, Math.ceil(Math.max(wanted / watts,
     live.watts ? (wanted - storage_mJ) / live.watts : 0)));
   const reserve = function* (ms) {
@@ -176,6 +248,6 @@ export function* buildAction(site, thing, spec, step, time, segment) {
   };
   let draw = yield* reserve(duration);
   if (!draw.generation_Wh && !draw.storage_Wh && duration < span) draw = yield* reserve(duration = span);
-  if (!draw.generation_Wh && !draw.storage_Wh) return { ...queue, wait: 'charger_empty' };
+  if (!draw.generation_Wh && !draw.storage_Wh) return { ...queue, wait: 'charger_empty', detail: { source: source.id, stored_J: Math.floor(storage_mJ / 1000), live_W: Math.round(live.watts) } };
   return { current: segment('build', time, duration, thing.state, thing.state, { power: draw }), boundary: true };
 }

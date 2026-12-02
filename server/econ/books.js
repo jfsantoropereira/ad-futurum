@@ -110,5 +110,7 @@ export function readBooks(econ, world, site) {
     deadlines_deferred: (world.deadlineFailures?.() ?? []).filter(({ id }) => typeof id === 'string'
       ? id.split(':')[1] === site : econ.market.get(id)?.site === site),
     grid_links_stopped: econ.market.stoppedGridLinks(site),
+    // Redemptions a rule closed without filling them, with why: no fault in the books, so kept apart.
+    grid_links_closed: econ.market.closedGridLinks(site),
   };
 }

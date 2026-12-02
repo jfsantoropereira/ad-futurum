@@ -13,12 +13,15 @@ import { hashPassword, PASSWORD_WORK } from '../auth.js';
 import { makeCapacity, STORAGE } from '../capacity.js';
 import { newDesign } from '../design-input.js';
 import { EVENT_STREAMS } from '../events.js';
-import { callsign, designContent, DESIGN_QUOTA, MCP_BATCH, YOUNG_QUOTA } from '../input.js';
+import { callsign, designContent, DESIGN_BYTES, DESIGN_QUOTA, MCP_BATCH, YOUNG_QUOTA } from '../input.js';
 import { makeLimits, SIGNUP, wideGroup } from '../limits.js';
 import { makePreviews, PICTURE_WAIT_MS } from '../previews.js';
 import { makeReadBudget } from '../read-budget.js';
 import { openStore } from '../storage.js';
 import { fixture, PASSWORD, sample } from './fixture.js';
+
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
 
 process.env.ADF_WORLD = 'off';
 const box = (name, width = 1) => ({ name, parts: [{ type: 'box', material: 'aluminum', size: [width, 1, 1] }] });
@@ -86,8 +89,8 @@ test('MCP batches are bounded and the header and link share the per-message rate
   for (const [i, reply] of replies.entries()) {
     assert.equal(reply.id, i);
     assert.equal(reply.result.isError, true);
-    assert.equal(reply.result.structuredContent.error, 'rate_limit');
-    assert.ok(reply.result.structuredContent.retry_after_s >= 1);
+    assert.equal(data(reply.result).error, 'rate_limit');
+    assert.ok(data(reply.result).retry_after_s >= 1);
     assert.match(reply.result.content[0].text, /^rate_limit: retry after \d+ s/);
   }
   // The same through the SDK: a tool error the agent can read, where there was "HTTP 429".
@@ -98,7 +101,7 @@ test('MCP batches are bounded and the header and link share the per-message rate
   t.after(() => client.close());
   const result = await client.callTool({ name: 'design_get', arguments: { id } });
   assert.equal(result.isError, true);
-  assert.equal(result.structuredContent.error, 'rate_limit');
+  assert.equal(data(result).error, 'rate_limit');
   // Everyone else's reads are untouched by all of it.
   assert.equal((await f.request('/api/designs?published=1&limit=50', from('192.0.2.1'))).status, 200);
 });
@@ -244,7 +247,7 @@ test('an agent saving back to back keeps every save and every picture; a slow pi
     const saved = await client.callTool({ name: 'design_save', arguments: { design: box('Iterating', 1 + i / 100) } });
     assert.ok(!saved.isError, saved.content[0].text);
     assert.equal(saved.content.filter(({ type }) => type === 'image').length, 2, 'save ' + i + ': ' + saved.content.map((c) => c.text ?? '<image>').join(' | '));
-    assert.deepEqual(saved.structuredContent.previews, { iso: 'included', side: 'included' });
+    assert.deepEqual(data(saved).previews, { iso: 'included', side: 'included' });
   }
   draining = false;
   await drain;
@@ -264,16 +267,16 @@ test('an agent saving back to back keeps every save and every picture; a slow pi
   }
   const tool = await client.callTool({ name: 'design_save', arguments: { design: box('Slow Two', 9.5) } });
   assert.ok(!tool.isError, 'a save is a save whatever its pictures are doing');
-  assert.deepEqual(tool.structuredContent.previews, { iso: 'rendering', side: 'rendering' });
+  assert.deepEqual(data(tool).previews, { iso: 'rendering', side: 'rendering' });
   assert.match(tool.content[1].text, /^iso picture is still being drawn: call design_preview/);
-  const asked = await client.callTool({ name: 'design_preview', arguments: { id: tool.structuredContent.id, view: 'iso' } });
-  assert.deepEqual([asked.isError, asked.structuredContent], [true, { error: 'preview_rendering', retry_after_s: 2 }]);
+  const asked = await client.callTool({ name: 'design_preview', arguments: { id: data(tool).id, view: 'iso' } });
+  assert.deepEqual([asked.isError, data(asked)], [true, { error: 'preview_rendering', retry_after_s: 2 }]);
   finish();
   Object.assign(PICTURE_WAIT_MS, waits);
   const res = await f.request(route, from('198.51.100.31', token));
   assert.equal(res.status, 200);
   assert.deepEqual(Buffer.from(await res.arrayBuffer()), png);
-  const now = await client.callTool({ name: 'design_preview', arguments: { id: tool.structuredContent.id, view: 'iso' } });
+  const now = await client.callTool({ name: 'design_preview', arguments: { id: data(tool).id, view: 'iso' } });
   assert.equal(now.content[0].type, 'image');
 });
 
@@ -301,13 +304,13 @@ test('over HTTP and MCP a picture that left the queue is called not queued, neve
   assert.deepEqual(await later[0], [202, { status: 'not_queued', retry_after_s: 2 }], 'the ninth ask pushed the first of them out in its turn');
   // The agent is told the same, with its own code; and asking again queues the picture, which is then drawn.
   const tool = await (await mcpPost(f, toolCall(1, 'design_preview', { id, view: 'back', w: 320 }), secret, ip)).json();
-  assert.deepEqual(tool.result.structuredContent, { error: 'preview_rendering', retry_after_s: 2 });
+  assert.deepEqual(data(tool.result), { error: 'preview_rendering', retry_after_s: 2 });
   const pushedOut = mcpPost(f, toolCall(2, 'design_preview', { id, view: 'iso', w: 960 }), secret, ip).then((res) => res.json());
   await pause(100);
   const other = await f.json('/api/designs', post({ design: box('More Views', 4) }, token));
   for (const view of ['iso', 'front', 'side']) for (const w of [320, 640, 960]) f.request(`/api/designs/${other.id}/preview.png?view=${view}&w=${w}`, from(ip, token)).then((res) => res.arrayBuffer());
   const told = (await pushedOut).result;
-  assert.deepEqual([told.isError, told.structuredContent], [true, { error: 'preview_not_queued', retry_after_s: 2 }]);
+  assert.deepEqual([told.isError, data(told)], [true, { error: 'preview_not_queued', retry_after_s: 2 }]);
   assert.match(told.content[0].text, /^preview_not_queued: retry after 2 s\. .*Call design_preview again/);
   finish();
   Object.assign(PICTURE_WAIT_MS, waits);
@@ -326,29 +329,31 @@ test('a write over MCP is not refused because the caller\'s reads are spent; the
   const { token } = await f.signup('Busy Agent');
   const { secret } = await f.json('/api/auth/keys', post({}, token), 201);
   const { id } = await f.json('/api/designs', post({ design: box('Kept', 2) }, token, ip));
-  // Someone at the agent's address reads until the address has no read budget left (it never refills in this test).
+  // The agent's account, and someone else at its address, read until each has no read budget left (it never refills in this test).
   const big = { ...box('Padded'), parts: Array.from({ length: 300 }, () => ({ type: 'box', material: 'aluminum', size: [1, 1, 1], pos: [0, 0, 0] })) };
-  let status = 200;
-  for (let i = 0; status === 200 && i < 50; i++) status = (await f.request('/api/designs/validate', post({ design: big }, undefined, ip))).status;
-  assert.equal(status, 429);
+  for (const reader of [token, undefined]) {
+    let status = 200;
+    for (let i = 0; status === 200 && i < 50; i++) status = (await f.request('/api/designs/validate', post({ design: big }, reader, ip))).status;
+    assert.equal(status, 429);
+  }
   // A POST that only reads is refused whole, as before, as tool errors with the code.
   const reads = await (await mcpPost(f, [toolCall(1, 'design_get', { id }), toolCall(2, 'design_list', {})], secret, ip)).json();
-  assert.deepEqual(reads.map(({ result }) => result.structuredContent.error), ['read_budget', 'read_budget']);
+  assert.deepEqual(reads.map(({ result }) => data(result).error), ['read_budget', 'read_budget']);
   // A save is let in, saved, and answered with its pictures. A read beside it in the same POST is refused alone.
   const mixed = await (await mcpPost(f, [toolCall(1, 'design_get', { id }), toolCall(2, 'design_save', { design: box('Saved Anyway', 3) })], undefined, ip, `/mcp/${secret}`)).json();
   const [read, save] = [1, 2].map((call) => mixed.find((reply) => reply.id === call).result);
-  assert.deepEqual([read.isError, read.structuredContent.error], [true, 'read_budget']);
+  assert.deepEqual([read.isError, data(read).error], [true, 'read_budget']);
   assert.ok(!save.isError, save.content[0].text);
-  assert.deepEqual(save.structuredContent.previews, { iso: 'included', side: 'included' });
+  assert.deepEqual(data(save).previews, { iso: 'included', side: 'included' });
   // So are a publish, an unpublish, cargo, and the delete that makes room.
   for (const [name, args] of [['design_publish', { id }], ['design_unpublish', { id }], ['manifest_add', { design_id: id }], ['manifest_remove', { design_id: id }],
-    ['site_choose', { site: 'korolev' }], ['design_delete', { id: save.structuredContent.id }]]) {
+    ['site_choose', { site: 'korolev' }], ['design_delete', { id: data(save).id }]]) {
     const { result } = await (await mcpPost(f, toolCall(1, name, args), secret, ip)).json();
     assert.ok(!result.isError, name + ': ' + result.content[0].text);
   }
   // Without a key there is no write to let in: the POST is refused as a read.
   const anonymous = await (await mcpPost(f, toolCall(1, 'design_save', { design: box('No Key', 3) }), undefined, ip)).json();
-  assert.equal(anonymous.result.structuredContent.error, 'read_budget');
+  assert.equal(data(anonymous.result).error, 'read_budget');
   // Over HTTP a write never met the read budget, and still does not.
   await f.json('/api/designs', post({ design: box('By Hand', 4) }, token, ip));
   await f.json('/api/designs/' + id, from(ip, token), 429);
@@ -693,26 +698,27 @@ test('an agent is told which field, which rule and how much room, and can delete
   for (const name of ['design_validate', 'design_save']) {
     const refused = await call(name, { design: withId });
     assert.equal(refused.isError, true);
-    assert.deepEqual(refused.structuredContent, { error: 'unknown_design_field', field: 'parts[0].id' });
+    assert.deepEqual(data(refused), { error: 'unknown_design_field', field: 'parts[0].id' });
     assert.match(refused.content[0].text, /^unknown_design_field: parts\[0\]\.id\. Remove that field/);
   }
-  assert.deepEqual((await call('design_save', { design: { ...sample, description: 'a rover' } })).structuredContent, { error: 'unknown_design_field', field: 'description' });
+  assert.deepEqual(data(await call('design_save', { design: { ...sample, description: 'a rover' } })), { error: 'unknown_design_field', field: 'description' });
   assert.match((await call('design_save', { design: { ...sample, name: 'Rover <b>' } })).content[0].text, /^bad_design_name\. Use letters, digits/);
   for (const name of ['Rover #2 (v1.1)', 'R/V Explorer']) assert.ok(!(await call('design_save', { design: { ...sample, name } })).isError, name);
-  const guide = (await call('guide')).content[0].text;
-  for (const said of [/unknown_design_field/, /32 KiB/, /200 designs and 4 MiB/, /50 designs and 512 KiB/, /design_delete/, /at most 48 characters/, /preview_rendering/, /at most 8 JSON-RPC messages/]) assert.match(guide, said);
+  const guide = (await call('guide', { topic: 'design' })).content[0].text + (await call('guide', { topic: 'limits' })).content[0].text;
+  for (const said of [/unknown_design_field/, new RegExp(`${DESIGN_BYTES / 1024} KiB`), /200 designs and 4 MiB/, /50 designs and 512 KiB/, /design_delete/, /at most 48 characters/, /preview_rendering/, /at most 8 JSON-RPC messages/]) assert.match(guide, said);
   const { tools } = await client.listTools();
   const described = Object.fromEntries(tools.map((tool) => [tool.name, tool.description + JSON.stringify(tool.inputSchema)]));
-  assert.match(described.design_save, /32 KiB/);
+  assert.match(described.design_save, new RegExp(`${DESIGN_BYTES / 1024} KiB`));
   assert.match(described.design_save, /200 designs and 4 MiB/);
   assert.match(described.design_save, /unknown_design_field/);
-  assert.match(client.getInstructions(), /unknown field is refused/);
+  // The handshake is short now: it sends the agent to the guide, whose design topic says the rest (above).
+  assert.match(client.getInstructions(), /Start with guide/);
 
   // At the quota: the code says what to do, a delete frees a place, and the list says how much is used.
   const full = await call('design_save', { design: box('One Too Many', 77) });
-  assert.equal(full.structuredContent.error, 'design_quota');
+  assert.equal(data(full).error, 'design_quota');
   assert.match(full.content[0].text, /design_delete/);
-  const listed = (await call('design_list', { owner: 'me', limit: 100 })).structuredContent;
+  const listed = data(await call('design_list', { owner: 'me', limit: 100 }));
   assert.deepEqual(listed.quota, { designs: YOUNG_QUOTA.count, designs_max: YOUNG_QUOTA.count, bytes: listed.quota.bytes, bytes_max: YOUNG_QUOTA.bytes });
   // The browser is told the same, and both can read past the first page to find what to delete.
   const mine = await f.json('/api/designs?owner=me&limit=100', { token: owner.token });
@@ -720,15 +726,15 @@ test('an agent is told which field, which rule and how much room, and can delete
   assert.equal(mine.designs.length, YOUNG_QUOTA.count);
   const second = await f.json('/api/designs?owner=me&limit=20&offset=40', { token: owner.token });
   assert.deepEqual(second.designs.map(({ id }) => id), mine.designs.slice(40, 60).map(({ id }) => id));
-  assert.equal((await call('design_list', { owner: 'me', limit: 5, offset: 48 })).structuredContent.designs.length, 2);
+  assert.equal(data(await call('design_list', { owner: 'me', limit: 5, offset: 48 })).designs.length, 2);
   assert.equal((await f.json('/api/designs?published=1')).quota, undefined);
   // A design another player's ship carries: deleting it frees the author's place at once, and that cargo keeps it.
   const carried = listed.designs.find(({ name }) => name === 'Version 0').id;
   await f.json(`/api/designs/${carried}/publish`, post(undefined, owner.token));
   await f.json('/api/manifest/items', post({ design_id: carried, qty: 2 }, buyer.token));
   const deleted = await call('design_delete', { id: carried });
-  assert.deepEqual(deleted.structuredContent, { deleted: carried, quota: { ...listed.quota, designs: YOUNG_QUOTA.count - 1, bytes: deleted.structuredContent.quota.bytes } });
-  assert.ok(deleted.structuredContent.quota.bytes < listed.quota.bytes);
+  assert.deepEqual(data(deleted), { deleted: carried, quota: { ...listed.quota, designs: YOUNG_QUOTA.count - 1, bytes: data(deleted).quota.bytes } });
+  assert.ok(data(deleted).quota.bytes < listed.quota.bytes);
   assert.ok(!(await call('design_save', { design: box('One Too Many', 77) })).isError);
   const cargo = await f.json('/api/manifest', { token: buyer.token });
   assert.deepEqual(cargo.items.map(({ design_id, name, qty }) => [design_id, name, qty]), [[carried, 'Version 0', 2]]);
@@ -738,15 +744,15 @@ test('an agent is told which field, which rule and how much room, and can delete
   // One the owner's own ship carries keeps its place until it is unloaded.
   const own = listed.designs.find(({ name }) => name === 'Version 1').id;
   await f.json('/api/manifest/items', post({ design_id: own, qty: 1 }, owner.token));
-  assert.equal((await call('design_delete', { id: own })).structuredContent.quota.designs, YOUNG_QUOTA.count);
+  assert.equal(data(await call('design_delete', { id: own })).quota.designs, YOUNG_QUOTA.count);
   await f.json('/api/manifest/items', post({ design_id: own, qty: 0 }, owner.token));
-  assert.equal((await call('design_list', { owner: 'me', limit: 1 })).structuredContent.quota.designs, YOUNG_QUOTA.count - 1);
+  assert.equal(data(await call('design_list', { owner: 'me', limit: 1 })).quota.designs, YOUNG_QUOTA.count - 1);
   // HTTP delete does the same; unpublish is offered too.
   const last = listed.designs.find(({ name }) => name === 'Version 2').id;
   assert.equal((await f.request('/api/designs/' + last, { method: 'DELETE', token: owner.token })).status, 204);
-  const shown = (await call('design_save', { design: box('Shown', 55) })).structuredContent.id;
-  assert.equal((await call('design_publish', { id: shown })).structuredContent.published, true);
-  assert.equal((await call('design_unpublish', { id: shown })).structuredContent.published, false);
+  const shown = data(await call('design_save', { design: box('Shown', 55) })).id;
+  assert.equal(data(await call('design_publish', { id: shown })).published, true);
+  assert.equal(data(await call('design_unpublish', { id: shown })).published, false);
   await f.json('/api/designs/' + shown, {}, 404);
 });
 

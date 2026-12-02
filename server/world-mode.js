@@ -23,15 +23,35 @@ export function worldMode(env = process.env) {
   return 'off';
 }
 
-// The guide (docs/WORLD.md) marks what only one mode offers:
+// The guide's documents (docs/WORLD.md, docs/DESIGN_FORMAT.md) mark what only one mode offers:
 //   <!-- mode: open -->      ... <!-- /mode -->
 //   <!-- mode: founder -->   ... <!-- /mode -->
 //   <!-- mode: lead -->      ... <!-- /mode -->   (for whoever runs the server: shown to no agent)
-// Everything else is true in both. A reader is shown only what its server allows.
+// Blocks do not nest. Everything else is true in both. A reader is shown only what its server
+// allows, and none of the lead's: routes, streams, storage, files in the repository.
+// `<!-- topic: id -->` starts the part of a document that belongs to one guide topic (topicsOf).
+export function shownFor(mode, text) {
+  return text.replace(/<!-- mode: (open|founder|lead) -->\n?([\s\S]*?)<!-- \/mode -->\n?/g, (_all, only, body) => only === mode ? body : '')
+    // Notes to the doc's own readers and the tests' program markers are not for agents; topic markers stay for topicsOf.
+    .replace(/<!--(?! topic: )[\s\S]*?-->\n?/g, '')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+// The world's part of the guide: nothing at all with the engine off.
 export function guideFor(mode, text) {
   if (mode === 'off') return '';
-  return text.replace(/<!-- mode: (open|founder|lead) -->\n?([\s\S]*?)<!-- \/mode -->\n?/g, (_all, only, body) => only === mode ? body : '')
-    .replace(/\n{3,}/g, '\n\n');
+  return shownFor(mode, text);
+}
+
+/** A document's text by topic, in document order: { id: text }. Text before the first marker goes to `first`. */
+export function topicsOf(text, first) {
+  const out = {};
+  const parts = text.split(/<!-- topic: ([\w-]+) -->\n?/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const id = i === 0 ? first : parts[i - 1], body = parts[i].trim();
+    if (body) out[id] = out[id] ? out[id] + '\n\n' + body : body;
+  }
+  return out;
 }
 
 // What a mode offers over MCP. Tools not listed are not registered.

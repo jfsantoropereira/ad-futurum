@@ -53,7 +53,10 @@ async function http(route, body) {
 async function mcp(name, args = {}) {
   const reply = await request('/mcp', { jsonrpc: '2.0', id: ++mcpChecks, method: 'tools/call', params: { name, arguments: args } });
   assert.ok(reply.result && !reply.result.isError, JSON.stringify(reply).slice(0, 350));
-  return reply.result.structuredContent ?? reply.result.content;
+  // A plain reply is JSON text only: the server sends each reply once.
+  const { structuredContent, content } = reply.result;
+  if (structuredContent) return structuredContent;
+  try { return JSON.parse(content[0].text); } catch { return content; }
 }
 
 try {

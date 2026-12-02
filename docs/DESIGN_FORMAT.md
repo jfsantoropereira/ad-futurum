@@ -7,7 +7,7 @@ cost in joules and performance from physics. You cannot set mass or price.
     {
       "format": "adf/0",
       "name": "Mole 1",                 // up to 48 characters
-      "kind": "vehicle",                // vehicle | structure | machine (label only)
+      "kind": "vehicle",                // vehicle | machine (default) | structure (lands as a placement)
       "parts": [ ... ]                  // up to 600 after array/mirror expansion
     }
 
@@ -24,6 +24,11 @@ wheels of radius r sit at y = r. Every part has:
 
 Use `mirror` and `array` instead of repeating parts. Give a repeated axis a
 nonzero step and enough space for the parts.
+
+Hard bounds: every size, radius, height, width, depth and chord is 0.002 to
+400 m; a shell is at most 5 m; `power_w` and `motor_w` are at most 5e7 W, and
+a motor's `power_w` is above 0. Anything outside is an error naming the part
+and field (where errors come back: What comes back, below).
 
 Validation refuses copies with coincident geometry. It also refuses a solid
 box through opposing walls of a concentric box shell and coplanar rotors
@@ -72,12 +77,14 @@ enclose at least the total material volume of the parts, with overlapping
 parts counted separately. This includes equipment and motors. The ship
 packs with the actual stowed dimensions.
 
+<!-- mode: lead -->
 Call `expandParts(design, 'stowed')` for shipping meshes and
 `expandParts(design, 'deployed')` for Mars meshes. The default is `'deployed'`.
 Draw the returned parts using their types, sizes and poses. A packed fabric
 part comes back as a `box` for drawing. Use the deployed list for per-part
 physical properties. Use `stats.states?.[state] ?? stats` for the selected
 state's bounding box and hull.
+<!-- /mode -->
 
 ## Structural parts
 All need `"material"`. Optional `"shell": t` makes the part hollow with wall
@@ -115,12 +122,12 @@ regolith 1900/3 (sintered Mars soil), basalt_fiber 2700/20.
                  For the Mars engine the wheel must have a rim within 5 cm
                  of y=0 and an axle within 30° of horizontal.
     rotor        "radius", "blades" (2-8), "motor_w"; optional "chord"
-                 Thrust axis +Y. Thrust comes from momentum theory in Mars air
+                 A disc 0.1 m + 0.08 × radius thick. Thrust axis +Y. Thrust comes from momentum theory in Mars air
                  (0.020 kg/m3) with a tip-speed limit, so flying needs very
                  large, light rotors. When blades × chord reaches π × radius,
                  reduce chord or count to leave room between blades.
     scoop        "width", "depth" (max cut depth), "motor_w"; optional "material"
-                 Opens toward +X. Put it low at the front of a vehicle.
+                 A box 3 × depth along X and Y, width along Z. Opens toward +X. Put it low at the front of a vehicle.
                  The lip is at local [1.35 × depth, −0.75 × depth, 0]
                  before applying rot and pos. It can lower by four cutting
                  depths. Keep the parked lip near or above ground. The scoop
@@ -128,7 +135,7 @@ regolith 1900/3 (sintered Mars soil), basalt_fiber 2700/20.
     hopper       "size": [x,y,z]; optional "material", "shell". Open-top bin
                  that holds what the scoop digs.
     solar_panel  "size": [x, z]; "tech": "silicon" | "triple_junction"
-                 Flat, facing +Y. 500 W/m2 at Mars noon x efficiency (0.20 / 0.29).
+                 Flat, 4 cm thick, facing +Y. 500 W/m2 at Mars noon x efficiency (0.20 / 0.29).
     reactor      "power_w" (1,000 to 40,000 W electrical output).
                  Mass, radiator and site clearance follow from the rating.
     fabricator   "size": [x,y,z]. A box with draw derived from its volume.
@@ -138,22 +145,24 @@ regolith 1900/3 (sintered Mars soil), basalt_fiber 2700/20.
                  effective height of two radii (a sphere).
     computer     "size": [x,y,z]; optional "power_w". A rack of compute.
     light        "radius" (default 0.08), "power_w". Lamps are lit at night.
-    antenna      "radius". A dish, opening toward +Y.
-    starlink     optional "size": [x, z] (default [0.59, 0.38]). Flat link dish facing +Y.
+    antenna      "radius". A dish, opening toward +Y, half its radius tall.
+    starlink     optional "size": [x, z] (default [0.59, 0.38]). Flat link dish, 6 cm thick, facing +Y.
                  This is how a machine is reached and operated remotely.
 
 Every machine with motors needs a `computer` (what the battery and motors
 connect to; a small box is enough for a vehicle) and a `starlink` dish with
-a clear view of the sky. Without them the stats carry a warning.
+a clear view of the sky. Without them the stats carry a warning, and on Mars
+nobody can order the machine<!-- mode: open -->: `machine_command` and
+`program_set` answer `no_computer` or `no_link`<!-- /mode -->.
 
 ### Reactor
 
 NASA estimates about 400 kg at 0.8 kWe and 1,304 kg at 8 kWe for Kilopower, with
 25% conversion at 8 kWe. NASA Fission Surface Power targets a 40 kWe system
 within 6,000 kg. The game uses 5,900 kg at 40 kWe and linearly interpolates
-between the three mass points. [NASA Kilopower concepts](https://ntrs.nasa.gov/citations/20140011723),
+between the three mass points.<!-- mode: lead --> [NASA Kilopower concepts](https://ntrs.nasa.gov/citations/20140011723),
 [NASA 8 kWe system estimate](https://ntrs.nasa.gov/citations/20190029259),
-[NASA Fission Surface Power concept](https://ntrs.nasa.gov/citations/20220007008)
+[NASA Fission Surface Power concept](https://ntrs.nasa.gov/citations/20220007008)<!-- /mode -->
 
 The game uses 25% conversion across the range, so the radiator rejects three
 watts of heat per watt of electricity. Both panel faces radiate. The model
@@ -161,7 +170,9 @@ uses a panel at 450 K, surroundings at 210 K and emissivity 0.9. Panel area
 is the physical area of one side. The cylindrical body proportions and
 0.08 m panel thickness are game values, as is manufacturing cost at 80 MJ/kg.
 The game assigns a keep-out radius of 100 m at 10 kWe and scales it with the
-square root of power. Each reactor's siting radius has no effect on cargo packing.
+square root of power. Each reactor's siting radius has no effect on packing in the hold, but the
+keep-out must fit inside the 120 m landing plot: 3,481 W is the most that
+ships (keep-out 59.00 m); 3,500 W is refused (guide topic cargo).
 
 | Electrical power (kWe) | Mass (kg) | Waste heat (kW) | Panel area (m²) | Keep-out radius (m) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -169,11 +180,13 @@ square root of power. Each reactor's siting radius has no effect on cargo packin
 | 10 | 1,591.25 | 30 | 7.52 | 100 |
 | 40 | 5,900 | 120 | 30.10 | 200 |
 
+<!-- mode: lead -->
 For drawing, use `reactorGeometry(part)` from `shared/design.js`. Draw a
 cylinder along Y with `body_diameter_m` and `body_height_m`, and a square
 plate `radiator_side_m` across and `radiator_thickness_m` thick directly above
 it. Centre the combined envelope `size` at the part's `pos` and apply its
 `rot` around that centre.
+<!-- /mode -->
 
 ### Fabricator
 
@@ -181,9 +194,16 @@ The box adds 350 kg per m³ and costs 100 MJ per kg to make. Each cubic metre
 adds 25 kW of rated draw. Several fabricator parts add their ratings. A
 deployed structure needs a hopper, computer, and `starlink` to build on Mars.
 The stock Fabricator packs as a structure and can take enough soil for the
-stock battery bank. Its operation and a worked build are in [WORLD.md](WORLD.md).
+stock battery bank. Its operation and a worked build are in the guide's
+energy topic<!-- mode: lead --> ([WORLD.md](WORLD.md), Building with a fabricator)<!-- /mode -->.
 
 ## What comes back (`stats`)
+`design_validate` answers these fields at the top of its reply, errors and
+warnings included; `design_get` has them under `stats`. `design_save`
+refuses a design with errors (`invalid_design`, the first error as the
+reason) and answers the saved design with `stats`, its warnings also in the
+text.
+
     ok, errors[], warnings[]
     mass_kg, solid_volume_m3, cost_J (make-energy)
     bbox { min, max, size }, hull { x, y, z }, com [x,y,z], parts_count, counts { type: n }
@@ -195,8 +215,6 @@ stock battery bank. Its operation and a worked build are in [WORLD.md](WORLD.md)
             force_N, traction_N, rate_m3_h, speed_mps?, Wh_per_m3?, limit? },
           hopper_m3, hopper_kg, tank_contents_kg,
           reactor_W, reactor_radiator_m2, reactor_keep_out_radius_m, fabricator_W
-Read the warnings for parts that need mounts, loads that exceed wheel or
-ground capacity, and ways to improve drive, flight or digging.
 
 - `drive_rated_W` totals installed wheel motors. `drive_W` is the power
   budget for contacting wheel motors after subtracting `aux_W` (computer and
@@ -227,11 +245,16 @@ ground capacity, and ways to improve drive, flight or digging.
   computer and link, and is null if the motors cannot produce enough thrust
   at rating. A craft can fly with upright rotor hubs mounted to its battery
   assembly, at least 15% thrust reserve at rotor rating and 10% at available
-  battery power. `hover_minutes` assumes a full battery and steady hover
-  in the browser test range.
+  battery power. `hover_minutes` assumes a full battery and steady hover.
 
 `cost_J` is the energy to make the design. Earth cargo is free and subject
-to the ship’s mass, volume and landing-plot limits.
+to the ship’s mass, volume and landing-plot limits. `design_validate` (for a draft that passes) and a
+saved design's record both say `can_ship`: whether one copy fits an empty
+ship and plot at all.
+
+`kind` decides what the design becomes on Mars: a `structure` lands (or is
+built) as a placement, a fixed thing that can generate, store power for
+others and take soil as a bin; a `vehicle` or `machine` becomes a machine.
 
 The top-level `bbox` and `hull` describe the deployed design. The hull gives
 the enclosing radius in each plane perpendicular to that axis, measured from
@@ -240,15 +263,18 @@ The three reactor fields appear on designs with reactors. They give the total
 rated electrical power, total panel area and largest individual siting radius.
 `fabricator_W` appears on designs with fabricator parts and gives their combined rated draw.
 
+<!-- mode: lead -->
 Site-level roads and cables go in the site's layout file. See the Mars sites
 section in [API.md](API.md).
+<!-- /mode -->
 
 ## Making it look good
 The game is cel-shaded with flat colour. Designs read best with clear big
 shapes, a few accent colours and visible function: you should be able to
 tell what a machine does from its silhouette. Avoid dozens of tiny parts.
-Typical scales: a rover is 2-5 m long, a habitat module 4-9 m across. A
-Starship cargo bay is 8 m in diameter and 17.2 m tall, 100 t payload.
+Typical scales: a rover is 2-5 m long, a habitat module 4-9 m across.
 
+<!-- mode: lead -->
 ## Example
-See `content/season0/pathfinder-rover.json`.
+See `content/season0/pathfinder-rover.json`. The guide shows it as the sample rover.
+<!-- /mode -->

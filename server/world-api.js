@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
-import { sameSecret } from './auth.js';
+import { bearer, sameSecret } from './auth.js';
 import { ApiError } from './input.js';
 import { makeReadBudget, READ_CEILING } from './read-budget.js';
 import { SCAN } from './world-scan.js';
@@ -35,14 +35,20 @@ const WORLD_ROUTES = ['/api/machines', '/api/sites/:site/snapshot', '/api/sites/
 // has a ceiling a second.
 export { READ_CEILING };
 
-export function mountWorldApi(app, stage, { auth, optional, player, limit, parse, adminKey, readCeiling, reads = makeReadBudget({ ceiling: readCeiling }) }) {
+export function mountWorldApi(app, stage, { auth, visitor, player, limit, parse, adminKey, readCeiling, reads = makeReadBudget({ ceiling: readCeiling }) }) {
   // ADF_WORLD=off: the engine's routes answer 404 world_off and nothing else is mounted.
   if (!stage.enabled) {
     app.use(WORLD_ROUTES, (_req, res) => res.status(404).json({ error: 'world_off' }));
     return;
   }
   const founderOnly = stage.mode === 'founder';
-  const read = () => [limit('worldRead')];
+  // The caller is identified before it is counted (a token that is not valid makes an anonymous caller),
+  // so that a signed-in reader is counted by account in the read budget (read-budget.js) and in the counts
+  // that have a per-account number (worldRead), and an anonymous one by address in both. Ground pages
+  // and machine snapshots keep a count by address whoever asks: it is sized for one browser (limits.js).
+  const read = () => [visitor, limit('worldRead')];
+  // A read whose answer depends on who asks refuses a token that is not valid, once it is counted.
+  const known = (req, res, next) => next(bearer(req) !== undefined && !player(res) ? new ApiError(401, 'auth_required') : undefined);
   // The handler runs as a read of `kind`: counted, and charged what it costs.
   const metered = (kind, fn) => (req, res, next) => reads.run(req, () => fn(req, res, next), kind);
   const write = [auth, limit('worldWrite'), parse, auth];
@@ -50,7 +56,7 @@ export function mountWorldApi(app, stage, { auth, optional, player, limit, parse
   const region = (query) => query.x === undefined && query.z === undefined ? undefined
     : { pos: pos(query), radius_m: optionalNumber(query.radius_m) };
 
-  app.get('/api/sites/:site/snapshot', (req, res, next) => {
+  app.get('/api/sites/:site/snapshot', visitor, (req, res, next) => {
     if (req.query.kind === 'machine') {
       return limit('machineSnapshot')(req, res, next);
     }
@@ -87,7 +93,7 @@ export function mountWorldApi(app, stage, { auth, optional, player, limit, parse
     res.type('json').end(stage.changesText(req.params.site, number(req.query.since ?? '0'), stage.region(region(req.query))))));
   // Ground pages have a count of their own: a region is up to 24 of them, and counted with the
   // rest they used up the minute that the stream's opening and the other reads also need.
-  app.get('/api/sites/:site/tiles', limit('tiles'), metered('tiles', (req, res) => res.type('json').end(stage.tilePage(req.params.site, pos(req.query),
+  app.get('/api/sites/:site/tiles', visitor, limit('tiles'), metered('tiles', (req, res) => res.type('json').end(stage.tilePage(req.params.site, pos(req.query),
     optionalNumber(req.query.size), optionalNumber(req.query.radius_m), req.query.after))));
   app.get('/api/sites/:site/scan', ...read(), metered('scan', (req, res) => res.json(stage.scan(req.params.site, pos(req.query),
     optionalNumber(req.query.count), optionalNumber(req.query.spacing_m), SCAN))));
@@ -96,7 +102,7 @@ export function mountWorldApi(app, stage, { auth, optional, player, limit, parse
   // Land: parcels near a point. In founder mode these are the layout's areas.
   app.get('/api/sites/:site/land', ...read(), metered('land', (req, res) => res.json(stage.land.near(req.params.site,
     req.query.x === undefined && req.query.z === undefined ? undefined : pos(req.query), optionalNumber(req.query.radius_m)))));
-  app.get('/api/machines/:id', ...read(), optional, metered('machine', (req, res) =>
+  app.get('/api/machines/:id', ...read(), known, metered('machine', (req, res) =>
     res.set('Cache-Control', 'no-store').json(stage.get(req.params.id, player(res)))));
 
   if (founderOnly) {
@@ -155,6 +161,9 @@ export function mountWorldApi(app, stage, { auth, optional, player, limit, parse
     if (status === 401) res.set('WWW-Authenticate', 'Bearer');
     if (status === 503) res.set('Retry-After', '1');
     if (status === 429) res.set('Retry-After', String(error.retryAfter ?? 60 - Math.floor(new Date().getTime() / 1000) % 60));
-    res.status(status).json({ error: code(error) });
+    // What a refusal concerns goes with its code, as on every other route (input.js refusal).
+    // Only a refusal of ours: an unexpected error's own properties are not for the caller.
+    const said = error instanceof ApiError ? { field: error.field, reason: error.reason, detail: error.detail } : {};
+    res.status(status).json({ error: code(error), ...said });
   });
 }

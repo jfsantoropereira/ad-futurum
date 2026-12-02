@@ -8,19 +8,19 @@ import { biteBounds, CELL_M, createGround, encodeTile } from '../shared/ground.j
 import { lattice, LATTICE_M, terrainProvider } from '../shared/sim/terrain.js';
 import { Heap } from '../shared/sim/heap.js';
 import { EPS, hopperSpace, machineModel, soilDensity, volumeOf } from '../shared/sim/model.js';
-import { point, thingId, validAction } from '../shared/sim/program.js';
+import { point, PROGRAM_LIMITS, thingId, validAction } from '../shared/sim/program.js';
 import { distance, intersectsCircle } from '../shared/sim/route.js';
 import { activeTimes, afterPause, chargeReading, checkpointAt, depositReading, fullPlan, idleAt, idleDemand, idleSegment, millijoules, MJ_PER_WH, packPlan, planIndex, publicState, stateAt, unpackPlan } from '../shared/sim/state.js';
-import { ApiError, SITES } from './input.js';
+import { ApiError, refusal, SITES } from './input.js';
 import { LANDING } from './landing.js';
-import { blockedRoute, deliveryQuote, FOOTING_PAD_M, footingRadius, hitsBox, mayStand, planAction, powerQueue, protectedIn, radiusOf, segment, standingVisit, stepVisit } from './world-actions.js';
-import { applyGridBuild, buildAction, buildAt, buildMeter, fabricatorPlot, isFabricator, startBuild } from './world-fab.js';
+import { blockedRoute, deliveryQuote, nearestSource, refusingParcel, routeDetail, FOOTING_PAD_M, footingRadius, hitsBox, mayStand, planAction, protectedIn, radiusOf, segment, standingVisit, stepVisit, visitQueue } from './world-actions.js';
+import { applyGridBuild, buildAction, buildAt, buildMeter, fabricatorPlot, isFabricator, productSpot, startBuild } from './world-fab.js';
 import { Land, LAND, loadSiteAreas, loadSiteFeeds, parcelView, segmentMeetsRect } from './world-land.js';
 import { worldMode } from './world-mode.js';
 import { chargeRecord, energyDeliveryRecord, machineMeter, sourceMeter } from './world-meter.js';
-import { bankSupply, dischargeRoom, energyAt, isBank, isGenerator, legSources, legacyBankEnergy, solSpans, trackPower, untrackPower } from './world-power.js';
+import { bankSupply, buildRounds, dischargeRoom, energyAt, isBank, isGenerator, legSources, legacyBankEnergy, solSpans, trackPower, untrackPower } from './world-power.js';
 import { gridOwner } from './grid-config.js';
-import { fallback, finishAction, instruction, validBuild, validEscapeDig, validateWorldProgram } from './world-program.js';
+import { commandProblem, fallback, finishAction, instruction, targetProblem, validBuild, validEscapeDig, validateWorldProgram, worldProgramProblem } from './world-program.js';
 import { Reach } from './world-reach.js';
 import { makeScanner, SCAN_ANY, scanGrid } from './world-scan.js';
 import { BUDGET, Scheduler } from './world-sched.js';
@@ -81,6 +81,13 @@ const FLUSH_MS = 300000;
 const FLUSH_TILES = 12;
 const compareIds = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const refuse = (status, code) => { throw new ApiError(status, code); };
+// A bad argument, named as the caller wrote it, with what was expected.
+const badInput = (field, reason, detail) => { throw refusal(400, 'bad_input', { field, reason, ...(detail && { detail }) }); };
+const needPoint = (pos, field = 'pos') => point(pos) || badInput(field, `expected [x, z] in metres, two numbers within ±${PROGRAM_LIMITS.coordinate_m}`);
+const needRange = (value, field, min, max, unit = ' m') => Number.isFinite(value) && value >= min && value <= max ||
+  badInput(field, `expected a number from ${min} to ${max}${unit}`, { min, max });
+const needSeq = (since, field = 'since') => Number.isSafeInteger(since) && since >= 0 ||
+  badInput(field, 'expected a change sequence: a whole number from 0, as seq in a snapshot or the last change');
 const join = (a, b) => a ? [
   Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3]),
 ] : b;
@@ -121,11 +128,30 @@ const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transf
 const batteryDraw = (rows) => rows.reduce((sum, { kind, mJ }) => sum + (BATTERY_DRAW.has(kind) ? mJ : 0), 0);
 const costShare = (mJ, moved, held) => moved <= 0 ? 0 : held - moved <= EPS ? mJ : Math.floor(mJ * (moved / held));
 const wires = new WeakMap(), rows = new WeakMap();
+// Strip commercial tags (order/socket metadata) from public plans and live segments
+// while preserving the physical power fields needed for client simulation.
+const publicPower = (power) => {
+  if (!power || power.tag === undefined) return power;
+  const { tag: _tag, ...rest } = power;
+  return rest;
+};
+const publicSegment = (segment) => segment?.power?.tag !== undefined
+  ? { ...segment, power: publicPower(segment.power) } : segment;
+const publicWire = (wire) => wire.some((s) => s.power?.tag !== undefined)
+  ? wire.map(publicSegment) : wire;
+const wireTags = (wire) => {
+  if (!wire?.length) return null;
+  let tags = null;
+  for (let i = 0; i < wire.length; i++) {
+    if (wire[i].power?.tag !== undefined) (tags ??= {})[i] = wire[i].power.tag;
+  }
+  return tags;
+};
 const wireOf = (thing) => {
   const plan = thing.plan;
   if (!plan?.length) return [];
   let wire = wires.get(plan);
-  if (!wire) wires.set(plan, wire = packPlan(plan, thing.state));
+  if (!wire) wires.set(plan, wire = publicWire(packPlan(plan, thing.state)));
   return wire;
 };
 
@@ -146,11 +172,14 @@ function view(thing, time, live = false) {
     ...(thing.fabrication && { build: { design_id: thing.fabrication.design_id, started: thing.fabrication.started,
       total_mJ: thing.fabrication.total_mJ, used_mJ: buildAt(thing, time).used_mJ } }),
     state: thing.state, plan: wireOf(thing), plan_seq: thing.plan_seq ?? null, reservation: thing.lease ?? null,
-    ...(live && { current, next: plan[i + 1] ?? null }),
+    ...(live && { current: publicSegment(current), next: publicSegment(plan[i + 1] ?? null) }),
     ...(thing.gap && { gap: thing.gap }),
+    ...(thing.outcome && { outcome: thing.outcome }),
+    ...(thing.detail && thing.reason && { detail: thing.detail }),
     ...(thing.idle && { idle: thing.idle }),
     ...(thing.wait?.until > time && (!current || current.kind === 'waiting') && { waiting: { reason: thing.wait.reason, box: thing.wait.box ?? null,
-      since: thing.wait.since, until: thing.wait.until } }),
+      since: thing.wait.since, until: thing.wait.until, ...(thing.wait.room_m3 !== undefined && { room_m3: thing.wait.room_m3 }),
+      ...(thing.wait.detail && { detail: thing.wait.detail }) } }),
     status: current?.kind === 'paused' ? 'paused'
       : current?.kind === 'waiting' || waiting ? 'waiting'
       : current ? 'running' : thing.reason ? 'stopped' : 'idle',
@@ -784,6 +813,7 @@ export async function makeWorld(store, providers, {
     site.overlapsLease = (holder, box) => overlapsLease(site, holder, box);
     site.binState = (thing, t) => binAt(site, thing, t).state;
     site.buildable = (design, owner) => db.buildableDesign(design, owner) && Boolean(designModels(design).current);
+    site.readableDesign = (design, owner) => Boolean(store.design?.(design, owner));
     site.buildDesign = (design, owner) => site.buildable(design, owner)
       ? db.designStats(design, DESIGN_STATS_VERSION) ?? computeDesign(db.design(design)) : null;
     site.clearBuild = (pos, radius, kind, time, owner, plot) => clearBuild(site, pos, radius, kind, time, owner, plot);
@@ -847,7 +877,7 @@ export async function makeWorld(store, providers, {
         try {
           // Plans written before the packed format hold full segments.
           thing.plan = planVersion === 2 ? unpackPlan(thing.plan, thing.state) : fullPlan(thing.plan);
-          if (planVersion === 2) wires.set(thing.plan, loaded.plan);
+          if (planVersion === 2) wires.set(thing.plan, publicWire(loaded.plan));
         } catch { thing.invalidProgram = true; }
       }
       thing.powerTime ??= latest || boot;
@@ -953,7 +983,7 @@ export async function makeWorld(store, providers, {
   }
 
   function lookup(id) {
-    if (!thingId(id)) refuse(400, 'bad_input');
+    if (!thingId(id)) throw refusal(400, 'bad_input', { field: 'id', reason: 'expected a thing id (lowercase letters, digits, _ and -) from machines_list or site_things' });
     const thing = things.get(id);
     if (!thing) refuse(404, 'not_found');
     return thing;
@@ -1067,8 +1097,8 @@ export async function makeWorld(store, providers, {
     }
   }
 
-  function publish(site, time, event, id) {
-    const seq = db.event(site.id, time, event, id);
+  function publish(site, time, event, id, internal) {
+    const seq = db.event(site.id, time, event, id, internal);
     turn.frames.push([site.id, seq, time, db.lastEvent, event.box ?? null]);
     const held = site.log.seq.length, before = site.seq, floor = site.floor;
     turn.undo.push(() => {
@@ -1230,6 +1260,13 @@ export async function makeWorld(store, providers, {
   function closeSoilOrder(siteId, bin, order, time, settling) {
     if (heldOrder(order)) refuse(409, 'books_error');
     const site = siteFor(siteId), receiver = site.things.get(bin);
+    // Paid loads still waiting at the bin for this order look again now, and find it gone.
+    for (const waiting of [...site.givers.get(bin)?.values() ?? []].sort((a, b) => compareIds(a.id, b.id))) {
+      if (waiting.id === settling || waiting.work?.delivery_order_id !== order || waiting.due <= time ||
+        waiting.plan?.some((s) => s.kind !== 'waiting')) continue;
+      wakeMachine(site, waiting, time, waiting.wait);
+      turn.wake = true;
+    }
     const giver = receiver?.link && site.things.get(receiver.link.peer);
     if (!giver || giver.id === settling || giver.link?.peer !== bin || giver.link.tag?.id !== order) return;
     const cut = Math.min(time, cutoffOf(giver));
@@ -1239,7 +1276,8 @@ export async function makeWorld(store, providers, {
     // giver to take its no_receiver branch, if it has one.
     const short = cut < giver.link.until;
     const next = short && !fallback(thing, { no_receiver: giver.link.onNoReceiver }, 'no_receiver')
-      ? stopped(thing, 'no_receiver') : { ...thing, link: null, visit: undefined, due: thing.program ? time : null };
+      ? stopped(thing, 'no_receiver', { to: bin, order, why: 'the order closed while the load was going in; no soil moved' })
+      : { ...thing, link: null, visit: undefined, due: thing.program ? time : null };
     write(site, time, next, { ...settled, cut, others: [...settled.others, ...unlink(site, giver, cut)] });
     turn.wake = true;
   }
@@ -1432,7 +1470,7 @@ export async function makeWorld(store, providers, {
         if (settlement.source && !settlement.receiver) settleSource(site, original, cut);
         else {
           const closed = finish(site, original, cut);
-          const ready = original.terminal ? stopped(closed.thing, original.terminal) : closed.thing;
+          const ready = original.terminal ? stopped(closed.thing, original.terminal, original.terminal_detail) : closed.thing;
           write(site, time, { ...ready, due: ready.program ? time : null }, { ...closed, cut });
         }
         if (retry.index !== retry.batches.length) throw new Error('held meter batch missing');
@@ -1527,13 +1565,17 @@ export async function makeWorld(store, providers, {
       unlogBites(site, seq);
       Object.assign(site, { seq: oldSeq, floor: oldFloor, through: oldThrough, stale: true });
     });
+    const planTags = {};
     const canonical = (item) => {
       keepIdle(site, item);
       if (!item.plan?.length) return item;
-      // Keep exactly what a reader of the packed plan will rebuild.
+      // Keep exactly what a reader of the packed plan will rebuild; store commercial
+      // tags only in internal_json so public events and snapshots never expose them.
       const wire = packPlan(item.plan, item.state);
+      const tags = wireTags(wire);
+      if (tags) planTags[item.id] = tags;
       item.plan = unpackPlan(wire, item.state);
-      wires.set(item.plan, wire);
+      wires.set(item.plan, publicWire(wire));
       return item;
     };
     if (thing) {
@@ -1561,16 +1603,18 @@ export async function makeWorld(store, providers, {
       const owner = titles.get(item.id);
       return view(owner && owner.id !== item.owner.id ? { ...item, owner } : item, at);
     } : view;
-    const changed = thing ? [visible(thing, time)] : [];
-    for (const other of others) changed.push(visible(other, time));
+    const changed = thing ? [keepOut(thing, visible(thing, time))] : [];
+    for (const other of others) changed.push(keepOut(other, visible(other, time)));
     let box = prior ? extent(prior).box : null;
     for (const item of thing ? [thing, ...others] : others) box = join(box, extent(item).box);
+    // The snapshot's row is kept without the rental, which can end without a write; the change carries it.
     if (thing) rows.set(thing, JSON.stringify(changed[0]));
+    for (const [i, item] of (thing ? [thing, ...others] : others).entries()) rental(site, item, changed[i]);
     publish(site, time, {
       v: 2, things: changed, ...(box && { box }),
       ...(prior?.plan_seq != null && { prev: { plan_seq: prior.plan_seq, end: cut } }),
       ...(energy && { energy }), ...(removed && { removed }),
-    }, id);
+    }, id, Object.keys(planTags).length ? { tags: planTags } : undefined);
     if (bites?.length) {
       if (site.stale) rebuildLive(site);
       // Bites already applied to the live ground are folded in as they were made.
@@ -1609,9 +1653,14 @@ export async function makeWorld(store, providers, {
       db.writeThing(other, false);
       updateThing(site, other.id, other);
     }
-    // A machine that has begun to wait for a load wakes the machines waiting to give it one.
-    if (thing && site.givers.has(id) && last(thing.plan)?.kind === 'load' && !last(thing.plan).take) {
-      for (const giver of [...site.givers.get(id).values()].sort((a, b) => compareIds(a.id, b.id))) {
+    // A machine that has begun to wait for a load wakes the machines waiting to
+    // give it one. So does a bin whose own work (a build, or another giver's
+    // unload, written alongside it) is over: it may take soil now, or have room for it.
+    for (const bin of thing ? [thing, ...others] : others) {
+      if (!site.givers.has(bin.id)) continue;
+      const binFree = bin.kind === 'placement' && !bin.program && !bin.fabrication && !bin.plan?.[planIndex(bin.plan, time)];
+      if (!binFree && !(last(bin.plan)?.kind === 'load' && !last(bin.plan).take)) continue;
+      for (const giver of [...site.givers.get(bin.id).values()].sort((a, b) => compareIds(a.id, b.id))) {
         if (giver.due <= time || giver.plan?.some((s) => s.kind !== 'waiting')) continue;
         const due = replayingLanding || turn?.chronological ? time : Math.max(time, observedThrough);
         wakeMachine(site, giver, due, giver.wait);
@@ -1722,9 +1771,12 @@ export async function makeWorld(store, providers, {
     saveCheckpoint(site, original, awake);
   }
 
-  function stopped(thing, reason) {
+  // `detail`: what an agent needs to act on the reason (what blocked a route, the limits that applied).
+  function stopped(thing, reason, detail) {
     const { invalidProgram, ...valid } = thing;
-    return { ...valid, program: null, due: null, reason, pc: 0, loops: {}, work: null,
+    // A finished program keeps what its last delivery step had to say.
+    return { ...valid, outcome: reason === 'done' ? valid.outcome : undefined, detail: detail ?? undefined, terminal_detail: undefined, replaced: undefined,
+      program: null, due: null, reason, pc: 0, loops: {}, work: null,
       plan: null, lease: null, leaseParts: null, wait: null, terminal: null, resume: null, stall: 0, streak: 0, link: null,
       visit: undefined, egress: undefined, fabrication: undefined, driveCursors: undefined, routeCut: undefined };
   }
@@ -1735,12 +1787,18 @@ export async function makeWorld(store, providers, {
     const step = (result.source ? 10000 : 500) * 2 ** Math.min(result.source ? 3 : 6, count);
     const retry = time + step + jitter(thing.id, Math.min(3000, step));
     // A wait for ground says when the ground comes free. One millisecond later it is.
-    const until = result.until !== undefined ? Math.max(time + 1, result.until + (result.wait === 'reserved' ? 1 : 0))
-      : result.source ? Math.ceil(retry / 10000) * 10000 : retry;
+    // A power round counts only the machines whose wait ended by its start (shares() in
+    // world-power.js): a wait at a source that ends mid-round (a deposit, or a leg that
+    // stopped early) would wake to a round that leaves it out, so it lasts to the next.
+    const round = buildRounds.ROUND_MS;
+    const until = result.until !== undefined ? result.source ? Math.ceil(Math.max(time + 1, result.until) / round) * round
+      : Math.max(time + 1, result.until + (result.wait === 'reserved' ? 1 : 0))
+      : result.source ? Math.ceil(retry / round) * round : retry;
     return { reason: result.wait, until, count, since: before?.since ?? time,
       ...(result.box && { box: result.box }), ...(result.source && { source: result.source, target: result.target }),
       ...(result.build_mJ !== undefined && { build_mJ: result.build_mJ }),
-      ...(result.peer && { peer: result.peer }) };
+      ...(result.peer && { peer: result.peer }), ...(result.room_m3 !== undefined && { room_m3: result.room_m3 }),
+      ...(result.detail && { detail: result.detail }) };
   }
 
   // Turn the program into the next plan: segments from `time` on, with the
@@ -1750,7 +1808,7 @@ export async function makeWorld(store, providers, {
     if (!spec.computer || !spec.linked) return stopped(original, !spec.computer ? 'no_computer' : 'no_link');
     const thing = { ...original, loops: { ...original.loops }, work: original.work && { ...original.work } };
     const ground = site.live.fork();
-    let t = time, lease = null, candidate, wait = null, terminal = null, steps = 0, deliver = null;
+    let t = time, lease = null, candidate, wait = null, terminal = null, terminalDetail, steps = 0, deliver = null;
     const plan = [], leaseParts = [], repeatStarts = new Map();
     let visit;
     const stand = (state) => mayStand(site, thing, spec, state.pos, visit);
@@ -1792,7 +1850,21 @@ export async function makeWorld(store, providers, {
       if (ins.step && !stand(thing.state) && ins.step.kind !== 'go_to') {
         const canCross = visit && (crossing !== null || site.land.mayEnter(thing.owner.id, ...thing.state.pos,
           radiusOf(thing, spec), visit.plot, site.lessor(thing.id)));
-        if (!canCross) { terminal = 'no_entry'; break; }
+        if (!canCross) {
+          // A paid load waiting on the buyer's plot whose order has gone: the receiver is
+          // what is missing, and the step's own fallback for that takes over.
+          const gone = ins.step.kind === 'transfer' && !visit && thing.visit?.source === ins.step.to;
+          if (gone && fallback(thing, ins.on, 'no_receiver')) {
+            thing.visit = undefined;
+            continue;
+          }
+          terminal = gone ? 'no_receiver' : 'no_entry';
+          if (gone) terminalDetail = { to: ins.step.to, why: 'the order is gone (filled, cancelled or expired), and with it the leave to stand on the buyer\'s plot' };
+          if (terminal === 'no_entry') terminalDetail = { standing_on: 'another owner\'s land, where it may not start this step',
+            hint: 'go_to your own land (or nearest_clear) first; in a program, put a go_to between the step that brought it here and this one',
+            ...routeDetail(site, thing, spec, thing.state.pos, visit, { stop: 'no_entry' }) };
+          break;
+        }
         crossing ??= plan.length;
       }
       const cursor = thing.work && { ...thing.work };
@@ -1815,6 +1887,7 @@ export async function makeWorld(store, providers, {
         if (ins.step?.kind === 'build') thing.fabrication = undefined;
         if (!ins.step || !fallback(thing, ins.on, result.stop)) {
           terminal = result.stop;
+          terminalDetail = result.detail;
           break;
         }
         // Save the selected branch and resume it in the next forecast. A
@@ -1824,7 +1897,7 @@ export async function makeWorld(store, providers, {
         result = { wait: 'planning' };
       }
       if (result.wait) {
-        if (visit && powerQueue(result.wait)) thing.visit = visit;
+        if (visit && visitQueue(result.wait)) thing.visit = visit;
         else thing.visit = undefined;
         wait = waitFor(thing, result.wait === 'plan_boundary' ? { wait: 'reserved' } : result, t);
         if (!plan.length) {
@@ -1886,6 +1959,10 @@ export async function makeWorld(store, providers, {
     if (crossing !== null) {
       // A route can turn within an open foreign plot. Keep the crossing only
       // if the same plan gets all the way out, even if the battery runs flat.
+      const at = thing.state.pos, plot = refusingParcel(site, thing, spec, at);
+      terminalDetail = { why: 'the plan would end on another owner\'s land, which it may cross but not stop on', at: at.map((v) => Math.round(v * 100) / 100),
+        ...(plot && { parcel: plot.id, parcel_owner: plot.owner.name }), ...(terminal && terminal !== 'no_entry' && { because: terminal }),
+        ...(typeof terminalDetail?.why === 'string' && terminal !== 'no_entry' && { because_why: terminalDetail.why }) };
       plan.length = crossing;
       while (driveCursors.at(-1)?.t0 >= (last(plan)?.t1 ?? time)) driveCursors.pop();
       thing.state = last(plan)?.end ?? original.state;
@@ -1903,13 +1980,13 @@ export async function makeWorld(store, providers, {
       plan.push(idling(thing, segment('waiting', time, wait.until - time, thing.state, thing.state, { reason: 'planning' })));
       return { ...thing, state: original.state, plan, lease: null, leaseParts: null, wait, terminal, reason: null, due: wait.until, stall };
     }
-    if (!plan.length) return stopped(thing, terminal);
+    if (!plan.length) return stopped(thing, terminal, terminalDetail);
     // A plan of very many short segments still has to account for a minute.
     if (steps >= MAX_PLAN_SEGMENTS && !terminal && t - time < MIN_PLAN_SPAN_MS) {
       plan.push(idling(thing, segment('waiting', t, time + MIN_PLAN_SPAN_MS - t, thing.state, thing.state, { reason: 'throttled' })));
     }
     return { ...thing, state: original.state, plan, lease, leaseParts: lease ? leaseParts : null,
-      driveCursors: driveCursors.length ? driveCursors : undefined, wait, terminal, reason: null,
+      driveCursors: driveCursors.length ? driveCursors : undefined, wait, terminal, terminal_detail: terminal ? terminalDetail : undefined, reason: null,
       due: last(plan).t1, stall: plan.some((s) => s.kind !== 'waiting') ? 0 : original.stall ?? 0,
       streak: pure && !wait ? streak + 1 : 0, ...(edits.length && { edits }), ...(retreats.length && { retreats }),
       ...(deliver && { deliver }) };
@@ -1939,6 +2016,11 @@ export async function makeWorld(store, providers, {
       driveCursors: undefined, routeCut: undefined,
       link: original.link && original.link.until > time ? original.link : null };
     if (bin) Object.assign(thing, { soil_mJ: bin.soil_mJ, fed: bin.fed, fed_mJ: bin.fed_mJ, fedTime: time });
+    // A paid discharge counts what it has given against its order over the step's legs.
+    const leg = last(original.plan);
+    if (leg?.kind === 'discharge' && leg.power?.tag?.kind === 'energy' && time > leg.t0) {
+      thing.work = { ...thing.work, given_mJ: (original.work?.given_mJ ?? 0) + depositReading(leg, Math.min(time, leg.t1)).given };
+    }
     const meterRows = [];
     machineMeter(site, original, time, meterRows);
     if (original.kind === 'machine') settleMaterials(site, original, thing, time, meterRows);
@@ -2018,7 +2100,8 @@ export async function makeWorld(store, providers, {
     const quote = foreign && deliveryQuote(site, giver, bin, link.until, soil, tag?.id);
     if (foreign && (!quote || quote.tag.id !== tag?.id)) {
       if (!fallback(giving.thing, { no_receiver: giver.link.onNoReceiver }, 'no_receiver')) {
-        giving.thing = stopped(giving.thing, 'no_receiver');
+        giving.thing = stopped(giving.thing, 'no_receiver', { to: bin.id, ...(tag?.id !== undefined && { order: tag.id }),
+          why: 'the order was gone when the load landed (filled, cancelled or expired); the soil stays in the hopper' });
       }
     } else {
       const soilCost = costShare(giving.thing.soil_mJ, volumeOf(soil), volumeOf(give.start.soil));
@@ -2063,12 +2146,19 @@ export async function makeWorld(store, providers, {
     const { thing, bites, others, energy, meterRows, charge, deliveries } = finish(site, original, checkpoint);
     const pausedFor = { from: down, to, reason };
     // Charger membership and sunlight are evaluated again at the new time.
-    const remaining = last(original.plan)?.power ? [] : (original.plan ?? []).filter((s) => s.t1 > checkpoint);
+    // A wait at a power source was for a round that is long gone: shifted, it would
+    // end mid-round, where the round leaves it out. It queues for the first round from
+    // now: from the resume itself when a boot recorded the pause and stopped before it.
+    const powerWait = original.wait?.source !== undefined;
+    // So is a wait at a bin: worked out again now, it is a plain wait the bin and
+    // the order can wake, not one behind a pause they pass over.
+    const rewait = powerWait || original.wait?.peer !== undefined;
+    const remaining = last(original.plan)?.power ? [] : (original.plan ?? []).filter((s) => s.t1 > checkpoint && !(rewait && s.kind === 'waiting'));
     const plan = remaining.map((s) => afterPause(s, checkpoint, to, thing.state));
     if (plan.length) plan.unshift(segment('paused', down, to - down, thing.state, thing.state, { reason }));
     const offset = to - checkpoint;
     const wait = original.wait && { ...original.wait, since: original.wait.since + offset,
-      until: original.wait.until + offset };
+      until: powerWait ? Math.ceil(Math.max(to, time) / buildRounds.ROUND_MS) * buildRounds.ROUND_MS : original.wait.until + offset };
     const link = original.link && original.link.until > checkpoint ? { ...original.link, until: original.link.until + offset } : null;
     // Parts whose bites had not landed when the link went down are held until they do.
     const held = (original.leaseParts ?? []).filter((part) => part.until > checkpoint).map((part) => ({ ...part, until: part.until + offset }));
@@ -2076,10 +2166,12 @@ export async function makeWorld(store, providers, {
       ...c, t0: Math.max(c.t0, checkpoint) + offset, t1: c.t1 + offset,
     }));
     const routeCut = original.routeCut && { ...original.routeCut, time: Math.max(original.routeCut.time, checkpoint) + offset };
-    const resumed = { ...thing, driveCursors, routeCut, powerTime: plan.length ? down : to, resume: null, gap: pausedFor, plan, wait, link, lease: plan.some((s) => s.bite) ? original.lease : null,
+    // A wait at a bin is timed from work.since: the pause does not use up what it had left.
+    const work = original.wait?.peer !== undefined && Number.isFinite(thing.work?.since) ? { ...thing.work, since: thing.work.since + offset } : thing.work;
+    const resumed = { ...thing, work, driveCursors, routeCut, powerTime: plan.length ? down : to, resume: null, gap: pausedFor, plan, wait, link, lease: plan.some((s) => s.bite) ? original.lease : null,
       leaseParts: plan.some((s) => s.bite) ? (original.leaseParts ? held : null) : null,
       due: routeCut?.time ?? last(plan)?.t1 ?? (thing.program ? time : null) };
-    write(site, time, !plan.length && original.terminal ? stopped(resumed, original.terminal) : resumed,
+    write(site, time, !plan.length && original.terminal ? stopped(resumed, original.terminal, original.terminal_detail) : resumed,
       { bites, others, energy, meterRows, charge, deliveries, cut: checkpoint });
     if (!resumed.lease) wakeWaiter(site, original.lease ?? original.wait?.box, time, original.id);
   }
@@ -2201,8 +2293,8 @@ export async function makeWorld(store, providers, {
     if (original.routeCut) {
       const { time, pc, loops } = original.routeCut;
       const settled = finish(site, original, time);
-      const { energy_order_id, delivery_order_id } = original.work ?? {};
-      const work = energy_order_id !== undefined ? { energy_order_id } : delivery_order_id !== undefined
+      const { energy_order_id, delivery_order_id } = settled.thing.work ?? original.work ?? {};
+      const work = energy_order_id !== undefined ? { energy_order_id, ...(settled.thing.work?.given_mJ !== undefined && { given_mJ: settled.thing.work.given_mJ }) } : delivery_order_id !== undefined
         ? { delivery_order_id, since: original.work.since } : null;
       const row = { ...settled.thing, pc, loops, work,
         wait: null, terminal: null, visit: undefined };
@@ -2223,7 +2315,7 @@ export async function makeWorld(store, providers, {
       input = settled.thing;
       // Finished bites ride along with the next plan: the live ground already holds them.
       if (original.terminal || !original.program || last(original.plan)?.power || settled.others.length) {
-        const complete = original.terminal ? stopped(input, original.terminal)
+        const complete = original.terminal ? stopped(input, original.terminal, original.terminal_detail)
           : input.program ? input : { ...input, due: null };
         measureStep(last(original.plan)?.kind ?? 'settle', site.id, () => write(site, job.due, complete, settled));
         wakeWaiter(site, original.lease ?? original.wait?.box, job.due, original.id);
@@ -2297,6 +2389,13 @@ export async function makeWorld(store, providers, {
     }
     drafts.delete(original.id);
     const when = draft.time, writeTime = planTime(job.start);
+    // A wait at a power source is for a round that starts at wait.until: published
+    // late, it still ends there. Slept past, the machine would hold a share of a round
+    // it misses; woken mid-round, it would find the round worked out without it. When
+    // that round has begun by the time of writing, it queues for the next one.
+    const queued = writeTime > when && planned.wait?.source ? planned.wait.until : null;
+    // Strictly after the write: a wait ending as it is written would be an empty segment.
+    const round = queued === null ? null : queued > writeTime ? queued : buildRounds.nextRound(writeTime);
     if (writeTime > when && !last(planned.plan)?.power) {
       const shifted = planningInput(site, input, writeTime);
       if (planned.plan?.length) {
@@ -2306,7 +2405,7 @@ export async function makeWorld(store, providers, {
         let state = shifted.state;
         const plan = [];
         for (const s of planned.plan) {
-          const t0 = s.t0 + offset, t1 = s.t1 + offset;
+          const t0 = s.t0 + offset, t1 = round !== null && s.kind === 'waiting' && s.t1 === queued ? Math.max(t0, round) : s.t1 + offset;
           const delta = state.battery_Wh - s.start.battery_Wh;
           const end = { ...s.end, battery_Wh: s.end.battery_Wh + delta };
           if (!s.aux && end.battery_Wh < 0) break;
@@ -2320,11 +2419,15 @@ export async function makeWorld(store, providers, {
         else {
           planned.plan = plan;
           planned.state = shifted.state;
-          planned.due += offset;
+          planned.due = round !== null ? Math.max(writeTime, round) : planned.due + offset;
           if (planned.driveCursors) planned.driveCursors = planned.driveCursors.map((c) => ({
             ...c, t0: c.t0 + offset, t1: c.t1 + offset,
           }));
-          if (planned.wait) planned.wait = { ...planned.wait, until: planned.wait.until + offset };
+          // A wait at a power source names the round the machine queued for:
+          // moved past that round's start, the round would leave it out
+          // (shares() in world-power.js) and the next one too, every time.
+          if (planned.wait && !planned.wait.source) planned.wait = { ...planned.wait, until: planned.wait.until + offset };
+          else if (round !== null && round !== queued) planned.wait = { ...planned.wait, until: round };
           if (planned.deliver) planned.deliver = { ...planned.deliver, time: planned.deliver.time + offset };
           if (planned.leaseParts) planned.leaseParts = planned.leaseParts.map((part) => ({ ...part, until: part.until + offset }));
         }
@@ -2636,6 +2739,24 @@ export async function makeWorld(store, providers, {
     timer.unref();
   }
 
+  // Fields every view of a thing has, in reads, snapshots and changes alike.
+  // A placement's keep-out: no machine's edge comes nearer its centre than this.
+  function keepOut(thing, data) {
+    if (thing.kind === 'placement') data.keep_out_m = Math.round(radiusOf(thing, model(thing.design_id)) * 100) / 100;
+    return data;
+  }
+  // A rented thing's owner is its renter; the row names the owner it goes back to. Only
+  // rented things cost a name lookup. The rental is recorded just after the title moves,
+  // so the change that moves it carries none of this, and the program it ended learns of it here.
+  function rental(site, thing, data) {
+    // Against the owner the row shows, which a retitled write can publish in place of the thing's own.
+    const lessor = site.lessor(thing.id);
+    if (!lessor || lessor === (data.owner?.id ?? thing.owner.id)) return data;
+    Object.assign(data, { rented: true, lessor_id: lessor, lessor_name: store.player(lessor)?.name ?? null });
+    if (data.outcome?.step === 'owner_changed' && data.outcome.from_id === lessor && !data.outcome.rental) data.outcome = { ...data.outcome, rental: 'rented_out' };
+    return data;
+  }
+
   function record(thing, time, owner) {
     const site = siteFor(thing.site);
     const cut = cutoffOf(thing);
@@ -2676,6 +2797,19 @@ export async function makeWorld(store, providers, {
       state.battery_Wh = energyAt(site, thing, time);
       data.state = { ...data.state, battery_Wh: state.battery_Wh };
     }
+    keepOut(thing, data);
+    rental(site, thing, data);
+    // A paid power delivery under way: the order it is for and what it has given so far,
+    // from the machine's own legs (the order's row is the market's). For the owner only: before
+    // the discharge starts, which order a machine is heading for is its program's business.
+    const order = thing.work?.energy_order_id;
+    if (order !== undefined && owner?.id === thing.owner.id) {
+      const leg = last(thing.plan), live = leg?.kind === 'discharge' && leg.power?.tag?.id === order && time > leg.t0
+        ? depositReading(leg, Math.min(time, leg.t1, cut)).given : 0;
+      data.delivering = { kind: 'energy', order, to: leg?.power?.source ?? null, given_J: Math.floor(((thing.work.given_mJ ?? 0) + live) / 1000) };
+    }
+    // What a command or program_set replaced is the owner's business, as the program is.
+    if (thing.replaced && owner?.id === thing.owner.id) data.replaced = thing.replaced;
     return { time, thing: data, state, ...(owner?.id === thing.owner.id && { program: thing.program ?? null }) };
   }
 
@@ -2716,7 +2850,12 @@ export async function makeWorld(store, providers, {
 
   function checkPlanning(owner, site, time, egress = false) {
     if (!egress && !sched.weight(owner, site.id)) refuse(409, 'no_plot');
-    if (sched.tag(owner, site.id) > time) refuse(429, 'throttled');
+    // The owner's planning share comes round again at its tag: that is the wait.
+    const tag = sched.tag(owner, site.id);
+    if (tag > time) {
+      throw refusal(429, 'throttled', { reason: 'your planning share at this site is spent; it comes round again in retry_after_s',
+        detail: { until_ms: Math.ceil(tag) }, retryAfter: Math.ceil((tag - time) / 1000) });
+    }
   }
 
   function chargePlanning(owner, siteId, time = now()) {
@@ -2757,20 +2896,30 @@ export async function makeWorld(store, providers, {
     writable(t, !deploy && original, program);
     const spec = model(original.design_id), cutoff = Math.min(t, cutoffOf(original));
     const state = checkpointAt(original, cutoff), step = program?.[0];
-    if (step?.kind === 'build' && !isFabricator(original, spec)) refuse(409, 'not_fabricator');
+    if (step?.kind === 'build' && !isFabricator(original, spec)) {
+      throw refusal(409, 'not_fabricator', { field: direct ? 'action.kind' : 'steps[0].kind',
+        reason: 'only a deployed fabricator builds: a placement with a fabricator, a hopper, a computer and a link', detail: { thing: original.id, kind: original.kind } });
+    }
     if (original.kind !== 'machine' && !isFabricator({ ...original, deployed: true }, spec)) refuse(409, 'not_a_machine');
     const lawful = mayStand(site, original, spec, state.pos);
     // Giving or returning a machine can leave it where its new owner has no
     // plot. Allow one drive out using their planning pool and the ordinary route search.
     const egress = !lawful && !sched.weight(owner.id, site.id) && program?.length === 1 && step.kind === 'go_to' && !step.on &&
       mayStand(site, original, spec, step.pos);
-    checkPlanning(owner.id, site, t, egress);
+    // The owner may stop a machine wherever it stands, even on another owner's
+    // plot: it stays put, and a single go_to takes it out. Not while it drives
+    // across such land, which it may cross but never stop on.
+    const stop = !program && !deploy;
+    checkPlanning(owner.id, site, t, egress || stop);
     if (!egress && owner.id !== founder && program && !original.program &&
       (site.programs.get(owner.id)?.size ?? 0) >= PROGRAMS_PER_PLOT * site.land.plots(owner.id)) refuse(409, 'program_limit');
     if (program || deploy) {
       if (!spec.computer) refuse(409, 'no_computer');
       if (!spec.linked) refuse(409, 'no_link');
     }
+    // A target that can never serve is refused now, not found out by the planner later.
+    const target = program && targetProblem(site, original, spec, program, direct ? 'action' : 'steps');
+    if (target) throw refusal(target.status, target.code, { field: target.field, reason: target.reason, detail: target.detail });
     if (deploy && original.deployed) {
       chargePlanning(owner.id, site.id, t);
       return record(original, t, owner);
@@ -2778,9 +2927,16 @@ export async function makeWorld(store, providers, {
     if (site.charging.has(id)) refuse(409, 'blocked');
     if (!lawful) {
       const active = original.plan?.[planIndex(original.plan, cutoff)];
+      if (active?.kind === 'drive' && active.t0 <= cutoff) {
+        throw refusal(409, 'no_entry', { reason: 'driving on another owner\'s land, where it may not stop; try again once it stands still',
+          detail: { thing: original.id, drive_ends_ms: active.t1 } });
+      }
       const visit = step && stepVisit(site, { ...original, state }, step.source ?? step.to, t, step.kind, step.order);
-      if (deploy || step?.kind !== 'go_to' && !mayStand(site, original, spec, state.pos, visit) ||
-        active?.kind === 'drive' && active.t0 <= cutoff) refuse(409, 'no_entry');
+      if (!stop && (deploy || step?.kind !== 'go_to' && !mayStand(site, original, spec, state.pos, visit))) {
+        throw refusal(409, 'no_entry', { field: direct ? 'action.kind' : 'steps[0].kind',
+          reason: 'it stands on another owner\'s land, where it may not start this; a single go_to takes it off',
+          detail: routeDetail(site, { ...original, state }, spec, state.pos, visit, { stop: 'no_entry' }) });
+      }
     }
     if (deploy && blockedRoute(site, original, radiusOf({ ...original, deployed: true }, spec), state.pos, state.pos,
       false, undefined, site.lessor(original.id))) refuse(409, 'blocked');
@@ -2791,16 +2947,61 @@ export async function makeWorld(store, providers, {
       if (result.stop) refuse(result.stop === 'design_not_found' ? 404 : 409, result.stop);
     }
     settleNow(site, original, cutoff);
+    const segmentNow = original.plan?.[planIndex(original.plan, cutoff)];
+    // Between plans a running program is waiting for its next one.
+    const running = segmentNow && segmentNow.t0 <= cutoff ? segmentNow.kind : original.due !== null ? 'waiting' : 'idle';
     const changed = transact(() => {
       debitPlanning(owner.id, site, t);
       return cutProgram(site, original, t, program || deploy ? null : 'cancelled', {
         ...(program && { program: JSON.parse(JSON.stringify(program)), due: t }),
+        // A running program this one replaces, and what replaced it (a market_take sends a command with its order).
+        // `activity`: what the replaced program had the machine doing then, in state.activity's words.
+        replaced: program && original.program ? { time: t, by: direct ? 'machine_command' : 'program_set', activity: running,
+          ...(direct && step?.order !== undefined && { order: step.order }) } : undefined,
         ...(deploy && { deployed: true }),
         ...(egress && { egress: true }),
       });
     });
     schedule();
-    return record(changed, t, owner);
+    const warnings = program ? startWarnings(site, original, program, t) : [];
+    return { ...record(changed, t, owner), ...(warnings.length && { warnings }) };
+  }
+
+  // A machine built on Mars starts with an empty battery and cannot drive to a charger:
+  // only a bank or generator of its owner already within reach of where it is put can
+  // charge it. Said when the build is ordered, before the energy goes in. Not a refusal.
+  // Bounds on that read, for the whole request: spots looked at round the fabricator,
+  // and designs looked at.
+  const START_WARNING = { spots: 64, designs: 3 };
+  function startWarnings(site, fabricator, program, t) {
+    const designs = new Set(), warnings = [], budget = { spots: START_WARNING.spots };
+    let looked = 0;
+    const walk = (steps) => {
+      for (const step of steps ?? []) {
+        if (step?.kind === 'build' && typeof step.design_id === 'string') designs.add(step.design_id);
+        for (const list of Object.values(step?.on ?? {})) walk(list);
+        walk(step?.steps);
+        walk(step?.then);
+        walk(step?.else);
+      }
+    };
+    walk(program);
+    for (const designId of designs) {
+      const design = site.buildDesign(designId, fabricator.owner.id);
+      if (!design || design.kind === 'structure') continue;
+      const spec = model(designId);
+      if (!(spec.drive_W > 0 && spec.battery_Wh > 0)) continue;
+      if (++looked > START_WARNING.designs || budget.spots <= 0) break;
+      const pos = productSpot(site, fabricator, designId, t, budget);
+      if (!pos) continue;
+      const product = { id: '', kind: 'machine', deployed: true, owner: fabricator.owner, state: { pos } };
+      const near = nearestSource(site, product, spec, pos);
+      if (near.in_reach) continue;
+      warnings.push({ code: 'start_uncharged', design_id: designId,
+        reason: 'the machine is built with an empty battery and cannot drive to a charger; no bank or generator of yours is within charge reach of about where it will be put (product_pos, beside the fabricator)',
+        product_pos: pos.map((v) => Math.round(v * 100) / 100), ...near });
+    }
+    return warnings;
   }
 
   const reservedOwner = (owner) => owner.id === founder || store.player(owner.id)?.name === 'PUBLIC';
@@ -2825,7 +3026,7 @@ export async function makeWorld(store, providers, {
       const returnedTo = before.booksHold?.bank && site.lessor(id) === owner.id ? owner.id : undefined;
       const row = before.designHold
         ? { ...stopped(before, 'invalid_design'), owner, designHold: { ...before.designHold, reason: null } }
-        : { ...before, owner, booksHold: { ...before.booksHold, retitled: true, ...(returnedTo && { returnedTo }) } };
+        : { ...before, owner, replaced: undefined, booksHold: { ...before.booksHold, retitled: true, ...(returnedTo && { returnedTo }) } };
       transact(() => {
         write(site, time, row, { changeOwner: true, holdBooks: true });
         // An unpaid delivery still needs its original order and hold.
@@ -2843,7 +3044,11 @@ export async function makeWorld(store, providers, {
       }) : [];
       closeCharges(site, id, time, visits);
       const original = settleSource(site, site.things.get(id), time);
-      const changed = cutProgram(site, original, time, null, { owner }, true);
+      // A program the old owner left running ends here: the row says why and between whom.
+      const lessor = site.lessor(id), ended = before.program && {
+        step: 'owner_changed', from_id: before.owner.id, from_name: before.owner.name, to_id: owner.id, to_name: owner.name,
+        ...(lessor === owner.id && { rental: 'returned' }) };
+      const changed = cutProgram(site, original, time, ended ? 'owner_changed' : null, { owner, ...(ended && { outcome: ended }) }, true);
       ownerChanged(id, before.owner.id);
       return changed;
     });
@@ -3052,6 +3257,22 @@ export async function makeWorld(store, providers, {
     return { time, parcel: parcelView(site.land.parcels.get(id)) };
   }
 
+  // A plot's `ship` is the order its owner's ships landed in. The ship's own number
+  // (1 to 3, as in ships_list and manifest_add) belongs to the ship that landed the
+  // plot, whoever holds it now: looked up by the plot's ship ID, once per plot.
+  const plotShips = new Map();
+  function shipNumbers(rows) {
+    return rows.map((row) => {
+      if (row.kind !== 'plot' || row.ship === undefined) return row;
+      if (!plotShips.has(row.id)) {
+        const number = row.id.startsWith('plot-') ? store.shipHold?.(row.id.slice(5))?.ship?.number : undefined;
+        plotShips.set(row.id, Number.isSafeInteger(number) ? number : null);
+      }
+      const number = plotShips.get(row.id);
+      return { ...row, landing_order: row.ship, ...(number !== null && { ship_number: number }) };
+    });
+  }
+
   function landShips({ time, landings, record }) {
     if (!Number.isSafeInteger(time) || time > now()) refuse(400, 'bad_input');
     const landed = [], skipped = [];
@@ -3133,7 +3354,7 @@ export async function makeWorld(store, providers, {
   }
 
   function findParcel(id) {
-    if (typeof id !== 'string' || !/^[a-z0-9-]{1,80}$/.test(id)) refuse(400, 'bad_input');
+    if (typeof id !== 'string' || !/^[a-z0-9-]{1,80}$/.test(id)) badInput('id', 'expected a plot or claim id from land_get');
     for (const site of sites.values()) {
       const parcel = site.land.parcels.get(id);
       if (parcel) return { site, parcel };
@@ -3169,7 +3390,7 @@ export async function makeWorld(store, providers, {
     open(owner, id, open) {
       mayOrder(owner);
       const { site, parcel } = ownParcel(owner, id), time = now();
-      if (typeof open !== 'boolean') refuse(400, 'bad_input');
+      if (typeof open !== 'boolean') badInput('open', 'expected true (let others drive through) or false (close it)');
       writable(time);
       if (parcel.open === open) return { time, parcel: parcelView(parcel) };
       if (!open && site.positions.query(machineFootprints(parcel.rect), null, (key) => {
@@ -3195,18 +3416,17 @@ export async function makeWorld(store, providers, {
     },
     near(id, pos = [0, 0], radius = DEFAULT_RADIUS_M) {
       const site = siteFor(id);
-      if (!point(pos) || !Number.isFinite(radius) || radius < 1 || radius > 2048) refuse(400, 'bad_input');
+      needPoint(pos);
+      needRange(radius, 'radius_m', 1, 2048);
       const parcels = site.land.near(bounds(pos, pos, radius)).sort((a, b) => compareIds(a.id, b.id));
-      return { time: now(), seq: site.seq, limits: { plot_side_m: site.land.config.plot_side_m,
-        claims_per_ship: site.land.config.claims_per_ship, claim_area_m2: site.land.config.claim_area_m2,
-        claim_lapse_ms: site.land.config.claim_lapse_ms, gap_m: site.land.config.gap_m },
-      parcels: parcels.slice(0, 200).map(parcelView), more: parcels.length > 200 };
+      return { time: now(), seq: site.seq, limits: site.land.limits(),
+      parcels: shipNumbers(parcels.slice(0, 200).map(parcelView)), more: parcels.length > 200 };
     },
     mine(owner) {
       mayOrder(owner);
       const out = [];
       for (const site of sites.values()) out.push(...site.land.owned(owner.id).map(parcelView));
-      return { time: now(), parcels: out };
+      return { time: now(), parcels: shipNumbers(out) };
     },
   };
 
@@ -3254,11 +3474,13 @@ export async function makeWorld(store, providers, {
   // `after` back. Tiles come in order of (tx, tz).
   function tilesText(id, pos, size = 2, time = now(), byteLimit = Infinity, radius = size * 4, after = null) {
     const site = siteFor(id);
-    if (!point(pos) || !Number.isInteger(size) || size < 1 || size > 3 || !Number.isFinite(radius) || radius < 1 || radius > 128) refuse(400, 'bad_input');
+    needPoint(pos);
+    if (!Number.isInteger(size) || size < 1 || size > 3) badInput('size', 'expected a whole number of tiles from 1 to 3', { min: 1, max: 3 });
+    needRange(radius, 'radius_m', 1, 128);
     let from = null;
     if (after !== null && after !== undefined && after !== '') {
       const match = typeof after === 'string' && /^(-?\d{1,7}),(-?\d{1,7})$/.exec(after);
-      if (!match) refuse(400, 'bad_input');
+      if (!match) badInput('after', 'expected the after value of the previous page');
       from = [Number(match[1]), Number(match[2])];
     }
     const box = bounds(pos, pos, radius);
@@ -3345,7 +3567,7 @@ export async function makeWorld(store, providers, {
   const cursor = (after) => {
     if (after === undefined || after === '' || after === null) return null;
     const match = typeof after === 'string' && /^([0-9.e+-]{1,32}):([a-z0-9_-]{1,128})$/.exec(after);
-    if (!match || !(Number(match[1]) >= 0)) refuse(400, 'bad_input');
+    if (!match || !(Number(match[1]) >= 0)) badInput('after', 'expected the after value of the previous page, or nothing for the first');
     return { d: Number(match[1]), id: match[2] };
   };
 
@@ -3358,8 +3580,8 @@ export async function makeWorld(store, providers, {
     }
     // A row is true from its event until the next one. stateAt() does the rest.
     let json = rows.get(thing);
-    if (!json) rows.set(thing, json = JSON.stringify(view(thing, last(thing.plan) ? thing.plan[0].t0 : time)));
-    return json;
+    if (!json) rows.set(thing, json = JSON.stringify(keepOut(thing, view(thing, last(thing.plan) ? thing.plan[0].t0 : time))));
+    return site.lessor(thing.id) ? JSON.stringify(rental(site, thing, JSON.parse(json))) : json;
   }
 
   function snapshot(id, fresh = false, after = '', pos = [0, 0], radius = DEFAULT_RADIUS_M, kind) {
@@ -3368,8 +3590,9 @@ export async function makeWorld(store, providers, {
     // twenty fixed things to every machine), out to as far as a stream may follow, and no ground,
     // which a viewer reads only where it looks closely. Such pages snap to a coarser grid.
     const wide = kind === 'machine';
-    if (kind !== undefined && !wide) refuse(400, 'bad_input');
-    if (!point(pos) || !Number.isFinite(radius) || radius < 1 || radius > (wide ? WIDE_RADIUS_M : 128)) refuse(400, 'bad_input');
+    if (kind !== undefined && !wide) badInput('kind', 'expected machine, or nothing', { allowed: 'machine' });
+    needPoint(pos);
+    needRange(radius, 'radius_m', 1, wide ? WIDE_RADIUS_M : 128);
     const from = cursor(after);
     // Views share pages: the centre snaps to a 16 m grid and the radius to 32, 64 or 128 m.
     const grid = wide && radius > 128 ? WIDE_GRID_M : PAGE_GRID_M;
@@ -3409,7 +3632,7 @@ export async function makeWorld(store, providers, {
 
   function changesText(id, since, box) {
     const site = siteFor(id), time = now();
-    if (!Number.isSafeInteger(since) || since < 0) refuse(400, 'bad_input');
+    needSeq(since);
     const reset = since > site.seq || since < site.floor;
     const { rows: found, through } = reset ? { rows: [], through: site.seq } : eventsSince(site, since, MAX_EVENTS, box);
     const more = through < site.seq;
@@ -3421,21 +3644,22 @@ export async function makeWorld(store, providers, {
   const region = (input) => {
     if (input === undefined || input === null) return undefined;
     const { pos, radius_m = DEFAULT_RADIUS_M } = input;
-    if (!point(pos) || !Number.isFinite(radius_m) || radius_m < 1 || radius_m > 2048) refuse(400, 'bad_input');
+    needPoint(pos);
+    needRange(radius_m, 'radius_m', 1, 2048);
     return bounds(pos, pos, radius_m);
   };
   // A stream costs its site every event in its region for as long as it is
   // open, so a public one is kept to what a camera at a base can see.
   const streamRegion = (input) => {
     if (input === undefined || input === null) refuse(400, 'region_required');
-    if (input.radius_m > FOUNDER_STREAM.radius_m) refuse(400, 'bad_input');
+    if (input.radius_m > FOUNDER_STREAM.radius_m) needRange(input.radius_m, 'radius_m', 1, FOUNDER_STREAM.radius_m);
     return region(input);
   };
 
   function connect(req, res, id, since, options = {}) {
     siteFor(id);
-    if (!Number.isSafeInteger(since) || since < 0) refuse(400, 'bad_input');
-    if (options.epoch !== undefined && typeof options.epoch !== 'string') refuse(400, 'bad_input');
+    needSeq(since);
+    if (options.epoch !== undefined && typeof options.epoch !== 'string') badInput('epoch', 'expected the epoch text from a snapshot');
     stream.connect(req, res, id, since, { box: streamRegion(options.region), epoch: options.epoch, read: options.read });
   }
 
@@ -3444,10 +3668,17 @@ export async function makeWorld(store, providers, {
     const site = siteFor(id);
     // Nodes of the lattice, at a bounded cost (world-scan.js). Nothing is caught up for a
     // read: the ground is the engine's as it stands, which the scheduler keeps up to date.
-    const grid = point(pos) ? scanGrid(pos, count, spacing, limits) : null;
-    if (!grid) refuse(400, 'bad_input');
+    needPoint(pos);
+    const grid = scanGrid(pos, count, spacing, limits);
+    if (!grid) {
+      const detail = { max_count: limits.max_count, max_sparse_count: limits.max_sparse_count, min_spacing_m: limits.min_spacing_m, max_spacing_m: limits.max_spacing_m };
+      if (!(Number.isFinite(spacing) && spacing >= limits.min_spacing_m && spacing <= limits.max_spacing_m)) {
+        badInput('spacing_m', `expected ${limits.min_spacing_m} to ${limits.max_spacing_m} m, a multiple of ${LATTICE_M}`, detail);
+      }
+      badInput('count', `expected a whole number of samples a side: 1 to ${limits.max_count} at ${LATTICE_M} m spacing, 1 to ${limits.max_sparse_count} wider`, detail);
+    }
     const origin = [grid.gx0 * LATTICE_M, grid.gz0 * LATTICE_M], far = origin.map((v) => v + (count - 1) * grid.step * LATTICE_M);
-    if (!point(origin) || !point(far)) refuse(400, 'bad_input');
+    if (!point(origin) || !point(far)) needPoint(null);
     const time = now(), ground = site.stale ? site.ground : site.live;
     observedThrough = Math.max(observedThrough, time);
     site.scanner ??= makeScanner(site.provider);
@@ -3455,36 +3686,49 @@ export async function makeWorld(store, providers, {
       ground_time: site.stale || !Number.isFinite(site.at) ? null : Math.min(site.at, time), cells: site.scanner.cells(grid, ground) };
   }
 
-  function near(id, pos, radius = 32) {
+  // `rows: 'compact'` leaves out what a reader of many rows rarely needs and pays for
+  // twice: the packed plan, the current and next segments, and the row's copy of the
+  // state (the state stays beside it). machine_get has the whole row.
+  const rowsOption = (rows) => rows === undefined || rows === 'full' || rows === 'compact' ? rows ?? 'full'
+    : badInput('rows', 'expected compact or full', { allowed: 'compact, full' });
+  const compactThing = ({ plan, current, next, state, ...thing }) => thing;
+
+  function near(id, pos, radius = 32, options) {
+    const rows = options?.rows;
     const site = siteFor(id);
-    if (!point(pos) || !Number.isFinite(radius) || radius < 0 || radius > 128) refuse(400, 'bad_input');
+    needPoint(pos);
+    needRange(radius, 'radius_m', 0, 128);
+    const compact = rowsOption(rows) === 'compact';
     const time = now();
     observedThrough = Math.max(observedThrough, time);
     const { rows: found, more } = nearest(site, pos, radius, time, MAX_PAGE, null);
     return { time, seq: site.seq, things: found.map(({ thing, d }) => {
       const data = record(thing, time);
-      return { thing: data.thing, state: data.state, distance_m: d };
-    }), more };
+      return { thing: compact ? compactThing(data.thing) : data.thing, state: data.state, distance_m: d };
+    }), more, ...(compact && { rows: 'compact' }) };
   }
 
+  // A row of the owner's list is read as the owner, so it shows what only they may see of a
+  // delivery under way; the program itself stays with machine_get, as it always was.
+  const listed = ({ program, ...row }) => row;
   function list(owner, after = '') {
     mayOrder(owner);
-    if (after !== '' && !thingId(after)) refuse(400, 'bad_input');
+    if (after !== '' && !thingId(after)) badInput('after', 'expected the after value of the previous page, or nothing for the first');
     const time = now(), ids = db.ownerMachines(owner.id, after, MAX_PAGE + 1);
     observedThrough = Math.max(observedThrough, time);
-    return { time, machines: ids.slice(0, MAX_PAGE).map(({ id }) => record(things.get(id), time)),
+    return { time, machines: ids.slice(0, MAX_PAGE).map(({ id }) => listed(record(things.get(id), time, owner))),
       after: ids.length > MAX_PAGE ? ids[MAX_PAGE - 1].id : null };
   }
 
   function command(owner, id, action) {
     if (!(validAction(action, true) || validBuild(action) || validEscapeDig(action)) ||
-        ['wait', 'load'].includes(action.kind) || action.on_full !== undefined) refuse(400, 'bad_input');
+        ['wait', 'load'].includes(action.kind) || action.on_full !== undefined) throw refusal(400, 'bad_input', commandProblem(action));
     return changeProgram(owner, id, action.kind === 'deploy' ? null : [action], action.kind === 'deploy', true);
   }
 
   function program(owner, id, steps) {
     const error = validateWorldProgram(steps);
-    if (error) refuse(400, error);
+    if (error) throw refusal(400, error, worldProgramProblem(steps, error));
     return changeProgram(owner, id, steps);
   }
 
@@ -3498,7 +3742,7 @@ export async function makeWorld(store, providers, {
   };
   const admin = {
     machines(siteId, after = '') {
-      if (after !== '' && !thingId(after)) refuse(400, 'bad_input');
+      if (after !== '' && !thingId(after)) badInput('after', 'expected the after value of the previous page, or nothing for the first');
       const time = now(), found = [];
       for (const site of siteId === undefined ? sites.values() : [siteFor(siteId)]) {
         for (const thing of site.things.values()) {
@@ -3541,6 +3785,27 @@ export async function makeWorld(store, providers, {
     enabled: true, mode, epoch, land, limits: { budget, land: landConfig }, founder: { id: founder, name: 'FOUNDER' },
     runTurn, wake: schedule, add, landShips, moveLanding, setOwner, setParcelOwner, chargePlanning, checkMarketWrite, atomic, closeEnergyOrder, closeSoilOrder, gridEnergyReserved,
     gridEndpoint, gridHasGeneration, gridPowerIds, socketIds, recheckSocket, settleGridPowerSource, settleGridPower, gridElapsed, gridTransfer, snapshot, tiles, tilesText, connect, scan, near, list, devPlacement, time: now, changesText, region,
+    /**
+     * An owner's banks at a site, read-only: from the power roster, and the banks held
+     * for an invalid design or a books error (frozen, their energy still the owner's).
+     * Each { id, name, pos, stored_J, capacity_J, frozen? }, by id.
+     */
+    banks(id, ownerId, time = now()) {
+      const site = siteFor(id), roster = site.power.get(ownerId), out = [];
+      for (const key of roster?.bankIds ?? []) {
+        const thing = site.things.get(key);
+        if (!thing) continue;
+        out.push({ id: key, name: thing.name, pos: thing.state.pos, stored_J: millijoules(energyAt(site, thing, time)) / 1000,
+          capacity_J: roster.banks.get(key) / 1000 });
+      }
+      for (const thing of site.frozenBanks.values()) {
+        if (thing.owner.id !== ownerId) continue;
+        const { current, prior } = designModels(thing.design_id);
+        out.push({ id: thing.id, name: thing.name, pos: thing.state.pos, stored_J: millijoules(thing.state.battery_Wh) / 1000,
+          capacity_J: millijoules((current ?? prior)?.battery_Wh ?? 0) / 1000, frozen: true });
+      }
+      return out.sort((a, b) => compareIds(a.id, b.id));
+    },
     bankEnergy(id, time = now(), only) {
       const site = siteFor(id), energy = new Map();
       const roster = only === undefined ? site.power : [[only, site.power.get(only) ?? {}]];
@@ -3575,7 +3840,13 @@ export async function makeWorld(store, providers, {
     /** The tiles route: a patch by `size`, or a region by `radius_m`, in pages. */
     tilePage: (id, pos, size, radius, after) => radius === undefined ? tilesText(id, pos, size, now(), TILE_PAGE_BYTES, undefined, after)
       : tilesText(id, pos, 2, now(), TILE_PAGE_BYTES, radius, after),
-    changes: (id, since, where) => JSON.parse(changesText(id, since, region(where))),
+    changes(id, since, where, options) {
+      const compact = rowsOption(options?.rows) === 'compact', page = JSON.parse(changesText(id, since, region(where)));
+      if (!compact) return page;
+      // A change's rows without their packed plans: what changed, not how it will move.
+      for (const event of page.events) if (event.things) event.things = event.things.map(({ plan, ...thing }) => thing);
+      return { ...page, rows: 'compact' };
+    },
     admin,
     followers: (id) => stream.followers(id),
     marketThing: (id, time = now()) => record(lookup(id), time),

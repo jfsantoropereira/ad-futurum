@@ -28,9 +28,22 @@
 // the /48's budget, each /64 still has a floor in it, taken in turn.
 // An empty group bucket (and /64 floor) answers 429 `read_budget` with
 // Retry-After; an empty server bucket and an empty floor answer 503 `overloaded`.
+//
+// A signed-in caller (api.js marks the request with ACCOUNT) reads from a bucket
+// of its account's own, the size an address group has, instead of its address
+// group's: players behind one address, or agents on one cloud host, do not
+// spend each other's reads; the group's bucket is for its anonymous callers.
+// Everything read from an address group, signed in or not, also draws on the
+// group's backstop, larger than one account's, so that many accounts at one
+// address take no more than a flood's worth. The server's floors, the /64
+// floors inside a /48 and the ceilings a second stay counted per address group,
+// so making accounts gains no larger share of those.
 import { performance } from 'node:perf_hooks';
 import { ApiError } from './input.js';
 import { addressGroups } from './limits.js';
+
+/** Set on a request by api.js to the signed-in caller's player ID. */
+export const ACCOUNT = Symbol('adf.account');
 
 export const READ_BUDGET = {
   // A twentieth of a core for one address group, with half a second in hand.
@@ -48,6 +61,11 @@ export const READ_BUDGET = {
   // Inside an IPv6 /48: one /64's floor, and all of the /48's floors together (four fifths of the group's rate).
   subnet: { rate_ms: 5, burst_ms: 50, least_ms: 2 },
   subnets: { rate_ms: 40, burst_ms: 500 },
+  // All the callers at one address group together, signed in or not: half the server, two and a half accounts at their
+  // whole rate. Given a different `group` and no backstop, makeReadBudget keeps the same proportion; never less than `group`. (An agent over MCP makes at most 90 calls a minute, each under a millisecond to build and at most a
+  // few to read: under 20 ms a second at worst.)
+  // Each account has `group` of its own inside it.
+  backstop: { rate_ms: 125, burst_ms: 1250 },
 };
 const MAX_GROUPS = 100000;
 // Besides the budget, each kind of engine read has a ceiling a second for the
@@ -87,7 +105,9 @@ function ceilings(limits, share, keep, now) {
 
 export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, share = CEILING_SHARE, keep = CEILING_KEEP, clock = () => performance.now(), now = () => Date.now() } = {}) {
   const limits = { ...READ_BUDGET, ...given };
-  const groups = new Map(), subnets = new Map(), counted = ceilings(ceiling, share, keep, now);
+  const scaled = (key) => given.backstop?.[key] ?? READ_BUDGET.backstop[key] * limits.group[key] / READ_BUDGET.group[key];
+  limits.backstop = { rate_ms: Math.max(limits.group.rate_ms, scaled('rate_ms')), burst_ms: Math.max(limits.group.burst_ms, scaled('burst_ms')) };
+  const groups = new Map(), subnets = new Map(), accounts = new Map(), backstops = new Map(), counted = ceilings(ceiling, share, keep, now);
   const turns = () => ({ second: -1, now: 0, before: 0 });
   const server = { level: limits.server.burst_ms, at: clock(), turns: turns() };
   const stats = { reads: 0, charged_ms: 0, refused_group: 0, refused_server: 0, refused_share: 0, floor_reads: 0, subnet_reads: 0, worst_ms: 0 };
@@ -106,6 +126,19 @@ export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, sha
   }
   const floorOf = (spec, t) => ({ level: spec.burst_ms, at: t, second: -1 });
   const group = (key, t) => bucket(groups, key, () => ({ key, level: limits.group.burst_ms, at: t, floor: floorOf(limits.floor, t) }));
+  const full = (table, key, spec, t) => bucket(table, key, () => ({ level: spec.burst_ms, at: t }));
+  /**
+   * The buckets a read for `req` is charged to: its own (its account's, or its address group's when anonymous)
+   * and its address group's backstop. `address` is the group's own bucket, which holds its floors.
+   */
+  function payers(req, t) {
+    const [narrow, wide = narrow] = addressGroups(req?.ip), account = req?.[ACCOUNT];
+    const address = group(wide, t), backstop = full(backstops, wide, limits.backstop, t);
+    const own = account === undefined ? address : full(accounts, account, limits.group, t);
+    refill(own, limits.group, t);
+    refill(backstop, limits.backstop, t);
+    return { narrow, wide, address, own, backstop, signed: own !== address, buckets: [own, backstop] };
+  }
   /**
    * Whether `member` has something left on its floor. Floors are taken in turn: the members
    * that stood on one lately share `all.rate_ms` equally, none more than `each.rate_ms`, and
@@ -141,34 +174,48 @@ export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, sha
     member.at = t;
     return member.level > 0;
   }
-  /** Refuse the read if the caller's bucket is spent and its /64's floor, or the server's and the caller's floor. Returns what to charge. */
-  function admit(req, t = clock(), kind) {
-    const [narrow, wide = narrow] = addressGroups(req?.ip);
-    const own = group(wide, t), entry = { own, subnet: null, floor: false };
-    refill(own, limits.group, t);
+  // Seconds until a bucket has something again: never, for one that does not refill.
+  const waitFor = ([{ level }, spec]) => level > 0 ? 0 : spec.rate_ms > 0 ? -level / spec.rate_ms : Infinity;
+  function refusal(empty) {
+    stats.refused_group++;
+    const error = new ApiError(429, 'read_budget');
+    error.retryAfter = Math.min(3600, Math.max(1, Math.ceil(Math.max(...empty.map(waitFor)))));
+    return error;
+  }
+  /**
+   * Refuse the read if the caller's bucket is spent, or its address group's and its /64's floor, or the server's and
+   * the group's floor. Returns what to charge. A `handshake` is refused for the server's bucket only.
+   */
+  function admit(req, t = clock(), kind, handshake = false) {
+    const { narrow, wide, address, own, backstop, signed, buckets } = payers(req, t);
+    const entry = { buckets, subnet: null, floor: null, handshake };
     refill(server, limits.server, t);
-    if (own.level <= 0) {
-      // Only an IPv6 /48 has members: behind one IPv4 address nobody can be told apart.
-      const subnet = narrow === wide ? null : bucket(subnets, narrow, () => floorOf(limits.subnet, t));
-      // (Whoever asks is counted as standing, let in or not: the shares are of those who ask.)
-      if (!subnet || !standing(own.turns ??= turns(), subnet, limits.subnet, limits.subnets, own.level, t) || own.level <= -limits.subnets.burst_ms) {
-        stats.refused_group++;
-        const error = new ApiError(429, 'read_budget');
-        error.retryAfter = Math.min(3600, Math.max(1, Math.ceil(-own.level / limits.group.rate_ms) || 1));
-        throw error;
+    if (!handshake) {
+      // An account's own bucket is its own to wait out. What its address group shares has floors in an IPv6 /48.
+      if (signed && own.level <= 0) throw refusal([[own, limits.group], [backstop, limits.backstop]]);
+      const empty = [...signed ? [] : [[own, limits.group]], [backstop, limits.backstop]].filter(([{ level }]) => level <= 0);
+      if (empty.length) {
+        const level = Math.min(...empty.map(([bucket]) => bucket.level));
+        // Only an IPv6 /48 has members: behind one IPv4 address nobody can be told apart.
+        const subnet = narrow === wide ? null : bucket(subnets, narrow, () => floorOf(limits.subnet, t));
+        // (Whoever asks is counted as standing, let in or not: the shares are of those who ask.)
+        if (!subnet || !standing(address.turns ??= turns(), subnet, limits.subnet, limits.subnets, level, t) || level <= -limits.subnets.burst_ms) {
+          throw refusal(empty);
+        }
+        entry.subnet = subnet;
       }
-      entry.subnet = subnet;
     }
     if (server.level <= 0) {
-      if (!standing(server.turns, own.floor, limits.floor, limits.floors, server.level, t) || server.level <= -limits.floors.burst_ms) {
+      // One floor for an address group, whoever there is signed in.
+      if (!standing(server.turns, address.floor, limits.floor, limits.floors, server.level, t) || server.level <= -limits.floors.burst_ms) {
         stats.refused_server++;
         throw new ApiError(503, 'overloaded');
       }
-      entry.floor = true;
+      entry.floor = address.floor;
     }
     // Counted only once the caller's own budget has let it in: a refused read uses up nobody's ceiling.
     if (kind) {
-      try { counted(kind, own.key); }
+      try { counted(kind, wide); }
       catch (error) {
         if (error.status === 429) stats.refused_share++;
         else stats.refused_server++;
@@ -179,14 +226,18 @@ export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, sha
   }
   // Nothing is forgiven: a floor read is let in only while the bucket it overdraws is above its
   // bound, so the debt is at most that bound and one read, and is paid back within seconds.
-  function charge({ own, subnet, floor }, ms) {
-    own.level -= ms;
+  function charge({ buckets, subnet, floor, handshake }, ms) {
+    // A handshake was not asked of the caller's buckets, so like spend() it takes only what they have in hand.
+    for (const payer of buckets) {
+      if (handshake) take(payer, ms);
+      else payer.level -= ms;
+    }
     if (subnet) {
       subnet.level -= ms;
       stats.subnet_reads++;
     }
     if (floor) {
-      own.floor.level -= ms;
+      floor.level -= ms;
       stats.floor_reads++;
     }
     server.level -= ms;
@@ -198,10 +249,12 @@ export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, sha
    * Run `fn` as a read for `req`'s address group and charge the time its
    * synchronous part took (a promise it returns is not waited for: what runs
    * later, off this call, is charged by whoever runs it). `kind` names the
-   * read's ceiling, if it has one.
+   * read's ceiling, if it has one. A `handshake` (an agent connecting) is never
+   * refused for the caller's or its address group's budget, only when the server is
+   * overloaded, and is charged what they have in hand.
    */
-  function run(req, fn, kind, minimumMs = 0) {
-    const t = clock(), entry = admit(req, t, kind);
+  function run(req, fn, kind, minimumMs = 0, { handshake = false } = {}) {
+    const t = clock(), entry = admit(req, t, kind, handshake);
     try { return fn(); } finally { charge(entry, Math.max(clock() - t, minimumMs)); }
   }
   // Work that is charged without being asked for first takes what its payers have in hand and
@@ -217,13 +270,12 @@ export function makeReadBudget({ limits: given = {}, ceiling = READ_CEILING, sha
      * later reads and refuses nobody else's.
      */
     spend(req, ms) {
-      const t = clock(), own = group(addressGroups(req?.ip).at(-1), t);
-      refill(own, limits.group, t);
+      const t = clock();
       refill(server, limits.server, t);
-      take(own, ms);
+      for (const payer of payers(req, t).buckets) take(payer, ms);
       take(server, ms);
       stats.charged_ms += ms;
     },
-    stats: () => ({ ...stats, server_ms: server.level, groups: groups.size }),
+    stats: () => ({ ...stats, server_ms: server.level, groups: groups.size, accounts: accounts.size }),
   };
 }

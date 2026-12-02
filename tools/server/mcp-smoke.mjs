@@ -34,10 +34,12 @@ try {
   const design = JSON.parse(await readFile(new URL('../../content/season0/pathfinder-rover.json', import.meta.url), 'utf8'));
   const saved = await call('design_save', { design });
   const { id, stats, viewer_url } = saved.structuredContent;
-  const { owner } = (await call('design_get', { id })).structuredContent;
+  // A plain reply is JSON text only: the server sends each reply once.
+  const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
+  const { owner } = data(await call('design_get', { id }));
   assert.deepEqual(owner, player);
   await call('manifest_add', { design_id: id, qty: 1 });
-  const manifest = (await call('manifest_get')).structuredContent;
+  const manifest = data(await call('manifest_get'));
   assert.equal(manifest.fits, true);
   assert.deepEqual(manifest.items.map(({ design_id, qty }) => [design_id, qty]), [[id, 1]]);
   const images = saved.content.filter(({ type }) => type === 'image');

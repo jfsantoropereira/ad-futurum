@@ -1,26 +1,23 @@
 import express from 'express';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR } from '../shared/materials.js';
 import * as constants from '../shared/constants.js';
-import { LIMITS } from '../shared/design.js';
 import { authenticate, bearer } from './auth.js';
 import { mountAuthApi } from './auth-api.js';
 import { eventCredential, makeEvents } from './events.js';
 import { makeGame } from './game.js';
 import { makeCapacity } from './capacity.js';
-import { ApiError, BODY_LIMIT, DESIGN_BODY_LIMIT, DESIGN_BYTES, DESIGN_NAME, DESIGN_QUOTA, MCP_BATCH, previewOptions, SITES, YOUNG_QUOTA } from './input.js';
+import { ApiError, BODY_LIMIT, DESIGN_BODY_LIMIT, MCP_BATCH, previewOptions, SITES } from './input.js';
 import { makeLimits, wideGroup } from './limits.js';
 import { makeLockout } from './lockout.js';
 import { makeProviders } from './providers.js';
 import { handleMcp, mcpRefusal, mcpWrite } from './mcp.js';
 import { mountWorldApi } from './world-api.js';
-import { ECON_GUIDE, mountEconApi } from './econ/routes.js';
-import { guideFor } from './world-mode.js';
+import { mountEconApi } from './econ/routes.js';
+import { makeGuide } from './guide.js';
 import { makePresence } from './presence.js';
 import { PICTURE_WAIT_MS } from './previews.js';
-import { makeReadBudget } from './read-budget.js';
+import { ACCOUNT, makeReadBudget } from './read-budget.js';
 
 const catalog = {
   materials: MATERIALS, fluids: FLUIDS, battery_chem: BATTERY_CHEM,
@@ -49,29 +46,7 @@ function shipParam(req) {
 }
 
 export async function mountApi(app, { root, store, publicUrl, previews, stage, dataDir, env = process.env, authProviders = {}, providerFetch, readBudget }) {
-  const format = await readFile(path.join(root, 'docs/DESIGN_FORMAT.md'), 'utf8');
-  const worldGuide = await readFile(path.join(root, 'docs/WORLD.md'), 'utf8');
-  const sample = store.seededDesign('pathfinder-rover.json');
-  const guide = [
-    stage.mode === 'open' ? ECON_GUIDE : '',
-    format,
-    'Workflow: validate the design, save it, inspect the preview, iterate until the geometry and stats work, then add the design to your manifest.',
-    [
-      'Rules for saved designs (design_validate and design_save refuse what breaks them, with a code):',
-      `- Fields: only the fields this guide names are accepted, at every level (the design, each part, a part's "array" and "stowed"). Anything else, such as "id", "notes", "description" or "comment", is refused with unknown_design_field and the path of the field (for example parts[3].id). Remove the field and send again. A known field with the wrong type or shape returns bad_design_field and its path, for example parts[0].pos.`,
-      `- Name: at most ${LIMITS.max_name} characters; ${DESIGN_NAME.rule}. Anything else answers bad_design_name.`,
-      `- Size: a design is at most ${DESIGN_BYTES / 1024} KiB of JSON (design_too_large).`,
-      `- Quota: an account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB of designs with their stats; in its first 24 hours, ${YOUNG_QUOTA.count} designs and ${YOUNG_QUOTA.bytes / 1024} KiB. Past that a save answers design_quota. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it. design_delete frees a place once none of your own ships carries the design. design_list shows what you hold.`,
-      '- Site limits: storage_full means the site itself is out of room for more (nothing you can fix); storage_rate means your network has added its share of new designs for today. Both refuse growth only: saving a design again, replacing it by one no larger, and design_delete still work.',
-      `- Pictures: design_save answers with the iso and side pictures when they are drawn in time, and always with their addresses (preview_urls: fetch with your key). A picture still being drawn answers preview_rendering with retry_after_s: ask again with design_preview. The queue keeps your newest eight pictures: one that left it undrawn answers preview_not_queued, and asking again queues it. Saving never fails for want of a picture.`,
-      `- Pace: a tool call that is refused for asking too often answers rate_limit or read_budget with retry_after_s, as a tool error; wait that long and call again. One POST may carry at most ${MCP_BATCH} JSON-RPC messages, and each counts.`,
-    ].join('\n'),
-    'Every account starts with three Starships. Manifest tools accept ship 1, 2 or 3 and default to ship 1. ships_list shows your ships, their destinations and piece counts. Any ship can carry your own designs, published designs including the founder\'s Season 0 modules, and designs already on one of your ships. Cargo stays aboard after its author unpublishes or deletes the design. Ships with empty holds stay for a later window.',
-    'Keys: connect with the player\'s MCP link (/mcp/adfk_...) or send Authorization: Bearer adfk_... to /mcp. Anyone who holds the link can act as the player in the game. The player can rotate or revoke the key in the game to disable that link. Agent keys let you design, load ships and run machines. Account management requires a browser credential. An old 64-character callsign key still works in the header.',
-    'Use manifest_get for your current mode and limits, and manifest_set_mode to choose bay or pallets while empty. Bay cargo shares a single cylinder. Pallet cargo uses six independent discs, numbered 0 through 5. manifest_add adds count copies (default 1) to a numbered slot or to the ship with slot "any" (the default); manifest_remove takes count copies away (all of them when count is omitted). Both are changes relative to what the ship holds when the call arrives, so read-then-write races with other clients cannot lose cargo. In pallet mode "any" puts all added copies in the first slot that fits, and removes copies from higher slots first. Every manifest has a version that increases with each change. Packing uses stowed geometry and checks piece limits, mass and space. Joules are reported. Load failure codes are piece_limit, mass, height, footprint, packing_budget, folding_required, invalid_design and plot_full. plot_full means the load would not fit on the ship’s landing plot. A landed ship’s manifest and destination are locked with ship_landed.',
-    guideFor(stage.mode ?? 'off', worldGuide),
-    sample ? 'Sample rover JSON:\n\n' + JSON.stringify(JSON.parse(sample.json), null, 2) : '',
-  ].filter(Boolean).join('\n\n');
+  const guide = await makeGuide({ root, mode: stage.mode ?? 'off', sample: store.seededDesign('pathfinder-rover.json') });
 
   const rate = makeLimits();
   const lockout = makeLockout();
@@ -80,13 +55,19 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
   const presence = makePresence();
   // Room on the disk and in the design store (capacity.js). Without a data directory (a test's bare store) nothing is bounded.
   const capacity = dataDir ? makeCapacity({ dataDir, store, env, note: rate.note }) : null;
-  const game = makeGame(store, events, publicUrl, capacity);
+  const game = makeGame(store, events, publicUrl, capacity, { landing: env.ADF_LANDING === 'on' && Boolean(stage.enabled) });
   // One budget of the server's time for public reads, HTTP and MCP alike (read-budget.js).
   const reads = readBudget ?? makeReadBudget();
   // Built now, so that no request pays for it.
   for (const site of SITES) game.placementsFeed(site);
+  // A signed-in caller's reads are charged to its account (read-budget.js), not to its address.
+  const signedIn = (req, auth) => {
+    if (auth?.player) req[ACCOUNT] = auth.player.id;
+    else delete req[ACCOUNT];
+  };
   const identify = (options) => (req, res, next) => {
     res.locals.auth = authenticate(store, req, options);
+    signedIn(req, res.locals.auth);
     next();
   };
   const player = (res) => res.locals.auth?.player;
@@ -96,9 +77,21 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
   };
   const auth = identify();
   const optional = identify({ optional: true });
+  // For public reads, whose answer does not depend on who asks: a valid token is its account, and a
+  // missing, expired, revoked or malformed one is an anonymous caller, counted by address, never a 401.
+  const visitor = (req, res, next) => {
+    let found = null;
+    try { found = authenticate(store, req, { optional: true }); } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) throw error;
+    }
+    res.locals.auth = found;
+    signedIn(req, found);
+    next();
+  };
   const mcpAuth = (req, res, next) => {
     const auth = authenticate(store, req, { optional: true });
     res.locals.auth = auth && { player: auth.player };
+    signedIn(req, auth);
     next();
   };
   const write = [auth, limit('write'), parse, auth];
@@ -203,7 +196,7 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
   });
 
   // The same bytes for every caller until the content changes: an ETag, and gzip made once.
-  app.get('/api/sites/:site/placements', (req, res) => reads.run(req, () => {
+  app.get('/api/sites/:site/placements', visitor, (req, res) => reads.run(req, () => {
     const feed = game.placementsFeed(req.params.site);
     res.vary('Accept-Encoding').set('ETag', feed.etag).set('Cache-Control', 'public, max-age=60, must-revalidate');
     // By hand: req.fresh says no to a conditional request that also sends no-cache, as fetch() does.
@@ -223,8 +216,8 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     events.connect(req, res, credential);
   });
 
-  mountWorldApi(app, stage, { auth, optional, player, limit, parse, adminKey: env.ADF_ADMIN_KEY, reads });
-  mountEconApi(app, stage, { store, auth, optional, parse, player, limit, reads });
+  mountWorldApi(app, stage, { auth, optional, visitor, player, limit, parse, adminKey: env.ADF_ADMIN_KEY, reads });
+  mountEconApi(app, stage, { store, auth, optional, visitor, parse, player, limit, reads });
   // Until the height model's code is compiled, a cold scan takes two to three times as long (up to
   // 10 ms): a few dozen scans at start-up (about 100 ms) pay for that instead of the first readers.
   if (stage.enabled) for (let k = 0; k < 12; k++) for (const site of SITES) for (const [count, spacing] of [[33, 0.25], [15, 8]]) {
@@ -250,7 +243,12 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
       // that carries a write of the caller's own is charged the same but never refused for it: a
       // save or a delete does not wait because readers are busy (its own count a minute bounds
       // it), and the reading tools beside it in the POST are each asked of the budget as before.
-      if (!caller || !messages.some(mcpWrite)) return reads.run(req, handle);
+      // Nor is a signed-in caller's POST that calls no tool (initialize, tools/list, a ping): an
+      // agent can always connect and learn the tools, and is told of its budget by a tool's error.
+      // It is still charged, and refused when the whole server is overloaded.
+      if (!caller) return reads.run(req, handle);
+      if (!messages.some((message) => message?.method === 'tools/call')) return reads.run(req, handle, undefined, 0, { handshake: true });
+      if (!messages.some(mcpWrite)) return reads.run(req, handle);
       const started = performance.now();
       try { return handle(); } finally { reads.spend(req, performance.now() - started); }
     } catch (error) {
@@ -275,7 +273,7 @@ export function sendError(error, req, res, next) {
     if (error.status === 401) res.set('WWW-Authenticate', 'Bearer');
     if (error.status === 503) res.set('Retry-After', '1');
     if (error.status === 429) res.set('Retry-After', String(error.retryAfter ?? 60 - Math.floor(Date.now() / 1000) % 60));
-    return res.status(error.status).json({ error: error.message, field: error.field, failures: error.failures });
+    return res.status(error.status).json({ error: error.message, field: error.field, reason: error.reason, detail: error.detail, failures: error.failures });
   }
   const status = error.status ?? error.statusCode;
   if (status === 400) return res.status(400).json({ error: 'Invalid request' });

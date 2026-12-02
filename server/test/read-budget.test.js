@@ -6,6 +6,9 @@ import test from 'node:test';
 import { makeReadBudget } from '../read-budget.js';
 import { fixture } from './fixture.js';
 
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
+
 test('the read budget charges the time a read takes, per address group and for the whole server', () => {
   let clock = 0;
   const none = { rate_ms: 0, burst_ms: 0 };
@@ -196,7 +199,7 @@ test('HTTP and MCP reads draw on the same budget, and public scans are bounded',
   const lattice = await server.json('/api/sites/jezero/scan?x=0.1&z=0&count=3&spacing_m=0.6');
   assert.deepEqual([lattice.origin, lattice.spacing_m], [[-0.5, -0.5], 0.5]);
   const over = await scanOver({ site: 'jezero', pos: [0, 0], count: 41, spacing_m: 4 });
-  assert.ok(over.isError && over.structuredContent.error === 'bad_input');
+  assert.ok(over.isError && data(over).error === 'bad_input');
   // Every read now costs 10 ms of this budget's clock, by either way in.
   const scan = readBudget.run;
   readBudget.run = (req, fn, kind) => scan(req, () => { clock += 10; return fn(); }, kind);
@@ -218,7 +221,7 @@ test('HTTP and MCP reads draw on the same budget, and public scans are bounded',
   assert.deepEqual([refusedBody.id, refusedBody.error.message, refusedBody.error.data.retry_after_s >= 1], [1, 'read_budget', true]);
   const toolRefused = await client.callTool({ name: 'terrain_scan', arguments: { site: 'jezero', pos: [0, 0], count: 3, spacing_m: 1 } });
   assert.equal(toolRefused.isError, true);
-  assert.equal(toolRefused.structuredContent.error, 'read_budget');
+  assert.equal(data(toolRefused).error, 'read_budget');
   assert.match(toolRefused.content[0].text, /^read_budget: retry after \d+ s/);
   // The placements route is a read too.
   assert.equal((await fetch(server.url() + '/api/sites/jezero/placements')).status, 429);

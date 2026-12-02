@@ -7,7 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { designContent, DESIGN_QUOTA, previewOptions, ApiError } from '../input.js';
+import { designContent, DESIGN_BODY_LIMIT, DESIGN_BYTES, DESIGN_QUOTA, previewOptions, ApiError } from '../input.js';
 import { newDesign } from '../design-input.js';
 import { makeLimits, SIGNUP } from '../limits.js';
 import { makePreviewCache } from '../previews.js';
@@ -15,6 +15,9 @@ import { openStore } from '../storage.js';
 import { FOUNDER_STREAM, makeStream } from '../world-stream.js';
 import { slowSchedulerSteps } from '../world-timing.js';
 import { fixture, makeTestReadBudget, PASSWORD, sample } from './fixture.js';
+
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
 
 process.env.ADF_WORLD = 'off';
 const box = (name, width = 1) => ({ name, parts: [{ type: 'box', material: 'aluminum', size: [width, 1, 1] }] });
@@ -44,11 +47,16 @@ test('new designs are strict and bounded, and legacy content is retained', async
   nested.parts[0].array = { count: [1, 1, 1], step: [0, 0, 0], note: 'unknown' };
   assert.deepEqual(await f.json('/api/designs', post({ design: nested }, alice.token), 400),
     { error: 'unknown_design_field', field: 'parts[0].array.note' });
-  const part = { ...box('Large').parts[0], pos: [0, 0, 0] };
+  // Ceilings of their own, so that a slip in input.js cannot pass: a design is at most
+  // 192 KiB, and a request that carries one at most 256 KiB.
+  assert.ok(DESIGN_BYTES <= 192 * 1024, String(DESIGN_BYTES));
+  assert.ok(DESIGN_BODY_LIMIT <= 256 * 1024, String(DESIGN_BODY_LIMIT));
+  // Over the cap within the part limit: 600 parts of more than 330 bytes each.
+  const part = { ...box('Large').parts[0], pos: [0, 0, 0], color: 'x'.repeat(330) };
   const large = { name: 'Large', parts: Array.from({ length: 600 }, () => part) };
   assert.equal((await f.json('/api/designs', post({ design: large }, alice.token), 413)).error, 'design_too_large');
   assert.equal((await f.json('/api/designs', post({ design: box('<Markup>') }, alice.token), 400)).error, 'bad_design_name');
-  const overBody = { ...box('Oversize Request'), padding: 'x'.repeat(129 * 1024) };
+  const overBody = { ...box('Oversize Request'), padding: 'x'.repeat(257 * 1024) };
   assert.equal((await f.request('/api/designs', post({ design: overBody }, alice.token))).status, 413);
   assert.deepEqual(stored(), before, 'invalid payloads write no design rows or bytes');
   await f.json('/api/designs', post({ design: box('Módulo 2: B-12') }, alice.token));
@@ -166,10 +174,10 @@ test('drafts are private across HTTP, MCP, cached previews and packing', { timeo
   for (const name of ['design_get', 'design_validate', 'design_preview']) {
     const result = await mcp.callTool({ name, arguments: { id } });
     assert.equal(result.isError, true);
-    assert.equal(result.content[0].text, 'Design not found');
+    assert.match(result.content[0].text, /^design_not_found: id: Design not found\./);
   }
   const list = await mcp.callTool({ name: 'design_list', arguments: { owner: owner.player.id } });
-  assert.deepEqual(list.structuredContent.designs, []);
+  assert.deepEqual(data(list).designs, []);
   await f.json(route + '/publish', post(undefined, owner.token));
   assert.deepEqual((await f.json(route)).design, draft);
   await f.json(route + '/unpublish', post(undefined, owner.token));

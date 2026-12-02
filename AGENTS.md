@@ -144,9 +144,8 @@ Picture of a design: `/render.html?file=/content/season0/x.json&view=iso`.
 No time compression. Site list: `SITES` in `shared/constants.js`.
 
 ## API
-`docs/API.md`. Until the server agent lands it, only `/api/catalog` and
-`/api/designs/validate` exist; code against the contract and degrade
-quietly (no error text on screen) when a call fails.
+`docs/API.md` (HTTP and MCP) and `docs/ECONOMY.md`. The API is built; in the
+client, degrade quietly (no error text on screen) when a call fails.
 
 ## Your final report
 Short: what works (verified how), what does not, files you touched,

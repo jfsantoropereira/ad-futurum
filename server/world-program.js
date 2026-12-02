@@ -1,6 +1,11 @@
 import { EPS, hopperSpace } from '../shared/sim/model.js';
+import { actionProblem, clip, programProblem } from '../shared/sim/explain.js';
 import { point, PROGRAM_LIMITS, validateProgram } from '../shared/sim/program.js';
 import { publicState } from '../shared/sim/state.js';
+import { PUBLIC } from '../shared/constants.js';
+import { CELL_M } from '../shared/ground.js';
+import { buildRefusal } from './world-fab.js';
+import { ownLand } from './world-dig.js';
 
 export function validBuild(action, handlers = false) {
   return action?.kind === 'build' && !Array.isArray(action) && typeof action.design_id === 'string' && /^[0-9a-f]{12}$/.test(action.design_id) &&
@@ -10,6 +15,146 @@ export function validBuild(action, handlers = false) {
 export function validEscapeDig(action, handlers = false) {
   return action?.kind === 'dig' && point(action.escape) &&
     Object.keys(action).every((key) => key === 'kind' || key === 'escape' || handlers && key === 'on');
+}
+
+const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const got = (v) => v === undefined ? 'nothing' : typeof v === 'string' ? JSON.stringify(clip(v)) : Array.isArray(v) ? 'an array' : typeof v;
+
+// Why a build or an escape dig was refused; undefined for any other step.
+function worldStepProblem(v, at, handlers) {
+  if (!record(v)) return undefined;
+  const check = (allowed, key, ok, expected) => {
+    const unknown = Object.keys(v).find((k) => !allowed.includes(k));
+    if (unknown === 'on' && !handlers) return { field: at + '.on', reason: 'on (fallback steps) works in programs only; use program_set' };
+    if (unknown !== undefined) return { field: `${at}.${clip(unknown)}`, reason: `unknown key for ${v.kind === 'dig' ? 'an escape dig' : v.kind}; allowed: ${allowed.join(', ')}`,
+      detail: { allowed: allowed.join(', ') } };
+    return ok ? null : { field: `${at}.${key}`, reason: `${v[key] === undefined ? 'missing; ' : ''}expected ${expected}${v[key] === undefined ? '' : ', got ' + got(v[key])}` };
+  };
+  const on = handlers ? ['on'] : [];
+  if (v.kind === 'build') return check(['kind', 'design_id', ...on], 'design_id', validBuild(v, handlers),
+    'a design id (12 hex characters) of a design the fabricator can make');
+  if (v.kind === 'dig' && v.escape !== undefined) return check(['kind', 'escape', ...on], 'escape', validEscapeDig(v, handlers),
+    `[x, z] in metres, the point to dig a way out towards`);
+  return undefined;
+}
+
+/** Why machine_command refused `action`: { field, reason, detail }. */
+export function commandProblem(action) {
+  const at = 'action';
+  if (record(action) && (action.kind === 'wait' || action.kind === 'load')) {
+    return { field: at + '.kind', reason: `${action.kind} works in programs only; use program_set` };
+  }
+  if (record(action) && action.on_full !== undefined && (action.kind === 'dig' || action.kind === 'grade')) {
+    return { field: at + '.on_full', reason: 'on_full works in programs only; use program_set with the next step after it' };
+  }
+  return worldStepProblem(action, at, false) ?? actionProblem(action, at, { deploy: true, extra: ['build'], omit: ['wait', 'load'], omitKeys: ['on_full'] }) ??
+    { field: at, reason: 'not an action this machine takes' };
+}
+
+/** Why program_set refused `steps` with `code`: { field, reason, detail }. */
+export function worldProgramProblem(steps, code, options) {
+  const found = programProblem(steps, 'steps', { ...options, extra: ['build'], leaf: (v, at) => worldStepProblem(v, at, true) });
+  if (found?.code === code) return { field: found.field, reason: found.reason, ...(found.detail && { detail: found.detail }) };
+  return { field: 'steps', reason: code === 'program_limit' ? 'the program is too large' : 'not a valid program; see the guide for step shapes' };
+}
+
+const snap = (v) => Math.round(v / CELL_M) * CELL_M;
+const nobody = (site, id) => ({ code: 'no_receiver', reason: `no thing ${id} at ${site.id}`, detail: { thing: id, site: site.id } });
+
+// What a step's target can never do: the planner would stop on it with `code`.
+// Never charge levels, orders or a thing's place in a queue. `full` is for a command,
+// which runs at once: it also judges land rights, missing things and designs, which a
+// program's later step may find changed (land landed or bought, a thing built, a design
+// saved). A program step is refused only for a target that exists and can never serve.
+function stepTarget(site, thing, spec, step, at, full) {
+  const owner = thing.owner.id;
+  // A thing held for an invalid design or a books error has no model to judge until it recovers.
+  const held = (other) => other?.designHold || other?.booksHold;
+  // A target's numbers come from its design: only for the caller's own things, or a design
+  // the caller may read anyway. Otherwise the kind is all a refusal says.
+  const numbers = (other, values) => other.owner.id === owner || site.readableDesign?.(other.design_id, owner) ? values : {};
+  if (step.kind === 'transfer') {
+    const other = site.things.get(step.to);
+    if (!other) return full ? { field: at + '.to', ...nobody(site, step.to) } : null;
+    if (other.id === thing.id) return { field: at + '.to', code: 'no_receiver', reason: 'a machine cannot transfer to itself', detail: { thing: other.id } };
+    if (held(other)) return null;
+    const hopper_m3 = site.model(other.design_id).hopper_m3 ?? 0;
+    if (!(hopper_m3 > 0)) return { field: at + '.to', code: 'no_receiver', reason: `${other.id} has no hopper to take soil`, detail: { thing: other.id, kind: other.kind, ...numbers(other, { hopper_m3: 0 }) } };
+  } else if (step.kind === 'discharge') {
+    const other = site.things.get(step.to);
+    if (!other) return full ? { field: at + '.to', ...nobody(site, step.to) } : null;
+    if (held(other)) return null;
+    const battery_Wh = site.model(other.design_id).battery_Wh ?? 0;
+    if (other.kind !== 'placement' || !(battery_Wh > 0)) {
+      return { field: at + '.to', code: 'no_receiver', reason: 'only a battery bank (a placement with a battery) takes a discharge',
+        detail: { thing: other.id, kind: other.kind, ...numbers(other, { battery_Wh }) } };
+    }
+    if (other.owner.name === PUBLIC.name || other.owner.id === site.founder) {
+      return { field: at + '.to', code: 'no_receiver', reason: `${other.owner.name}'s banks take no discharge`, detail: { thing: other.id, owner: other.owner.name } };
+    }
+    if (thing.kind !== 'machine') return { field: at + '.kind', code: 'no_receiver', reason: 'only a machine discharges', detail: { thing: thing.id, kind: thing.kind } };
+    if (!(spec.charge_W > 0)) return { field: at + '.kind', code: 'no_receiver', reason: 'this machine has no charger to give through', detail: { thing: thing.id, charge_W: 0 } };
+  } else if (step.kind === 'charge') {
+    const source = site.things.get(step.source);
+    if (!source) return !full ? null : { field: at + '.source', code: 'no_charge', reason: `no thing ${step.source} at ${site.id}`, detail: { thing: step.source, site: site.id } };
+    if (held(source)) return null;
+    const m = site.model(source.design_id);
+    if (source.id === thing.id || source.kind !== 'placement' || !(m.battery_Wh > 0 || m.solar_W > 0 || m.reactor_W > 0)) {
+      return { field: at + '.source', code: 'no_charge', reason: 'charge from a battery bank or a generator: a placement with a battery, solar panels or a reactor',
+        detail: { thing: source.id, kind: source.kind, ...numbers(source, { battery_Wh: m.battery_Wh ?? 0, solar_W: m.solar_W ?? 0, reactor_W: m.reactor_W ?? 0 }) } };
+    }
+    if (!(spec.charge_W > 0)) return { field: at + '.kind', code: 'no_charge', reason: 'this machine has no charger', detail: { thing: thing.id, charge_W: 0 } };
+    if (source.owner.name === PUBLIC.name) {
+      if (thing.kind !== 'machine') return { field: at + '.source', code: 'no_charge', reason: 'public reactors charge machines only', detail: { thing: source.id } };
+      if (spec.charge_W < PUBLIC.floor_W) {
+        return { field: at + '.source', code: 'no_charge', reason: `public reactors serve machines that charge at ${PUBLIC.floor_W} W or more; this one charges at ${spec.charge_W} W`,
+          detail: { thing: source.id, charge_W: spec.charge_W, floor_W: PUBLIC.floor_W } };
+      }
+    }
+  } else if (step.kind === 'dig' && step.escape === undefined && full) {
+    // The box the dig planner asks rights for.
+    const lo = step.from.map((x, i) => snap(Math.min(x, step.to[i]))), hi = step.from.map((x, i) => snap(Math.max(x, step.to[i])));
+    if (!site.land.mayWork(owner, [...lo, ...hi])) {
+      const fromOk = site.land.mayWork(owner, [snap(step.from[0]), snap(step.from[1]), snap(step.from[0]), snap(step.from[1])]);
+      return { field: at + (fromOk ? '.to' : '.from'), code: 'no_rights', reason: 'a dig must lie wholly on your own plot or claim',
+        detail: { x0_m: lo[0], z0_m: lo[1], x1_m: hi[0], z1_m: hi[1], ...ownLand(site, owner, [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2]) } };
+    }
+  } else if (step.kind === 'dump' && full) {
+    const r = step.radius_m ?? PROGRAM_LIMITS.dump_default_radius_m, [x, z] = step.pos, box = [x - r, z - r, x + r, z + r];
+    // Refused only when no land of the owner's is anywhere in reach: the planner tries every side of the pile.
+    if (!site.land.near(box).some((p) => p.owner.id === owner && (p.kind === 'area') === (owner === site.founder))) {
+      return { field: at + '.pos', code: 'no_rights', reason: 'a dump must be on your own plot or claim, and none is within radius_m of pos',
+        detail: { radius_m: r, ...ownLand(site, owner, step.pos) } };
+    }
+  } else if (step.kind === 'build') {
+    const found = buildRefusal(site, thing, spec, step.design_id, { full });
+    if (found) return { field: at + (found.stop === 'design_not_found' || found.stop === 'no_room' || found.stop === 'placement_on_rented_plot' ? '.design_id' : '.kind'),
+      code: found.stop, reason: found.reason, detail: found.detail };
+  }
+  return null;
+}
+
+/**
+ * The first step whose target can never work, as { status, code, field, reason, detail }, or null.
+ * A step with its own fallback for that stop reason is left to it. `root` is 'action' for a command.
+ */
+export function targetProblem(site, thing, spec, program, root) {
+  function walk(steps, at) {
+    for (let i = 0; i < (steps?.length ?? 0); i++) {
+      const step = steps[i], here = root === 'action' ? root : `${at}[${i}]`;
+      const found = stepTarget(site, thing, spec, step, here, root === 'action');
+      if (found && step.on?.[found.code] === undefined) return { status: found.code === 'design_not_found' ? 404 : 409, ...found };
+      for (const [why, list] of Object.entries(step.on ?? {})) {
+        const inner = walk(list, `${here}.on.${why}`);
+        if (inner) return inner;
+      }
+      const inner = step.kind === 'repeat' ? walk(step.steps, here + '.steps')
+        : step.kind === 'if' ? walk(step.then, here + '.then') ?? walk(step.else, here + '.else') : null;
+      if (inner) return inner;
+    }
+    return null;
+  }
+  return walk(program, root);
 }
 
 export function validateWorldProgram(program, options) {

@@ -11,13 +11,14 @@ import { joules, millis, showMoney } from './money.js';
 import { localSolarTime, marsTime } from '../../shared/marstime.js';
 import { SITES as SITE_LOCATIONS } from '../../shared/constants.js';
 import { thingId } from '../../shared/sim/program.js';
-import { ApiError, SITES } from '../input.js';
+import { refusal, SITES } from '../input.js';
 import { METER_KINDS, USE_KINDS } from './store.js';
 import { ownerId } from './writes.js';
 import { linkLimit, postingLimit } from './grid.js';
 import { makeWallet } from './wallet.js';
 
 export const COMMODITY_BOOKS = new Set(['orders', 'deliveries']);
+const MARKET_BOOKS = ['offers', 'rentals', 'loans', 'orders', 'sockets', 'trades', 'deliveries', 'holdings', 'reactors'];
 
 /** Rows a page: sols of energy, owners with an account, recharges. */
 export const ECON_PAGE = { sols: 8, balances: 50, recharges: 50, ledger: 50, gifts: 50, market: 50 };
@@ -25,7 +26,7 @@ const ACCOUNT_FIELDS = ['balance_J', 'bank_J', 'title_J', 'held_J', 'available_J
 const EMPTY_ACCOUNT = Object.fromEntries(ACCOUNT_FIELDS.map((field) => [field, 0]));
 const LIVE_MS = 1000;
 const KEPT_SOLS = 512;
-const refuse = (status, code) => { throw new ApiError(status, code); };
+const refuse = (status, code, info) => { throw refusal(status, code, info); };
 
 /** A page's cursor: a whole number given as a number or as digits. Absent, it is `first`. */
 function cursor(after, first) {
@@ -55,14 +56,53 @@ function solView(sol, sums, open) {
     curtailed_J: total(['curtailed']) - total(['grid_surplus']), used_J: total(USE_KINDS), kinds };
 }
 
+const PLAYER_FIELDS = [
+  ['owner_id', 'owner_name'],
+  ['from_id', 'from_name'],
+  ['to_id', 'to_name'],
+  ['buyer_id', 'buyer_name'],
+  ['seller_id', 'seller_name'],
+  ['lessor_id', 'lessor_name'],
+  ['renter_id', 'renter_name'],
+  ['borrower_id', 'borrower_name'],
+  ['lender_id', 'lender_name'],
+  ['taker_id', 'taker_name'],
+  ['seller', 'seller_name'],
+  ['buyer', 'buyer_name'],
+  ['giver_owner', 'giver_owner_name'],
+  ['bin_owner', 'bin_owner_name'],
+  ['bank_owner', 'bank_owner_name'],
+];
+
+/** Attach sibling *_name fields for every bare player ID field present on a row (and nested grid links). */
+function namePlayers(row, nameOf) {
+  const out = { ...row };
+  for (const [idField, nameField] of PLAYER_FIELDS) {
+    if (Object.hasOwn(row, idField) && !Object.hasOwn(row, nameField)) out[nameField] = nameOf(row[idField]);
+  }
+  if (Array.isArray(row.links)) out.links = row.links.map((link) => namePlayers(link, nameOf));
+  return out;
+}
+
 export function makeEconReads({ econ, stage, sites = SITES, market }) {
   const has = (seam) => typeof stage[seam] === 'function';
   const siteOf = (id) => sites.includes(id) ? id : refuse(404, 'bad_site');
-  function publicOwner(id) {
+  function makeNamer() {
+    const seen = new Map();
+    return (id) => {
+      if (id === null || id === undefined) return null;
+      if (seen.has(id)) return seen.get(id);
+      const name = econ.player(id)?.name ?? null;
+      seen.set(id, name);
+      return name;
+    };
+  }
+  function publicOwner(id, viewer) {
+    if (id === 'me') id = viewer?.id ?? refuse(401, 'auth_required', { field: 'owner', reason: 'sign in to read as "me"' });
     if (id === 'PUBLIC') id = econ.publicOwner();
     if (id === 'FOUNDER') id = econ.founder();
-    if (!ownerId(id)) refuse(400, 'bad_input');
-    return econ.player(id) ?? refuse(404, 'not_found');
+    if (!ownerId(id)) refuse(400, 'bad_input', { field: 'owner', reason: 'expected a player ID, "me", "PUBLIC" or "FOUNDER"' });
+    return econ.player(id) ?? refuse(404, 'not_found', { field: 'owner', reason: 'no player with that ID' });
   }
   // A sol's settled totals are kept until a row of that sol is written.
   const settled = new Map();
@@ -108,6 +148,10 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
     return now;
   }
 
+  // An owner's banks as the world lists them, read at the instant of the balances beside them
+  // (in open mode the balances are worked out afresh on every call, and so is this).
+  const ownBanks = (site, ownerId, entry) => stage.banks(site, ownerId, entry.at)
+    .map((bank) => ({ ...bank, pos: [...bank.pos], stored_J: Math.floor(bank.stored_J), capacity_J: Math.floor(bank.capacity_J) }));
   function accounts(site) {
     if (!has('bankEnergy')) refuse(404, 'economy_off');
     const t = stage.time(), seq = econ.ledgerHead(site);
@@ -131,9 +175,9 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
 
   return {
     /** A site's energy, a page of sols, newest first. `after` is the cursor of the page before. */
-    siteEnergy(siteId, after, owner_id) {
+    siteEnergy(siteId, after, owner_id, viewer) {
       const site = siteOf(siteId), sols = [];
-      const owner = owner_id === undefined ? undefined : publicOwner(owner_id);
+      const owner = owner_id === undefined ? undefined : publicOwner(owner_id, viewer);
       const now = present(site, owner ? null : undefined);
       const openSols = owner ? new Map() : now.sols;
       if (owner) for (const rows of now.things.values()) for (const row of rows) {
@@ -161,12 +205,12 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
         after: sols.length > ECON_PAGE.sols ? sols[ECON_PAGE.sols - 1] : null };
     },
     /** One thing's energy by sol and kind, a page of sols, newest first. */
-    machineEnergy(id, after, owner_id) {
+    machineEnergy(id, after, owner_id, viewer) {
       if (!thingId(id)) refuse(400, 'bad_input');
       const site = econ.thingSite(id, sites) ?? refuse(404, 'not_found');
       const now = present(site, id), before = cursor(after, now.sol + 1);
       const bySol = new Map(), open = new Set();
-      const owner = owner_id === undefined ? undefined : publicOwner(owner_id);
+      const owner = owner_id === undefined ? undefined : publicOwner(owner_id, viewer);
       // One sol more than a page, to know whether there is another page.
       for (const row of econ.thingRows(site, id, before, owner?.id)) {
         if (!bySol.has(row.sol)) {
@@ -214,32 +258,44 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
     },
     /** One owner's account at each site. `viewer` is the caller, for the owner "me". */
     balance(owner, viewer) {
+      // Asked for nobody in particular, a signed-in caller means their own.
+      if (owner === undefined && viewer) owner = 'me';
       if (owner === 'me') owner = viewer?.id ?? refuse(401, 'auth_required');
-      if (!ownerId(owner)) refuse(400, 'bad_input');
+      if (!ownerId(owner)) refuse(400, 'bad_input', { field: 'owner', reason: owner === undefined ? 'missing; a player id, or "me"' : 'expected a player id, or "me"' });
       const found = econ.player(owner) ?? refuse(404, 'not_found');
       if (found.name === 'FOUNDER' || found.name === 'PUBLIC') refuse(404, 'no_account');
+      // Your own banks are listed with your balance, so you need not page your holdings to find them.
+      // (For another owner the holdings book has them.)
+      const own = viewer?.id === found.id && has('banks');
       return { owner: { id: found.id, name: found.name }, balances: sites.map((site) => {
         const entry = accounts(site);
-        return { site, time: entry.at, ...(entry.rows.get(found.id) ?? showMoney(EMPTY_ACCOUNT, ACCOUNT_FIELDS)) };
+        return { site, time: entry.at, ...(entry.rows.get(found.id) ?? showMoney(EMPTY_ACCOUNT, ACCOUNT_FIELDS)),
+          ...(own && { banks: ownBanks(site, found.id, entry) }) };
       }) };
     },
-    books: (siteId) => readBooks(econ, stage, siteOf(siteId)),
+    books(siteId) {
+      const result = readBooks(econ, stage, siteOf(siteId));
+      if (!result.violations?.length) return result;
+      const nameOf = makeNamer();
+      return { ...result, violations: result.violations.map((row) => namePlayers(row, nameOf)) };
+    },
     ledger(siteId, after) {
-      const site = siteOf(siteId), time = stage.time();
+      const site = siteOf(siteId), time = stage.time(), nameOf = makeNamer();
       const rows = econ.ledgerPage(site, cursor(after, Number.MAX_SAFE_INTEGER), ECON_PAGE.ledger + 1);
-      const entries = rows.slice(0, ECON_PAGE.ledger).map((row) => showMoney(row, ['J']));
+      const entries = rows.slice(0, ECON_PAGE.ledger).map((row) => namePlayers(showMoney(row, ['J']), nameOf));
       return { site, time, entries, after: rows.length > ECON_PAGE.ledger ? entries.at(-1).seq : null };
     },
     gifts(siteId, after) {
-      const site = siteOf(siteId), time = stage.time();
+      const site = siteOf(siteId), time = stage.time(), nameOf = makeNamer();
       const rows = econ.giftsPage(site, time, cursor(after, Number.MAX_SAFE_INTEGER), ECON_PAGE.gifts + 1);
-      const gifts = rows.slice(0, ECON_PAGE.gifts);
+      const gifts = rows.slice(0, ECON_PAGE.gifts).map((row) => namePlayers(row, nameOf));
       return { site, time, gifts, after: rows.length > ECON_PAGE.gifts ? gifts.at(-1).id : null };
     },
     market(siteId, book, after, viewer, commodity = 'all', owner_id) {
       if (!['all', 'soil', 'power'].includes(commodity) || commodity !== 'all' && !COMMODITY_BOOKS.has(book)) refuse(400, 'bad_input');
       const site = siteOf(siteId), time = stage.time(), limit = ECON_PAGE.market;
       let rows, key;
+      if (!MARKET_BOOKS.includes(book)) refuse(400, 'bad_input', { field: 'book', reason: (book === undefined ? 'missing' : 'unknown book') + '; one of ' + MARKET_BOOKS.join(', ') });
       if (book === 'reactors') {
         if (after !== undefined || owner_id !== undefined) refuse(400, 'bad_input');
         const commons = econ.publicOwner();
@@ -247,16 +303,17 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
           .filter(({ generator, deployed }) => generator && deployed);
         return { site, time, reactors, after: null };
       }
+      const nameOf = makeNamer();
       if (book === 'sockets') {
         if (after !== undefined && (typeof after !== 'string' || !thingId(after))) refuse(400, 'bad_input');
         rows = econ.market.sockets(site, after ?? '', limit + 1).map((row) => market.viewSocket(row, time));
         key = 'bank';
       } else if (book === 'holdings') {
-        if (owner_id === undefined || owner_id === 'me') {
+        if (owner_id === undefined) {
           if (!viewer) refuse(401, 'auth_required');
           owner_id = viewer.id;
         }
-        const owner = publicOwner(owner_id);
+        const owner = publicOwner(owner_id, viewer);
         if (after !== undefined && (typeof after !== 'string' || !thingId(after))) refuse(400, 'bad_input');
         rows = econ.market.holdings(site, owner.id, after ?? '', limit + 1).map(({ id }) => market.viewHolding(id, time));
         const holdings = rows.slice(0, limit);
@@ -266,8 +323,8 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
           postings: { used: econ.market.postingCount(owner.id, site, time), limit: postingLimit(econ.market, owner.id, site) },
         };
         return { site, time, owner, holdings, balance, slots, plots: econ.market.plots(owner.id, site),
-          promises: econ.market.ownerPromises(site, owner.id, time).map((row) => market.view(row, time)),
-          gifts: econ.ownerGifts(site, owner.id, time), after: rows.length > limit ? holdings.at(-1).id : null };
+          promises: econ.market.ownerPromises(site, owner.id, time).map((row) => namePlayers(market.view(row, time), nameOf)),
+          gifts: econ.ownerGifts(site, owner.id, time).map((row) => namePlayers(row, nameOf)), after: rows.length > limit ? holdings.at(-1).id : null };
       } else {
         const before = cursor(after, Number.MAX_SAFE_INTEGER);
         if (book === 'trades') {
@@ -282,7 +339,7 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
           key = 'id';
         }
       }
-      const page = rows.slice(0, limit);
+      const page = rows.slice(0, limit).map((row) => namePlayers(row, nameOf));
       return { site, time, [book]: page, after: rows.length > limit ? page.at(-1)[key] : null };
     },
   };

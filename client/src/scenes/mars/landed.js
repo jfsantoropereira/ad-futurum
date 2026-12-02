@@ -12,7 +12,9 @@
 //     of the plot (/things, 85 m round its middle), when the camera first comes
 //     within LOAD_M of it, nearest first, one plot every READ_GAP_MS, again
 //     after REREAD_MS or when the stream tells of a change on it;
-//   - the public reactors: one read of the three, once.
+//   - the public reactors: positions from /reactors (falling back to the
+//     site's landing file), then one /things read per <= 128 m group, paced
+//     at READ_GAP_MS, once.
 //
 // Drawing, for a field of fifty plots of twenty things on a phone:
 //   - each design is cut once into a full kit and a stand-in (baseKits.js; the
@@ -35,6 +37,7 @@ import * as THREE from 'three';
 import { stateAt } from '@shared/sim/index.js';
 import { kitFor, soupGeometry } from './baseKits.js';
 import { shipKits } from './baseShip.js';
+import { reactorQueries } from './reactorReads.js';
 
 const D2R = Math.PI / 180;
 const UP = new THREE.Vector3(0, 1, 0);
@@ -60,7 +63,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   const things = new Map();          // id -> thing
   const designs = new Map();         // design_id -> { state: 'loading'|'ready'|'none', kit, far, box, near, farMesh, cap, members: Set }
   const plotRead = new Map();        // plot id -> { at, busy }
-  let plots = [], disposed = false, offset = null, reactorsRead = false, nextRead = 0, checkIn = 0, version = 0, shadowAt = 0, frame = 0;
+  let plots = [], disposed = false, offset = null, reactorQueue = null, reactorBusy = false, nextRead = 0, checkIn = 0, version = 0, shadowAt = 0, frame = 0;
   const pause = slicer();
   const lastCam = new THREE.Vector3(Infinity, 0, 0);
   const at = new THREE.Vector3(), turn = new THREE.Quaternion(), tilt = new THREE.Quaternion(), lean = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
@@ -208,23 +211,86 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       throw err;
     }
   }
-  async function readReactors() {
-    reactorsRead = true;
-    const file = await fetch(`/content/landing/${site}.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-    const pos = file?.public_reactors?.positions?.map((p) => p.pos) ?? [];
-    if (!pos.length) return;
-    const cx = pos.reduce((s, p) => s + p[0], 0) / pos.length, cz = pos.reduce((s, p) => s + p[1], 0) / pos.length;
-    const res = await fetch(`/api/sites/${site}/things?x=${Math.round(cx)}&z=${Math.round(cz)}&radius_m=128`).catch(() => null);
-    if (!res?.ok || disposed) { reactorsRead = false; return; }
-    feed(((await res.json()).things ?? []).filter((r) => r.thing.owner?.name === 'PUBLIC'));
+  function backoff(res) {
+    const retryAfter = Number(res?.headers?.get('Retry-After')) || 0;
+    nextRead = performance.now() + Math.min(60000, Math.max(5000, retryAfter * 1000));
+  }
+  async function loadReactorList(cam) {
+    reactorBusy = true;
+    try {
+      let entries = null;
+      const res = await fetch(`/api/sites/${site}/reactors`).catch(() => null);
+      if (disposed) return;
+      if (res?.ok) {
+        // A 200 that is not JSON (a proxy's error page) is waited out like any failed read.
+        const body = await res.json().catch(() => null);
+        if (disposed) return;
+        if (body) {
+          clock(body.time);
+          entries = body.reactors ?? [];
+        }
+      } else if (res && (res.status === 429 || res.status === 503)) {
+        backoff(res);
+        return;
+      } else {
+        // Founder mode has no /reactors book: fall back to the site's landing file.
+        const file = await fetch(`/content/landing/${site}.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        if (disposed) return;
+        entries = file?.public_reactors?.positions ?? (res ? [] : null);
+      }
+      if (entries) reactorQueue = reactorQueries(entries, { cam });
+      else nextRead = performance.now() + 5000;
+    } finally {
+      reactorBusy = false;
+    }
+  }
+  async function readReactor(q) {
+    reactorBusy = true;
+    try {
+      const res = await fetch(`/api/sites/${site}/things?x=${q.x}&z=${q.z}&radius_m=${q.radius_m}`).catch(() => null);
+      if (disposed) return;
+      if (!res) {
+        if ((q.tries = (q.tries || 0) + 1) < 3) reactorQueue.push(q);
+        nextRead = performance.now() + 5000;
+        return;
+      }
+      if (res.status === 404) { reactorQueue = []; return; }
+      if (res.status === 429 || res.status === 503) {
+        reactorQueue.unshift(q);
+        backoff(res);
+        return;
+      }
+      if (!res.ok) {
+        if ((q.tries = (q.tries || 0) + 1) < 3) reactorQueue.push(q);
+        return;
+      }
+      const body = await res.json();
+      if (disposed) return;
+      clock(body.time);
+      feed((body.things ?? []).filter((r) => r.thing.owner?.name === 'PUBLIC'));
+    } finally {
+      reactorBusy = false;
+    }
   }
   function clock(serverTime) { if (Number.isFinite(serverTime)) offset = serverTime - Date.now(); }
-  /** The next plot to read: the nearest within LOAD_M of the camera's ground that is unread or old. */
+  /** The next reactor or plot to read: public reactors once (nearest first), then the nearest unread or stale plot within LOAD_M. */
   function readNext(cam) {
     const now = performance.now();
     if (now < nextRead || document.hidden) return;
     nextRead = now + READ_GAP_MS;
-    if (!reactorsRead) { readReactors().catch(() => { reactorsRead = false; }); return; }
+    if (!reactorBusy) {
+      if (reactorQueue === null) { loadReactorList(cam).catch(() => {}); return; }
+      if (reactorQueue.length) {
+        let bestIdx = 0, bestDist = Infinity;
+        for (let i = 0; i < reactorQueue.length; i++) {
+          const d = Math.hypot(reactorQueue[i].x - cam.x, reactorQueue[i].z - cam.z);
+          if (d < bestDist) { bestDist = d; bestIdx = i; }
+        }
+        const [q] = reactorQueue.splice(bestIdx, 1);
+        readReactor(q).catch(() => {});
+        return;
+      }
+    }
     let best = null, bestD = LOAD_M;
     for (const p of plots) {
       const r = plotRead.get(p.id);

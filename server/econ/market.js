@@ -2,27 +2,93 @@ import { makeBooks } from './books.js';
 import { addMoney, joules, millis, money, quotePrice, showMoney } from './money.js';
 import { marsTime, SOL_MS } from '../../shared/marstime.js';
 import { thingId } from '../../shared/sim/program.js';
-import { millijoules } from '../../shared/sim/state.js';
-import { SITES } from '../input.js';
+import { millijoules, SLEEP_FRACTION } from '../../shared/sim/state.js';
+import { refusal, SITES } from '../input.js';
 import { checkPlotPromise, heldDesign, ownedPlot, performance, placementBank, plotBundle, transferAssets } from './assets.js';
-import { econActions, parcelId, recordId, refuse } from './writes.js';
+import { econActions, parcelId, refuse } from './writes.js';
 import { makeWallet } from './wallet.js';
-import { closeOrder, deliveryHold, deliveryTerms, energyDone, energyHold, energyTerms, invoice, remainingEnergy, remainingGiven, remainingVolume, settleDelivery, settleEnergy } from './delivery.js';
+import { closeOrder, deliveryHold, deliveryTerms, energyDone, energyHold, energyTerms, invoice, MAX_POWER_J, remainingEnergy, remainingGiven, remainingVolume, settleDelivery, settleEnergy, SOIL_TYPES } from './delivery.js';
 import { recommendedPrice } from './recommendation.js';
 import { GRID_BATCH, gridEnabled, gridNextRound, makeGrid, postingLimit } from './grid.js';
 
 const WEEK = Math.ceil(7 * SOL_MS);
 const attachedWorlds = new WeakSet();
 const whole = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
-const fields = (input, allowed) => {
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some((key) => !allowed.includes(key))) {
-    refuse(400, 'bad_input');
+const valueType = (value) => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+const badInput = (field, reason, detail) => { throw refusal(400, 'bad_input', { field, reason, detail }); };
+const fields = (input, allowed, prefix = '') => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    badInput(prefix || 'input', input === undefined
+      ? `missing; expected an object with ${allowed.join(', ')}`
+      : `expected an object, got ${valueType(input)}`);
+  }
+  const extra = Object.keys(input).find((key) => !allowed.includes(key));
+  if (extra !== undefined) {
+    badInput(prefix ? `${prefix}.${extra}` : extra, `unknown field; allowed: ${allowed.join(', ')}`);
   }
 };
-function asset(thing, plot) {
-  if (thingId(thing) && plot === undefined) return ['thing', thing];
-  if (parcelId(plot) && thing === undefined) return ['plot', plot];
-  return refuse(400, 'bad_input');
+function requireWhole(value, field, { min = 0, max, checkMoney = false, nullable = false } = {}) {
+  const orNull = nullable ? ' or null to close' : '';
+  if (value === undefined || (!nullable && value === null)) {
+    badInput(field, `missing; expected a whole number (>= ${min})${orNull}`);
+  }
+  if (nullable && value === null) return null;
+  if (typeof value !== 'number') badInput(field, `expected a whole number${orNull}, got ${valueType(value)}`);
+  if (!Number.isSafeInteger(value)) {
+    badInput(field, Number.isFinite(value) ? 'expected a whole number, not a decimal or out-of-range number' : 'must be a finite whole number');
+  }
+  if (value < min) badInput(field, `must be at least ${min}`, { min, got: value });
+  if (max !== undefined && value > max) badInput(field, `must be at most ${max}`, { max, got: value });
+  if (checkMoney && !money(value)) badInput(field, 'exceeds maximum representable joules');
+  return value;
+}
+function requireFutureMs(value, time, field, maxSpanMs = null) {
+  if (value === undefined || value === null) {
+    badInput(field, maxSpanMs ? 'missing; expected Unix milliseconds within 7 sols' : 'missing; expected a future time in Unix milliseconds');
+  }
+  if (typeof value !== 'number') badInput(field, `expected a whole number of Unix milliseconds, got ${valueType(value)}`);
+  if (!Number.isSafeInteger(value)) badInput(field, 'must be a whole number of Unix milliseconds');
+  if (value <= time) badInput(field, 'must be in the future (Unix milliseconds)', { now_ms: time, got_ms: value });
+  if (maxSpanMs !== null && value > time + maxSpanMs) {
+    badInput(field, 'must be at most 7 sols from now (Unix milliseconds)', { now_ms: time, max_ms: time + maxSpanMs, got_ms: value });
+  }
+  return value;
+}
+function requireThingId(value, field, hint = 'expected a thing id') {
+  if (value === undefined || value === null) badInput(field, `missing; ${hint}`);
+  if (typeof value !== 'string') badInput(field, `${hint}, got ${valueType(value)}`);
+  if (!thingId(value)) badInput(field, 'invalid thing id (lowercase letters, digits, _ and -, up to 128 chars)');
+  return value;
+}
+function requireParcelId(value, field) {
+  if (value === undefined || value === null) badInput(field, 'missing; expected a plot id');
+  if (typeof value !== 'string') badInput(field, `expected a plot id, got ${valueType(value)}`);
+  if (!parcelId(value)) badInput(field, 'invalid plot id (lowercase letters, digits and -, up to 80 chars)');
+  return value;
+}
+function requireRecordId(value, field = 'id') {
+  if (value === undefined || value === null) badInput(field, 'missing; expected a positive whole market record id');
+  const id = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+  if (typeof id !== 'number') badInput(field, `expected a positive whole market record id, got ${valueType(value)}`);
+  if (!Number.isSafeInteger(id) || id < 1) badInput(field, 'must be a positive whole number (>= 1)');
+  return id;
+}
+function requireDesignId(value, field = 'design_id') {
+  if (value === undefined || value === null) badInput(field, 'missing; expected a 12-character hex design id');
+  if (typeof value !== 'string') badInput(field, `expected a 12-character hex design id, got ${valueType(value)}`);
+  if (!/^[a-f0-9]{12}$/.test(value)) badInput(field, 'must be a 12-character lowercase hex design id');
+  return value;
+}
+function asset(thing, plot, prefix = '') {
+  const path = (name) => prefix ? `${prefix}.${name}` : name;
+  if (thing !== undefined && plot !== undefined) {
+    badInput(path('plot'), `supply either ${path('thing')} or ${path('plot')}, not both`);
+  }
+  if (thing === undefined && plot === undefined) {
+    badInput(path('thing'), `missing; supply either ${path('thing')} or ${path('plot')}`);
+  }
+  if (thing !== undefined) return ['thing', requireThingId(thing, path('thing'))];
+  return ['plot', requireParcelId(plot, path('plot'))];
 }
 const rentalPrice = (rate, elapsed, maximum) => {
   // The Mars clock uses 1.0274912517 Earth days per sol.
@@ -65,13 +131,27 @@ export function makeMarket({ econ, stage }) {
     things: things ?? (row.asset_kind === 'plot' ? members(row.site, row.owner_id, row.asset_id, time)
       : row.asset_kind === 'thing' && row.kind !== 'delivery' ? [liveThing(row.asset_id, time)] : []),
   });
+  const playerName = (id) => (id ? econ.player(id)?.name ?? null : null);
+  function rentalDetails(id) {
+    const rental = store.rental(id);
+    if (!rental) return null;
+    return {
+      rented: true,
+      lessor_id: rental.lessor_id,
+      lessor_name: playerName(rental.lessor_id),
+      renter_id: rental.renter_id,
+      renter_name: playerName(rental.renter_id),
+      returns_at: rental.returns_at,
+    };
+  }
   function view(row, time) {
     const { terms, taker_id, due, ...offer } = row;
     let details = {};
     if (row.asset_kind === 'thing') {
       const { thing, state } = liveThing(row.asset_id, time);
       details = { name: thing.name, pos: state.pos, design_id: thing.design_id,
-        ...(heldDesign(thing) && { reason: thing.reason }) };
+        ...(heldDesign(thing) && { reason: thing.reason }),
+        ...(row.kind !== 'rent' && rentalDetails(row.asset_id)) };
     } else if (row.asset_kind === 'plot') {
       const plot = store.plots(row.owner_id, row.site).find(({ id }) => id === row.asset_id);
       if (plot) details.rect = plot.rect;
@@ -96,7 +176,8 @@ export function makeMarket({ econ, stage }) {
     const tradePrices = row.asset_kind === 'plot' ? { plot: row.asset_id } : { design_id: details.design_id ?? terms.design_id };
     return { ...offer, ...terms, ...details, recommended_J: recommendation, ...store.tradePrices(row.site, time, tradePrices),
       ...(row.kind === 'sell' || row.kind === 'buy' ? { side: row.kind }
-        : row.kind === 'rent' ? { lessor_id: row.owner_id, renter_id: taker_id, returns_at: due }
+        : row.kind === 'rent' ? { rented: Boolean(taker_id), lessor_id: row.owner_id, lessor_name: playerName(row.owner_id),
+          renter_id: taker_id, renter_name: playerName(taker_id), returns_at: due }
           : { borrower_id: row.owner_id, lender_id: taker_id }) };
   }
 
@@ -116,7 +197,10 @@ export function makeMarket({ econ, stage }) {
   }
   function post(caller, input) {
     return write(caller, (owner, time) => {
-      const { kind, site: requested, thing, plot, design_id, price_J, expires, price_J_per_sol, max_sols, deposit_J, pledge, J, repay_J, due } = input ?? {};
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        badInput('input', `expected an object of arguments, got ${valueType(input)}`);
+      }
+      const { kind, site: requested, thing, plot, design_id, price_J, expires, price_J_per_sol, max_sols, deposit_J, pledge, J, repay_J, due } = input;
       const allowed = {
         sell: ['kind', 'site', 'thing', 'plot', 'price_J', 'expires'], buy: ['kind', 'site', 'design_id', 'price_J', 'expires'],
         rent: ['kind', 'site', 'thing', 'price_J_per_sol', 'max_sols', 'deposit_J'], loan: ['kind', 'site', 'pledge', 'J', 'repay_J', 'due'],
@@ -124,21 +208,35 @@ export function makeMarket({ econ, stage }) {
         energy: ['kind', 'site', 'into', 'J', 'price_mJ_per_J', 'expires'],
         energy_sell: ['kind', 'site', 'source', 'J', 'price_mJ_per_J', 'expires'],
       };
-      if (!Object.hasOwn(allowed, kind)) refuse(400, 'bad_input');
+      const kinds = Object.keys(allowed);
+      if (!Object.hasOwn(allowed, kind)) {
+        if (kind === undefined || kind === null) badInput('kind', `missing; allowed: ${kinds.join(', ')}`);
+        if (typeof kind !== 'string') badInput('kind', `expected a string (${kinds.join(', ')}), got ${valueType(kind)}`);
+        badInput('kind', `unknown kind ${JSON.stringify(kind)}; allowed: ${kinds.join(', ')}`);
+      }
       fields(input, allowed[kind]);
       let site, key = null, type = null, terms, expiration = null;
       if (kind === 'sell' || kind === 'buy') {
-        if (!whole(price_J) || !money(price_J) || !whole(expires, time + 1) || expires > time + WEEK) refuse(400, 'bad_input');
+        requireWhole(price_J, 'price_J', { min: 0, checkMoney: true });
+        requireFutureMs(expires, time, 'expires', WEEK);
         expiration = expires;
       }
       if (kind === 'buy') {
         if (!SITES.includes(requested)) refuse(404, 'bad_site');
-        if (typeof design_id !== 'string' || !/^[a-f0-9]{12}$/.test(design_id)) refuse(400, 'bad_input');
+        requireDesignId(design_id, 'design_id');
         site = requested;
         const stats = design(design_id);
         if (stats.kind === 'structure') refuse(409, 'wrong_design');
         terms = { design_id, price_J };
       } else if (kind === 'energy_sell') {
+        if (!gridEnabled()) refuse(409, 'grid_off');
+        if (input.source !== 'surplus') requireThingId(input.source, 'source', 'expected a bank thing id or "surplus"');
+        if (input.J !== undefined) requireWhole(input.J, 'J', { min: 1, max: MAX_POWER_J });
+        requireWhole(input.price_mJ_per_J, 'price_mJ_per_J', { min: 0 });
+        requireFutureMs(expires, time, 'expires', WEEK);
+        if (!money(quotePrice((input.J ?? MAX_POWER_J) * 1000, input.price_mJ_per_J))) {
+          badInput('price_mJ_per_J', 'total order value (J * price_mJ_per_J) exceeds maximum representable joules');
+        }
         terms = grid.sellerTerms(input, time);
         expiration = expires;
         if (terms.source === 'surplus') {
@@ -153,8 +251,8 @@ export function makeMarket({ econ, stage }) {
         }
       } else if (kind === 'delivery' || kind === 'energy') {
         if (kind === 'energy' && !gridEnabled()) refuse(409, 'grid_off');
-        key = kind === 'energy' ? input.into : input.bin;
-        if (!thingId(key)) refuse(400, 'bad_input');
+        const keyField = kind === 'energy' ? 'into' : 'bin';
+        key = requireThingId(input[keyField], keyField);
         type = 'thing';
         site = owns(owner, type, key);
         if (requested !== undefined && requested !== site) refuse(409, 'wrong_site');
@@ -164,19 +262,79 @@ export function makeMarket({ econ, stage }) {
           const hasBank = bank(item);
           const endpoint = hasBank ? stage.gridEndpoint(site, key, time) : grid.endpoint(site, key, owner, time);
           const backed = hasBank && endpoint?.kind !== 'fabricator';
-          terms = energyTerms({ ...input, bank: key }, time, backed);
+          requireWhole(input.J, 'J', { min: 1, max: MAX_POWER_J });
+          requireWhole(input.price_mJ_per_J, 'price_mJ_per_J', { min: 0 });
+          requireFutureMs(expires, time, 'expires', WEEK);
+          try {
+            terms = energyTerms({ ...input, bank: key }, time, backed);
+          } catch (err) {
+            if (err?.status === 400 && err?.message === 'bad_input' && err.field === undefined) {
+              badInput('price_mJ_per_J', 'total order value exceeds maximum representable joules');
+            }
+            throw err;
+          }
         } else {
-          if (bin.kind !== 'placement' || !bin.deployed || !(performance(econ, bin)?.hopper_m3 > 0)) refuse(409, 'not_a_bin');
-          terms = deliveryTerms(input, time);
+          const hopper_m3 = performance(econ, bin)?.hopper_m3 ?? 0;
+          if (bin.kind !== 'placement' || !bin.deployed || !(hopper_m3 > 0)) {
+            const what = bin.kind !== 'placement'
+              ? `a ${bin.kind}${hopper_m3 > 0 ? '' : ' with no hopper'}`
+              : !bin.deployed
+                ? `an undeployed placement${hopper_m3 > 0 ? '' : ' with no hopper'}`
+                : 'a deployed placement with no hopper';
+            throw refusal(409, 'not_a_bin', {
+              field: 'bin',
+              reason: `${bin.id} is ${what}; a delivery bin must be a deployed placement with a hopper`,
+              detail: {
+                thing: bin.id,
+                kind: bin.kind,
+                deployed: Boolean(bin.deployed),
+                hopper_m3,
+                required_kind: 'placement',
+                required_deployed: true,
+              },
+            });
+          }
+          if (input.soil === undefined || input.soil === null) {
+            badInput('soil', `missing; allowed: ${SOIL_TYPES.join(', ')}`);
+          }
+          if (typeof input.soil !== 'string') {
+            badInput('soil', `expected a string (${SOIL_TYPES.join(', ')}), got ${valueType(input.soil)}`);
+          }
+          if (!SOIL_TYPES.includes(input.soil)) {
+            badInput('soil', `unknown soil ${JSON.stringify(input.soil)}; allowed: ${SOIL_TYPES.join(', ')}`);
+          }
+          if (input.m3 === undefined || input.m3 === null) {
+            badInput('m3', 'missing; expected a positive number in cubic metres');
+          }
+          if (typeof input.m3 !== 'number') {
+            badInput('m3', `expected a positive number, got ${valueType(input.m3)}`);
+          }
+          if (!Number.isFinite(input.m3) || !(input.m3 > 0)) {
+            badInput('m3', 'must be a finite number greater than 0');
+          }
+          requireWhole(input.price_J_per_m3, 'price_J_per_m3', { min: 0 });
+          requireFutureMs(expires, time, 'expires', WEEK);
+          try {
+            terms = deliveryTerms(input, time);
+          } catch (err) {
+            if (err?.status === 400 && err?.message === 'bad_input' && err.field === undefined) {
+              badInput('price_J_per_m3', 'total order value (m3 * price_J_per_m3) exceeds maximum representable joules');
+            }
+            throw err;
+          }
         }
         expiration = expires;
       } else {
         if (kind === 'loan') {
-          fields(pledge, ['thing', 'plot']);
-          if (!whole(J, 1) || !money(J) || !whole(repay_J, 1) || !money(repay_J) || !whole(due, time + 1)) refuse(400, 'bad_input');
-          [type, key] = asset(pledge.thing, pledge.plot);
+          fields(pledge, ['thing', 'plot'], 'pledge');
+          requireWhole(J, 'J', { min: 1, checkMoney: true });
+          requireWhole(repay_J, 'repay_J', { min: 1, checkMoney: true });
+          requireFutureMs(due, time, 'due');
+          [type, key] = asset(pledge.thing, pledge.plot, 'pledge');
           terms = { J, repay_J, due };
           expiration = due;
+        } else if (kind === 'rent') {
+          [type, key] = ['thing', requireThingId(thing, 'thing')];
         } else {
           [type, key] = asset(thing, plot);
           terms = { price_J };
@@ -189,8 +347,13 @@ export function makeMarket({ econ, stage }) {
           if (type === 'thing' && assets[0].thing.kind !== 'machine') refuse(409, 'sell_with_plot');
         }
         if (kind === 'rent') {
-          if (type !== 'thing' || !whole(price_J_per_sol) || !whole(max_sols, 1) || !whole(deposit_J) ||
-            !money(price_J_per_sol * max_sols + deposit_J) || !whole(time + Math.ceil(max_sols * SOL_MS))) refuse(400, 'bad_input');
+          requireWhole(price_J_per_sol, 'price_J_per_sol', { min: 0, checkMoney: true });
+          requireWhole(max_sols, 'max_sols', { min: 1 });
+          requireWhole(deposit_J, 'deposit_J', { min: 0, checkMoney: true });
+          if (!whole(time + Math.ceil(max_sols * SOL_MS))) badInput('max_sols', 'rental term exceeds safe timestamp range');
+          if (!money(price_J_per_sol * max_sols + deposit_J)) {
+            badInput('price_J_per_sol', 'maximum total hold (price_J_per_sol * max_sols + deposit_J) exceeds maximum representable joules');
+          }
           working(assets[0].thing);
           terms = { price_J_per_sol, max_sols, deposit_J };
         }
@@ -213,7 +376,7 @@ export function makeMarket({ econ, stage }) {
   }
 
   function open(id, time) {
-    const row = store.get(recordId(id)) ?? refuse(404, 'not_found');
+    const row = store.get(requireRecordId(id, 'id')) ?? refuse(404, 'not_found');
     if (row.taker_id) refuse(409, 'contract_active');
     if (row.expires !== null && row.expires <= time) refuse(409, 'offer_expired');
     return row;
@@ -224,8 +387,15 @@ export function makeMarket({ econ, stage }) {
 
       const row = open(input.id, time), { owner_id: owner, kind, site, terms } = row;
       if (kinds && !kinds.includes(kind)) refuse(404, 'not_found');
-      if (input.to_fraction !== undefined && (kind !== 'energy' || input.thing === undefined || input.source !== undefined))
-        refuse(400, 'bad_input');
+      if (input.to_fraction !== undefined) {
+        if (kind !== 'energy') badInput('to_fraction', `only allowed when taking an energy order with a machine (this posting is ${kind})`);
+        if (input.source !== undefined) badInput('to_fraction', 'cannot be combined with source; to_fraction is for machine discharge only');
+        if (input.thing === undefined) badInput('to_fraction', 'requires thing (the discharging machine) when taking an energy order');
+        if (typeof input.to_fraction !== 'number') badInput('to_fraction', `expected a number between ${SLEEP_FRACTION} and 1, got ${valueType(input.to_fraction)}`);
+        if (!Number.isFinite(input.to_fraction) || input.to_fraction < SLEEP_FRACTION || input.to_fraction > 1) {
+          badInput('to_fraction', `must be between ${SLEEP_FRACTION} and 1`, { min: SLEEP_FRACTION, max: 1, got: input.to_fraction });
+        }
+      }
       if (actor === owner) refuse(409, 'self_transfer');
       sameSite(owner, site);
       if (kind === 'energy_sell' || kind === 'energy' && input.source !== undefined) {
@@ -233,13 +403,26 @@ export function makeMarket({ econ, stage }) {
         hasRoom(actor, site, time);
         sameSite(actor, site);
         stage.chargePlanning(actor, site, time);
-        const link = grid.linkOffer(store.get(row.id) ?? refuse(409, 'offer_expired'), actor, input, time);
+        const current = store.get(row.id) ?? refuse(409, 'offer_expired');
+        if (!gridEnabled()) refuse(409, 'grid_off');
+        if (input.thing !== undefined) badInput('thing', `not allowed when linking a grid ${kind === 'energy' ? 'buy' : 'sell'} order`);
+        if (input.sols !== undefined) badInput('sols', 'only allowed when taking a rent listing');
+        if (kind === 'energy' && input.into !== undefined) badInput('into', 'not allowed when filling an energy buy order; supply source instead');
+        if (kind === 'energy_sell' && input.source !== undefined) badInput('source', 'not allowed when taking an energy_sell order; supply into instead');
+        if (input.J !== undefined) requireWhole(input.J, 'J', { min: 1, max: Math.floor(Number.MAX_SAFE_INTEGER / 1000) });
+        else if (current.terms.ordered_J === null) badInput('J', 'missing; expected a whole number of joules for an open-ended order');
+        const link = grid.linkOffer(current, actor, input, time);
         return { ...view(store.get(row.id), time), link_id: link.id };
 
       }
-      if (input.source !== undefined || input.into !== undefined || input.J !== undefined) refuse(400, 'bad_input');
+      if (input.source !== undefined) badInput('source', `only allowed when taking an energy buy order (this posting is ${kind})`);
+      if (input.into !== undefined) badInput('into', `only allowed when taking an energy_sell order (this posting is ${kind})`);
+      if (input.J !== undefined) badInput('J', `only allowed when taking an energy or energy_sell order over the grid (this posting is ${kind})`);
       if (kind === 'delivery' || kind === 'energy') {
-        if (!thingId(input.thing) || input.sols !== undefined) refuse(400, 'bad_input');
+        if (input.sols !== undefined) badInput('sols', `only allowed when taking a rent listing (this posting is ${kind})`);
+        requireThingId(input.thing, 'thing', kind === 'energy'
+          ? 'expected a machine thing id (or supply source for a grid link)'
+          : 'expected a machine thing id');
         working(liveThing(row.asset_id, time).thing);
         if (owns(actor, 'thing', input.thing) !== site) refuse(409, 'wrong_site');
         const seconds = Math.min(3600, Math.ceil((row.expires - time) / 1000));
@@ -254,7 +437,8 @@ export function makeMarket({ econ, stage }) {
         sameSite(actor, site);
         stage.chargePlanning(actor, site, time);
       }
-      if ((kind !== 'buy' && input.thing !== undefined) || (kind !== 'rent' && input.sols !== undefined)) refuse(400, 'bad_input');
+      if (kind !== 'buy' && input.thing !== undefined) badInput('thing', `not allowed when taking a ${kind} posting`);
+      if (kind !== 'rent' && input.sols !== undefined) badInput('sols', `only allowed when taking a rent listing (this posting is ${kind})`);
       if (buyPlot) stage.checkMarketWrite(site, time);
       if (kind === 'rent' || kind === 'loan') {
         requireDeadlines();
@@ -268,10 +452,10 @@ export function makeMarket({ econ, stage }) {
         }
         const { sols } = input;
         working(list[0].thing);
-        if (!whole(sols, 1) || sols > terms.max_sols) refuse(400, 'bad_input');
+        requireWhole(sols, 'sols', { min: 1, max: terms.max_sols });
         const due = time + Math.ceil(sols * SOL_MS);
         const J = terms.price_J_per_sol * sols + terms.deposit_J;
-        if (!whole(J)) refuse(400, 'bad_input');
+        if (!whole(J)) badInput('sols', 'rental total (price_J_per_sol * sols + deposit_J) exceeds safe integer range');
         canSpend(actor, site, time, J);
         store.hold(row.id, site, actor, J);
         const move = change(row, owner, actor, list, time);
@@ -282,7 +466,7 @@ export function makeMarket({ econ, stage }) {
       const buyer = kind === 'buy' ? owner : actor, seller = kind === 'buy' ? actor : owner;
       let sale = row;
       if (kind === 'buy') {
-        if (!thingId(input.thing)) refuse(400, 'bad_input');
+        requireThingId(input.thing, 'thing');
         sale = { ...row, asset_kind: 'thing', asset_id: input.thing };
       }
       const list = transferable(sale, seller, time);
@@ -369,7 +553,7 @@ export function makeMarket({ econ, stage }) {
   function close(caller, input, kinds) {
     return write(caller, (actor, time) => {
       fields(input, ['id', 'action']);
-      const row = store.get(recordId(input.id)) ?? refuse(404, 'not_found');
+      const row = store.get(requireRecordId(input.id, 'id')) ?? refuse(404, 'not_found');
       if (kinds && !kinds.includes(row.kind) && !(row.kind === 'grid_link' && kinds.includes(row.terms.order_kind))) refuse(404, 'not_found');
       const { owner_id: owner, taker_id: taker, site, terms, due } = row;
       if (econ.plotSites(actor).includes(site)) stage.chargePlanning(actor, site, time);
@@ -417,7 +601,8 @@ export function makeMarket({ econ, stage }) {
       },
       socket: (caller, input) => write(caller, (owner, time) => {
         fields(input, ['bank', 'price']);
-        if (!thingId(input.bank) || (input.price !== null && !whole(input.price))) refuse(400, 'bad_input');
+        requireThingId(input.bank, 'bank');
+        requireWhole(input.price, 'price', { min: 0, nullable: true });
         const site = owns(owner, 'thing', input.bank);
         const item = liveThing(input.bank, time);
         if (input.price !== null) working(item.thing);
@@ -429,13 +614,24 @@ export function makeMarket({ econ, stage }) {
     },
     viewSocket(row, time) {
       const { thing, state } = liveThing(row.bank, time);
-      return { ...row, name: thing.name, pos: state.pos };
+      return { ...row, name: thing.name, pos: state.pos, ...rentalDetails(row.bank) };
     },
     viewHolding(id, time) {
       const { thing, state } = liveThing(id, time);
       const { hopper_m3, reactor_W, solar_W } = performance(econ, thing) ?? {};
+      const generator = (reactor_W ?? 0) > 0 || (solar_W ?? 0) > 0;
+      // Only deployed placements without a hold actually generate in the sim (world-power.js).
+      const generates_reason = !generator ? null
+        : heldDesign(thing) ? 'held for invalid_design'
+          : thing.reason === 'books_error' ? 'held for books_error'
+            : thing.kind !== 'placement' ? 'only placements generate; machines do not generate'
+              : !thing.deployed ? 'not deployed; only deployed placements generate'
+                : null;
+      const generates = generator && generates_reason === null;
       return { id, kind: thing.kind, name: thing.name, design_id: thing.design_id, pos: state.pos,
-        deployed: thing.deployed, bank: bank({ thing }), generator: (reactor_W ?? 0) > 0 || (solar_W ?? 0) > 0,
+        deployed: thing.deployed, bank: bank({ thing }), generator, generates,
+        ...(generates_reason && { generates_reason }),
+        ...rentalDetails(id),
         ...((heldDesign(thing) || thing.reason === 'books_error') && { status: thing.status, reason: thing.reason }),
         ...(thing.frozen_bank && { frozen_bank: true }),
         ...(hopper_m3 > 0 && { hopper_m3 }),

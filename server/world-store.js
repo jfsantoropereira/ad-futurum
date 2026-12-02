@@ -244,20 +244,26 @@ export function makeWorldStore(db, sql) {
     },
     // Stores one event and returns its sequence number. The JSON written is
     // kept in `lastEvent` so the stream can send the same bytes.
-    event(site, time, view, id) {
+    event(site, time, view, id, internal) {
       const json = JSON.stringify(view), box = view.box ?? [null, null, null, null];
+      const internalJson = internal ? JSON.stringify(internal) : '{}';
       const seq = nextSeq;
       sql(`INSERT INTO site_events (seq, site, time, public_json, internal_json, thing_id, x0, z0, x1, z1)
-        VALUES (?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)`).run(seq, site, time, json, id ?? null, ...box);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(seq, site, time, json, internalJson, id ?? null, ...box);
       nextSeq = seq + 1;
       this.lastEvent = json;
       return seq;
     },
     // A thing's stored plan and the format it is in: 2 is packed, anything older is full segments.
     plan(seq, id) {
-      const event = JSON.parse(sql('SELECT public_json FROM site_events WHERE seq = ?').get(seq).public_json);
+      const stored = sql('SELECT public_json, internal_json FROM site_events WHERE seq = ?').get(seq);
+      const event = JSON.parse(stored.public_json);
       const row = event.things.find((thing) => thing.id === id) ?? event.things[0];
-      return { plan: row.plan, version: event.v ?? 1 };
+      const tags = stored.internal_json && stored.internal_json !== '{}' ? JSON.parse(stored.internal_json).tags?.[row.id] : null;
+      const plan = tags && Array.isArray(row.plan)
+        ? row.plan.map((s, i) => tags[i] !== undefined && s.power ? { ...s, power: { ...s.power, tag: tags[i] } } : s)
+        : row.plan;
+      return { plan, version: event.v ?? 1 };
     },
     // Drop a thing's old events, keeping its newest `cap`.
     rotate(site, id, cap, cutoff) {

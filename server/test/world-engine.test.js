@@ -815,7 +815,8 @@ test('an owned feed bin waits for a batch instead of transferring a trickle', as
   h.world.command(owner, giver.id, { ...order, seconds: 60 });
   await h.at();
   const wait = h.world.get(giver.id).thing.waiting;
-  assert.equal(wait.reason, 'receiver');
+  assert.equal(wait.reason, 'bin_full');
+  assert.equal(wait.room_m3, 0.001);
   assert.ok(Math.abs(wait.until - EPOCH - 20700) <= 1, 'wake when the feed has used 11.5 litres');
   await h.at(wait.until - 1);
   assert.ok(!readMeter(h.dir).some((row) => row.kind === 'transfer'));

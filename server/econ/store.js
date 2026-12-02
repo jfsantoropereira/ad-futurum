@@ -225,7 +225,23 @@ export function makeEconStore(db, sql) {
       return row;
     },
     ledgerHead: (site) => sql('SELECT seq FROM econ_ledger WHERE site = ? ORDER BY seq DESC LIMIT 1').get(site)?.seq ?? 0,
-    ledgerPage: (site, before, limit) => sql('SELECT * FROM econ_ledger WHERE site = ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(site, before, limit),
+    ledgerPage: (site, before, limit) => sql(`SELECT l.*, g.kind AS gift_kind, pf.name AS from_name, pt.name AS to_name
+      FROM econ_ledger l
+      LEFT JOIN econ_gifts g ON g.accepted_seq = l.seq
+      LEFT JOIN players pf ON pf.id = l.from_id
+      LEFT JOIN players pt ON pt.id = l.to_id
+      WHERE l.site = ? AND l.seq < ? ORDER BY l.seq DESC LIMIT ?`).all(site, before, limit).map(({ gift_kind, ...row }) => {
+      const ref_kind = row.ref === null || row.ref === undefined ? null
+        : row.kind === 'give' ? gift_kind ?? (row.ref.startsWith('plot-') ? 'plot' : 'thing')
+        : row.kind === 'trade' ? 'offer'
+        : row.kind === 'rent' ? 'rental'
+        : row.kind === 'rent_bank' ? (/^\d+$/.test(row.ref) && !sql('SELECT 1 FROM things WHERE id = ?').get(row.ref) ? 'rental' : 'thing')
+        : row.kind === 'loan' || row.kind === 'repay' || row.kind === 'default' ? 'loan'
+        : row.kind === 'delivery' ? 'order'
+        : row.kind === 'socket' || row.kind === 'bank_recovery' ? 'thing'
+        : null;
+      return { ...row, ref_kind };
+    }),
     giftsPage: (site, time, before, limit) => sql(`SELECT ${giftFields} FROM econ_gifts WHERE site = ? AND accepted_seq IS NULL
       AND expires_at > ? AND id < ? ORDER BY id DESC LIMIT ?`).all(site, time, before, limit),
     ownerGifts: (site, id, time) => sql(`SELECT ${giftFields} FROM econ_gifts WHERE site = ? AND (from_id = ? OR to_id = ?)

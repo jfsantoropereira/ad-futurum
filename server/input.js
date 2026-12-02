@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { computeDesign } from '../shared/design.js';
+import { computeDesign, LIMITS } from '../shared/design.js';
 
 export const BODY_LIMIT = 2 * 1024 * 1024;
 export const MANIFEST_MODES = ['bay', 'pallets'];
@@ -7,7 +7,11 @@ export const SITES = ['jezero', 'korolev'];
 export const VIEWS = ['iso', 'front', 'side', 'top', 'back'];
 export const MAX_PREVIEW_SIDE = 1600;
 export const PREVIEW_SIZES = [[320, 240], [640, 480], [960, 720]];
-export const DESIGN_BYTES = 32 * 1024;
+// Room for a design of LIMITS.max_parts explicit parts: 320 bytes a part (stock parts
+// take 80 to 210 as canonical JSON; full-precision numbers and a stowed pose take more),
+// and 4 KiB for the rest, in whole KiB.
+export const PART_BYTES = 320;
+export const DESIGN_BYTES = Math.ceil((LIMITS.max_parts * PART_BYTES + 4096) / 1024) * 1024;
 export const DESIGN_QUOTA = { count: 200, bytes: 4 * 1024 * 1024 };
 // An account's first day: enough to design in earnest, little enough that
 // accounts made by the hundred cannot each bring four megabytes with them.
@@ -17,7 +21,11 @@ export const DESIGN_NAME = { pattern: /^[\p{L}\p{N}][\p{L}\p{N}\p{M} .,:_'()+&#/
   rule: "letters, digits, spaces and . , : _ ' ( ) + & # / -, starting with a letter or digit" };
 // JSON-RPC messages one POST to /mcp may carry.
 export const MCP_BATCH = 8;
-export const DESIGN_BODY_LIMIT = 128 * 1024;
+// A request that carries designs (/api/designs, /mcp): one of the largest designs, sent
+// compact, with 64 KiB for what is around it (JSON-RPC, other messages of a batch). Read
+// before sign-in is checked, so it is kept to that: a batch of several of the largest
+// designs does not fit one request, and is sent as one request each.
+export const DESIGN_BODY_LIMIT = DESIGN_BYTES + 64 * 1024;
 
 export class ApiError extends Error {
   constructor(status, message, failures) {
@@ -25,6 +33,21 @@ export class ApiError extends Error {
     this.status = status;
     this.failures = failures;
   }
+}
+
+/**
+ * A refusal that says what it concerns. `field` is the path of the argument at fault
+ * (for example "action.pos" or "steps[2].to"), `reason` a short plain phrase, and `detail`
+ * a flat object of the numbers and ids behind it. All three reach the caller, over HTTP
+ * and over MCP alike.
+ */
+export function refusal(status, code, { field, reason, detail, retryAfter } = {}) {
+  const error = new ApiError(status, code);
+  if (field !== undefined) error.field = field;
+  if (reason !== undefined) error.reason = reason;
+  if (detail !== undefined) error.detail = detail;
+  if (retryAfter !== undefined) error.retryAfter = retryAfter;
+  return error;
 }
 
 export function requireValue(condition, message) {

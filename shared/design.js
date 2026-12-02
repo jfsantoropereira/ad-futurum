@@ -1104,3 +1104,14 @@ export function formatMass(kg) {
   if (kg >= 1) return `${kg.toPrecision(3)} kg`;
   return `${(kg * 1000).toPrecision(3)} g`;
 }
+
+/**
+ * What a design can do, as a list shows it to pick by: battery, solar, reactor
+ * power, hopper, drive and dig rate, from its computed stats. Zero where it has none.
+ */
+export function designCapabilities(stats) {
+  const perf = stats?.perf ?? {}, whole = (v) => Math.round(v ?? 0);
+  return { battery_Wh: whole(perf.battery_Wh), solar_W: whole(perf.solar_W), reactor_W: whole(perf.reactor_W),
+    hopper_m3: Math.round((perf.hopper_m3 ?? 0) * 100) / 100 || 0, drive_W: whole(perf.drive_W),
+    dig_m3_h: Math.round((perf.dig?.rate_m3_h ?? 0) * 10) / 10 };
+}

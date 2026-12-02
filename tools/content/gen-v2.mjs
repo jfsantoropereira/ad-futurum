@@ -366,7 +366,7 @@ notes['power-hub'] = 'Hub module: a +-10 kV DC switchboard and a 2.0 MW converte
   // conveyor lies flat on the grizzly and its legs fold under it.
   const c0 = [2.0, 0.9], c1 = [7.4, 3.3];
   designs['feed-bin'] = {
-    name: 'Feed bin', kind: 'machine', parts: [
+    name: 'Feed bin', kind: 'structure', parts: [
       { type: 'box', size: [4.4, 0.2, 3.2], pos: [0, 0.1, 0], material: ST, shell: 0.008, color: DARK },
       { type: 'hopper', size: [4.0, 1.4, 3.0], pos: [0, 0.9, 0], material: ST, shell: 0.008, color: GREY },
       { type: 'box', size: [4.0, 0.08, 0.08], pos: [0, 1.64, -1.2], material: ST, shell: 0.006, color: DARK, array: { count: [1, 1, 5], step: [0, 0, 0.6] } },

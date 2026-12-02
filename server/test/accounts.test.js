@@ -15,6 +15,9 @@ import { makeProviders, returnPath, withHashParam } from '../providers.js';
 import { openStore } from '../storage.js';
 import { fixture, PASSWORD } from './fixture.js';
 
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
+
 const box = (name, size = [1, 1, 1]) => ({ format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material: 'aluminum' }] });
 const post = (body, token) => ({ method: 'POST', body, token });
 const db = (f) => new DatabaseSync(path.join(f.dir, 'data', 'adf.db'));
@@ -258,7 +261,7 @@ test('agent keys are shown once, rotate and revoke, and cannot manage the accoun
   assert.ok(names.includes('manifest_add') && names.includes('ships_list'));
   assert.ok(!names.some((name) => /key|session|password|signin|signup|account|identity|auth/.test(name)));
   const ships = await client.callTool({ name: 'ships_list', arguments: {} });
-  assert.deepEqual(ships.structuredContent.ships.map(({ number, pieces }) => [number, pieces]), [[1, 1], [2, 0], [3, 0]]);
+  assert.deepEqual(data(ships).ships.map(({ number, pieces }) => [number, pieces]), [[1, 1], [2, 0], [3, 0]]);
 
   const rotated = await f.json(`/api/auth/keys/${created.key.id}/rotate`, post(undefined, session));
   assert.equal(rotated.key.id, created.key.id);
@@ -720,7 +723,7 @@ test('each ship has its own destination, manifest, version and events', async (t
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
   }));
-  const call = async (name, args) => (await client.callTool({ name, arguments: args })).structuredContent;
+  const call = async (name, args) => data(await client.callTool({ name, arguments: args }));
   assert.equal((await call('manifest_get', { ship: 2 })).version, (await f.json('/api/manifest?ship=2', { token })).version);
   assert.equal((await call('manifest_get', {})).ship.number, 1);
   assert.equal((await call('manifest_add', { design_id: design.id, count: 1, slot: 1, ship: 2 })).ship.number, 2);

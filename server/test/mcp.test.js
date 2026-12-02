@@ -8,6 +8,9 @@ import { computeDesign } from '../../shared/design.js';
 import { MCP_BATCH } from '../input.js';
 import { fixture, sample } from './fixture.js';
 
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
+
 const pngSignature = '89504e470d0a1a0a';
 const mcpHeaders = { Accept: 'application/json, text/event-stream' };
 const rpc = (method, params) => ({ jsonrpc: '2.0', id: 1, method, params });
@@ -26,8 +29,8 @@ test('the SDK uses the MCP link alone to act as the player until the key is revo
   const { tools } = await client.listTools();
   assert.ok(tools.some(({ name }) => name === 'design_save'));
   const mine = { name: 'design_list', arguments: { owner: 'me' } };
-  const { structuredContent } = await client.callTool(mine);
-  assert.deepEqual(structuredContent.designs.map(({ id, owner }) => ({ id, owner })), [{ id: design.id, owner: player }]);
+  const mineNow = data(await client.callTool(mine));
+  assert.deepEqual(mineNow.designs.map(({ id, owner }) => ({ id, owner })), [{ id: design.id, owner: player }]);
   assert.equal((await f.json('/api/world')).presence.agents, 1);
 
   assert.equal((await f.request(`/api/auth/keys/${key.id}`, { method: 'DELETE', token })).status, 204);
@@ -119,11 +122,11 @@ test('MCP link credentials stay out of stdout, stderr and responses', async (t) 
     return JSON.parse(body);
   };
   try {
-    const guide = await check(await f.request(route, post(toolCall('guide'))), 200);
+    const guide = await check(await f.request(route, post(toolCall('guide', { topic: 'limits' }))), 200);
     assert.match(guide.result.content[0].text, /connect with the player's MCP link/);
     const failed = await check(await f.request(route, post(toolCall('design_list', { owner: 'me' }))), 200);
     assert.equal(failed.result.isError, true);
-    assert.deepEqual(failed.result.structuredContent, { error: 'internal_error' });
+    assert.deepEqual(data(failed.result), { error: 'internal_error' });
     const badBody = await fetch(link, { method: 'POST', headers: { ...mcpHeaders, 'Content-Type': 'application/json' }, body: '{' });
     assert.deepEqual(await check(badBody, 400), { error: 'Invalid request' });
     const batch = Array.from({ length: MCP_BATCH + 1 }, (_, id) => ({ ...rpc('tools/list'), id }));
@@ -173,28 +176,31 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     assert.ok(!result.isError, result.content?.[0]?.text);
     return result;
   };
-  const guide = (await call('guide')).content[0].text;
+  const guide = (await call('guide', { topic: 'design' })).content[0].text + (await call('guide', { topic: 'cargo' })).content[0].text;
   assert.match(guide, /# Design format `adf\/0`/);
   assert.match(guide, /manifest_set_mode/);
   assert.match(guide, /three Starships.*ship 1, 2 or 3/);
   assert.match(guide, /bad_design_field and its path, for example parts\[0\]\.pos/);
   assert.match(guide, /earlier version counts toward your quota/);
-  assert.match(guide, /plot_full.*ship_landed/);
+  assert.match(guide, /plot_full.*ship_landed/s);
   const descriptions = new Map(tools.map(({ name, description }) => [name, description]));
   assert.match(descriptions.get('design_validate'), /empty machine on level loose soil/);
   assert.match(descriptions.get('design_get'), /fails current validation can still be read and deleted/);
   assert.match(descriptions.get('design_save'), /earlier version counts toward your quota/);
   assert.match(descriptions.get('manifest_add'), /invalid_design.*design_validate.*manifest_remove.*ship_landed/);
   assert.ok(guide.includes(sample.name));
-  assert.ok((await call('catalog')).structuredContent.materials.aluminum);
+  assert.ok(data(await call('catalog')).materials.aluminum);
   const validated = await call('design_validate', { design: sample });
-  assert.deepEqual(validated.structuredContent, JSON.parse(JSON.stringify(computeDesign(sample))));
+  const { can_ship, keep_out_m, ...validatedStats } = data(validated);
+  assert.equal(can_ship, true);
+  assert.ok(keep_out_m > 0);
+  assert.deepEqual(validatedStats, JSON.parse(JSON.stringify(computeDesign(sample))));
   const saved = await call('design_save', { design: sample });
-  const { id, stats, viewer_url } = saved.structuredContent;
+  const { id, stats, viewer_url } = data(saved);
   assert.match(id, /^[a-f0-9]{12}$/);
-  assert.deepEqual(stats, validated.structuredContent);
+  assert.deepEqual(stats, validatedStats);
   assert.equal(viewer_url, `https://colony.example/#/factory/${id}`);
-  assert.deepEqual(saved.structuredContent.preview_urls, {
+  assert.deepEqual(data(saved).preview_urls, {
     iso: `https://colony.example/api/designs/${id}/preview.png?view=iso`,
     side: `https://colony.example/api/designs/${id}/preview.png?view=side`,
   });
@@ -229,48 +235,56 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     assert.equal((await call('design_preview', { id, view: 'top', w: 390, h: 260 })).content[0].type, 'image');
   }
 
-  const active = (await call('design_list', { owner: 'me', limit: 1 })).structuredContent;
+  const active = data(await call('design_list', { owner: 'me', limit: 1 }));
   assert.equal(active.designs[0].id, id);
-  const fetched = (await call('design_get', { id })).structuredContent;
+  const fetched = data(await call('design_get', { id }));
   assert.deepEqual(fetched.design, sample);
   assert.deepEqual(fetched.owner, player);
-  assert.equal((await call('design_publish', { id })).structuredContent.published, true);
+  assert.equal(data(await call('design_publish', { id })).published, true);
 
-  const selected = (await call('site_choose', { site: 'korolev' })).structuredContent;
+  const selected = data(await call('site_choose', { site: 'korolev' }));
   assert.equal(selected.site, 'korolev');
-  const manifest = (await call('manifest_add', { design_id: id, qty: 1 })).structuredContent;
+  const manifest = data(await call('manifest_add', { design_id: id, qty: 1 }));
   assert.equal(manifest.fits, true);
   assert.equal(manifest.ship.site, 'korolev');
   assert.deepEqual(manifest.items.map(({ design_id, qty }) => [design_id, qty]), [[id, 1]]);
-  assert.equal(manifest.placements[0].tilt, 'none');
-  assert.deepEqual((await call('manifest_get')).structuredContent, manifest);
-  assert.deepEqual(await f.json('/api/manifest', { token }), manifest);
-  assert.equal((await call('world_status')).structuredContent.ships.korolev, 1);
-  assert.deepEqual((await call('manifest_remove', { design_id: id })).structuredContent.items, []);
+  // A load change answers what is aboard and the room left; where each piece sits is manifest_get's.
+  assert.deepEqual([manifest.placements, manifest.placements_count], [undefined, 1]);
+  const whole = data(await call('manifest_get'));
+  assert.equal(whole.placements[0].tilt, 'none');
+  const { placements, ship: bay, ...rest } = whole;
+  assert.deepEqual({ ...rest, ship: { number: bay.number, site: bay.site }, placements_count: placements.length }, manifest);
+  assert.deepEqual(await f.json('/api/manifest', { token }), whole);
+  assert.equal(data(await call('world_status')).ships.korolev, 1);
+  assert.deepEqual(data(await call('manifest_remove', { design_id: id })).items, []);
 
-  assert.equal((await call('manifest_set_mode', { mode: 'pallets' })).structuredContent.mode, 'pallets');
+  assert.equal(data(await call('manifest_set_mode', { mode: 'pallets' })).mode, 'pallets');
   await call('manifest_add', { design_id: id, qty: 1, slot: 5 });
-  const pallets = (await call('manifest_add', { design_id: id, qty: 2, slot: 'any' })).structuredContent;
+  await call('manifest_add', { design_id: id, qty: 2, slot: 'any' });
+  const pallets = data(await call('manifest_get'));
   assert.deepEqual(pallets.placements.map(({ slot }) => slot), [0, 5]);
   const rejected = await client.callTool({ name: 'manifest_add', arguments: { design_id: id, qty: 1000, slot: 5 } });
   assert.equal(rejected.isError, true);
-  assert.deepEqual(rejected.structuredContent, {
-    error: 'piece_limit', failures: [{ design_id: id, qty: 999, slot: 5, reason: 'piece_limit' }],
+  const { reason: why, ...refusal } = data(rejected);
+  assert.deepEqual(refusal, {
+    error: 'piece_limit', field: 'design_id', failures: [{ design_id: id, qty: 999, slot: 5, reason: 'piece_limit' }],
+    detail: { adding: 999, design_id: id, max_pieces: 240, pieces_aboard: 2 },
   });
-  assert.deepEqual((await call('manifest_remove', { design_id: id, slot: 0 })).structuredContent.items.map(({ slot }) => slot), [5]);
-  assert.deepEqual(await f.json('/api/manifest', { token }), (await call('manifest_get')).structuredContent);
+  assert.match(why, /240/);
+  assert.deepEqual(data(await call('manifest_remove', { design_id: id, slot: 0 })).items.map(({ slot }) => slot), [5]);
+  assert.deepEqual(await f.json('/api/manifest', { token }), data(await call('manifest_get')));
 
   // count is relative to what the ship holds when the call arrives
   const crate = { format: 'adf/0', name: 'MCP crate', parts: [{ type: 'box', material: 'aluminum', size: [0.4, 0.4, 0.4] }] };
   const { id: small } = await f.json('/api/designs', { method: 'POST', token, body: { design: crate } });
   await f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: small, qty: 4, slot: 5 } });
-  const added = (await call('manifest_add', { design_id: small, count: 2, slot: 5 })).structuredContent;
+  const added = data(await call('manifest_add', { design_id: small, count: 2, slot: 5 }));
   assert.deepEqual(added.items.filter((it) => it.design_id === small).map(({ slot, qty }) => [slot, qty]), [[5, 6]]);
-  assert.equal((await call('manifest_add', { design_id: small, slot: 5 })).structuredContent.items.find((it) => it.design_id === small).qty, 7);
-  const removed = (await call('manifest_remove', { design_id: small, count: 3, slot: 5 })).structuredContent;
+  assert.equal(data(await call('manifest_add', { design_id: small, slot: 5 })).items.find((it) => it.design_id === small).qty, 7);
+  const removed = data(await call('manifest_remove', { design_id: small, count: 3, slot: 5 }));
   assert.deepEqual(removed.items.filter((it) => it.design_id === small).map(({ slot, qty }) => [slot, qty]), [[5, 4]]);
   assert.equal(removed.version, added.version + 2);
   const both = await client.callTool({ name: 'manifest_add', arguments: { design_id: small, count: 1, qty: 1 } });
   assert.equal(both.isError, true);
-  assert.ok(!(await call('manifest_remove', { design_id: small, count: 100 })).structuredContent.items.some((it) => it.design_id === small));
+  assert.ok(!data(await call('manifest_remove', { design_id: small, count: 100 })).items.some((it) => it.design_id === small));
 });

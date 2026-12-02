@@ -5,6 +5,7 @@ import { GRID } from '../grid-config.js';
 import { ECON } from '../../shared/constants.js';
 import { performance as designPerformance } from './assets.js';
 import { bankCredit, cashRate, linkInvoice, powerInvoice, closeOrder, energyDone, energyHold, energyInvoice, energyProgress, remainingEnergy, remainingGiven, MAX_POWER_J, orderExpiry } from './delivery.js';
+import { refusal } from '../input.js';
 import { refuse } from './writes.js';
 
 const whole = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -12,6 +13,19 @@ const in_mJ = (J) => whole(J) && J > 0 && whole(J * 1000);
 const nextSol = (time) => solStart(marsTime(time).sol + 1);
 const flowKey = ({ thing_id, kind }) => thing_id + '|' + kind;
 const price = (mJ, terms) => quotePrice(mJ, terms.price_mJ_per_J);
+// State both sides of a link's limit and its transfer efficiency so a caller
+// can read what leaves the source and what arrives without inferring from order kind.
+function linkQuantities(limit_mJ, buy, targetKind) {
+  const transfer_efficiency = targetKind === 'bank' ? ECON.transfer_efficiency : 1;
+  const limit_sent_mJ = buy ? Math.ceil(limit_mJ / transfer_efficiency) : limit_mJ;
+  const limit_received_mJ = buy ? limit_mJ : Math.floor(limit_mJ * transfer_efficiency);
+  return {
+    limit_side: buy ? 'received' : 'sent',
+    limit_sent_J: joules(limit_sent_mJ),
+    limit_received_J: joules(limit_received_mJ),
+    transfer_efficiency,
+  };
+}
 
 // Two banks with three counterparties each, plus a fabricator and a pull.
 export const GRID_LINKS_PER_SHIP = 8;
@@ -152,7 +166,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
     if (!money(price(limit_mJ, terms)) || !limit_mJ) refuse(400, 'bad_input');
     if (!buy && (hold_J || !credit)) wallet.canSpend(buyer, site, time, hold_J);
     const child = { order_kind: kind, price_mJ_per_J: terms.price_mJ_per_J,
-      link: { source, into, seller, buyer, limit_mJ, sent_mJ: 0, received_mJ: 0,
+      link: { source, into, seller, buyer, limit_mJ, ...linkQuantities(limit_mJ, buy, target.kind), sent_mJ: 0, received_mJ: 0,
         ...(!buy && { hold_J, ...(credit && { credit_mJ_per_J: credit }) }) } };
     enroll(site, child.link, time);
     const posted = store.post(site, 'grid_link', owner, time, row.expires, null, null, child, row.id);
@@ -161,26 +175,74 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
     return active;
   }
 
+  // What can already be seen to make the next round move nothing, which closes a
+  // redemption. Warnings, not refusals: a build or a free port can come before the round.
+  function redeemWarnings(site, source, into, bank, target, time) {
+    const warnings = [], fab = target.kind === 'fabricator';
+    const detail = { into, into_kind: target.kind, into_W: target.watts, into_room_J: joules(Math.max(0, target.room_mJ)) };
+    if (target.room_mJ <= 0) {
+      warnings.push({ code: fab ? 'into_not_building' : 'into_full', field: 'into',
+        reason: (fab ? 'this fabricator has no build that needs energy' : 'this bank is full') +
+          '; a redemption closes when a round moves nothing', detail });
+    } else if (fab) {
+      // Whether the owner's own supply will fill the port for the whole next round cannot be told
+      // from here (one second of the build's draw says too little either way). So this is a note of
+      // the rule whenever a build is running, not a forecast: the closing record says what happened.
+      warnings.push({ code: 'into_port_shared', field: 'into',
+        reason: 'a fabricator takes grid power only for what its owner\'s own banks and generators leave free;' +
+          ' if they run it at full power the round moves nothing and the redemption closes (site_books grid_links_closed says why)', detail });
+    }
+    if (bank.free_mJ <= 0) warnings.push({ code: 'source_empty', field: 'source',
+      reason: 'the debtor\'s bank has no energy free to send; a redemption closes when a round moves nothing',
+      detail: { source, source_free_J: 0 } });
+    return warnings;
+  }
+
   function redeem(actor, input, time) {
     enabled();
     const { site, source, into, J } = input;
     if (!thingId(source) || !thingId(into) || !in_mJ(J) || !site) refuse(400, 'bad_input');
     const bank = stage.gridEndpoint(site, source, time);
     if (bank?.kind !== 'bank' || bank.owner === actor) refuse(409, 'not_a_bank');
-    endpoint(site, into, actor, time);
+    const target = endpoint(site, into, actor, time);
     sameSite(actor, site);
-    const owed = Math.min(econ.title(site, actor), -econ.title(site, bank.owner));
-    if (owed <= 0) refuse(409, 'nothing_owed');
+    const callerTitle = econ.title(site, actor);
+    const debtorTitle = econ.title(site, bank.owner);
+    const owed = Math.min(callerTitle, -debtorTitle);
+    if (owed <= 0) {
+      const debtorName = econ.player?.(bank.owner)?.name;
+      const why = callerTitle <= 0 && debtorTitle >= 0
+        ? 'your net site title is not positive and this bank owner has no net site debt'
+        : callerTitle <= 0
+          ? 'your net site title is not positive'
+          : 'this bank owner has no net site debt';
+      throw refusal(409, 'nothing_owed', {
+        reason: `title is netted across the whole site; ${why}`,
+        detail: {
+          site,
+          source,
+          debtor_id: bank.owner,
+          ...(debtorName && { debtor_name: debtorName }),
+          caller_title_J: callerTitle,
+          debtor_title_J: debtorTitle,
+          owed_J: 0,
+          requested_J: J,
+        },
+      });
+    }
     if (J < Math.min(1_000_000, owed)) refuse(400, 'redemption_too_small');
     const existing = store.redemption(site, actor, source);
     if (existing && existing.terms.link.into !== into) refuse(409, 'redemption_active');
     stage.chargePlanning(actor, site, time);
+    const warnings = redeemWarnings(site, source, into, bank, target, time);
+    const answer = (row) => warnings.length ? { ...row, warnings } : row;
     if (existing) {
       const { id, terms } = existing;
       const limit_mJ = Math.min(MAX_POWER_J * 1000, terms.link.sent_mJ + millis(owed), terms.link.limit_mJ + J * 1000);
-      if (limit_mJ <= terms.link.limit_mJ) return existing;
-      store.setTerms(id, { ...terms, ordered_J: joules(limit_mJ), link: { ...terms.link, limit_mJ } });
-      return store.get(id);
+      if (limit_mJ <= terms.link.limit_mJ) return answer(existing);
+      store.setTerms(id, { ...terms, ordered_J: joules(limit_mJ),
+        link: { ...terms.link, limit_mJ, ...linkQuantities(limit_mJ, false, target.kind) } });
+      return answer(store.get(id));
     }
     if (store.linkCount(actor, site) >= linkLimit(store, actor, site)) {
       refuse(409, 'offer_limit', [{ hint: 'Free a link slot first.' }]);
@@ -188,11 +250,11 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
     const expires = time + Math.ceil(7 * SOL_MS);
     const limit_mJ = Math.min(MAX_POWER_J * 1000, J * 1000, millis(owed));
     const terms = { ordered_J: joules(limit_mJ), price_mJ_per_J: 1000, delivered_mJ: 0,
-      link: { source, into, seller: bank.owner, buyer: actor, limit_mJ, sent_mJ: 0 } };
+      link: { source, into, seller: bank.owner, buyer: actor, limit_mJ,
+        ...linkQuantities(limit_mJ, false, target.kind), sent_mJ: 0, received_mJ: 0 } };
     enroll(site, terms.link, time);
     const row = store.post(site, 'grid_redeem', actor, time, expires, null, null, terms);
-    const active = store.activate(row.id, bank.owner, time, null, terms);
-    return active;
+    return answer(store.activate(row.id, bank.owner, time, null, terms));
   }
 
   function settleLink(site, sample, round, row, used, occupancy, stopped, cache, scheduled) {
@@ -231,6 +293,10 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
       const target = stage.gridEndpoint(site, into, time, settling);
       const bank = generated ? null : stage.gridEndpoint(site, source, time, settling);
       if (target?.owner !== buyer || buy && terms.credit_mJ_per_J !== undefined && target.kind !== 'bank' || !generated && (bank?.kind !== 'bank' || bank.owner !== seller)) {
+        // A redemption the grid closes by its rules says why, as it leaves book "orders".
+        if (par) store.closeGridLink(site, id, time, { code: 'endpoint_gone',
+          reason: 'the source is no longer a bank of the debtor, or into no longer a bank or fabricator of yours on the grid',
+          detail: { order_kind: kind, source, into, sent_J: joules(sent_mJ) } });
         store.close(id);
         return;
       }
@@ -258,7 +324,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
         const unbooked = rawLeft === Infinity ? rawLeft : rawLeft - stage.gridEnergyReserved(site, into, orderId, 'given');
         max = Math.floor(Math.min(port, room, Math.ceil(wanted / k), unbooked));
       }
-      let chunks;
+      let chunks, sourceWhy;
       if (generated) {
         chunks = round.surplus[seller];
         const available = (chunk) => !link.surplus_base || from === sample.time ? chunk.mJ
@@ -275,11 +341,27 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
           const pending = pendingFunds(), claimant = wallet.funds(site, buyer, time, { energy: accountEnergy(buyer), pending, checkGrants: true });
           budget = Math.min(-funds.title_J, claimant.title_J, claimant.spendable_J);
           if (budget <= 0) {
+            // Title on both sides and nothing to spend means spendable balance is exhausted
+            // (by open posting holds, active socket/power legs, or unsettled deposits).
+            const exhausted = funds.title_J < 0 && claimant.title_J > 0;
+            const postingHeld_mJ = exhausted ? store.held_mJ(site, buyer) : 0;
+            const byPostings = exhausted && postingHeld_mJ > 0 && millis(claimant.spendable_J) + postingHeld_mJ > 0;
+            store.closeGridLink(site, id, time, {
+              code: !exhausted ? 'nothing_owed' : byPostings ? 'funds_held' : 'spendable_exhausted',
+              reason: !exhausted ? 'title is netted across the whole site; the debtor no longer owes you on balance'
+                : byPostings ? 'you are owed, but your spendable balance is exhausted by open posting holds: close a posting to free it'
+                  : 'you are owed, but your spendable balance is exhausted by active holds or in-flight power reservations',
+              detail: { order_kind: kind, source, into, sent_J: joules(sent_mJ), caller_title_J: claimant.title_J,
+                debtor_title_J: funds.title_J, caller_spendable_J: claimant.spendable_J,
+                ...(exhausted && { caller_held_J: claimant.held_J, caller_posting_held_J: joules(postingHeld_mJ) }) } });
             store.close(id);
             return;
           }
         }
         sourceReady = Math.min(bank.free_mJ, port, millis(budget)) > 0;
+        if (par && !sourceReady) sourceWhy = bank.free_mJ <= 0 ? ['source_empty', 'the debtor\'s bank had no energy free to send']
+          : port <= 0 ? ['source_port_busy', 'the debtor\'s bank port was in use for the whole round']
+          : ['nothing_owed', 'the title still owed rounds to less than 1 mJ'];
         max = Math.min(max, bank.free_mJ, port, millis(budget));
       }
       const received = Math.floor(max * k);
@@ -321,7 +403,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
         }
         econ.bookGrid(id, parent_id, { kind: 'grid', site, time, sol, from, order_id: orderId, bank: into, bank_owner: buyer,
           ...(parent_id && { link_id: id }), giver_owner: seller, source, into_kind: target.kind, par, order_kind: kind, price_mJ_per_J: terms.price_mJ_per_J,
-          priced_from_mJ: before, rounding: 'floor', given_mJ: max, delivered_mJ: received,
+          priced_from_mJ: before, rounding: 'floor', given_mJ: max, delivered_mJ: received, transfer_efficiency: k,
           ...(buy && { ordered_J: terms.ordered_J, order_progress: energyProgress(payment) }),
           ...(pricing.credit_mJ_per_J !== undefined && { credit_mJ_per_J: pricing.credit_mJ_per_J }),
           ...(!buy && !par && { hold_J: pricing.J }), price_J: J });
@@ -352,7 +434,21 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
         }
       } else {
         econ.flushGridDue(id, time, !targetReady || !sourceReady);
-        if (par && scheduled) return stop();
+        if (par && scheduled) {
+          // A redemption closes when a scheduled round moves nothing; say why.
+          const fab = target.kind === 'fabricator';
+          const [code, reason] = !targetReady ? (room <= 0
+            ? [fab ? 'into_not_building' : 'into_full', fab ? 'the fabricator had no build that needed energy' : 'the receiving bank was full']
+            : ['into_port_busy', fab
+              ? 'the fabricator\'s port was in use for the whole round: its owner\'s own banks and generators feed its build first'
+              : 'the receiving bank\'s port was in use for the whole round'])
+            : sourceWhy ?? ['rounds_to_nothing', 'what is left to send rounds to nothing at the receiving end'];
+          store.closeGridLink(site, id, time, { code, reason: reason + '; a redemption closes when a round moves nothing', detail: {
+            order_kind: kind, source, into, into_kind: target.kind, into_W: target.watts, into_free_J: joules(Math.max(0, port)),
+            into_room_J: joules(Math.max(0, target.room_mJ)), source_free_J: joules(Math.max(0, bank.free_mJ)),
+            sent_J: joules(sent_mJ), limit_sent_J: joules(link.limit_mJ) } });
+          return stop();
+        }
         if (!scheduled) {
           link.through = end;
           if (generated) link.surplus_base = Object.fromEntries((round.surplus[seller] ?? []).map(({ id, net }) => [id, net]));

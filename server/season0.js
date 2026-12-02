@@ -6,6 +6,7 @@ import { MATERIALS } from '../shared/materials.js';
 import { BODY_LIMIT, designContent, makeDesign, requireValue, SITES } from './input.js';
 // (a layout's program may use the world's own actions, such as a digger's escape)
 import { validateWorldProgram as validateProgram } from './world-program.js';
+import { plotRoom } from './landing.js';
 
 const fileName = /^[\w.-]+\.json$/i;
 const layoutKey = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -60,6 +61,10 @@ function loadLinks(raw, placements) {
   });
 }
 
+// One way only: a content file rolled back must not move every ship back again.
+const machineToStructure = (a, b) => (a?.kind ?? 'machine') === 'machine' && b?.kind === 'structure' &&
+  designContent({ ...a, kind: null }).json === designContent({ ...b, kind: null }).json;
+
 export const publicReactorId = (site, number) => `public-${site}-reactor-${number}`;
 
 export function seedSeason0(store, dir) {
@@ -85,6 +90,7 @@ export function seedSeason0(store, dir) {
     }
   };
 
+  const retyped = [];
   for (const file of files.filter((name) => !name.startsWith('site-'))) {
     seedFile(file, (design) => {
       const content = designContent(design);
@@ -93,7 +99,24 @@ export function seedSeason0(store, dir) {
         ? { ...content, name: design.name }
         : makeDesign(design, content);
       store.transaction(() => store.seedDesign(file, founder.id, data));
+      // A machine corrected only into a structure (the Feed bin, so that it can be a
+      // delivery bin) is the same object typed right: moved to after every design is in.
+      if (existing && existing.id !== content.id && machineToStructure(JSON.parse(existing.json), design)) {
+        retyped.push({ file, from: existing.id, to: content.id });
+      }
     });
+  }
+
+  // Ships that carry the old one carry the corrected one from now on, while the window is
+  // open and only where the hold still fits its landing plot: a structure's keep-out is
+  // larger than a machine's. One line for each ship left as it was.
+  for (const { file, from, to } of retyped) {
+    if (!store.retypeCargo) continue;
+    const result = store.transaction(() => store.retypeCargo(from, to, (cargo) => plotRoom(store, cargo)?.fits ?? true));
+    if (result.closed) console.warn(`season0: ${file}: the window has closed; ships carrying ${from} keep it`);
+    for (const { ship_id, account, number } of result.kept) {
+      console.warn(`season0: ${file}: ship ${number} of ${account} (${ship_id}) keeps ${from}: with ${to} its hold would not fit its landing plot`);
+    }
   }
 
   for (const site of SITES) {

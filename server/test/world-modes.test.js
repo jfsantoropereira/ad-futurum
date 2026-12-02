@@ -56,10 +56,14 @@ test('the guide tells each mode only what that mode offers', async () => {
   }
   for (const name of [...ORDERS, ...READS]) assert.ok(open.includes(name), 'the open guide documents ' + name);
   for (const name of READS) assert.ok(founder.includes(name), 'the founder guide documents ' + name);
-  assert.ok(founder.includes('founder_only') && founder.includes('region_required'));
-  // Both describe the wire the client draws from.
-  for (const part of ['## Ground', '## Rows and events', '## Terrain provider', 'plan_seq', '`paved`', '`grade`', '`sinter`']) {
+  assert.ok(founder.includes('founder_only'));
+  // Both describe what a reader sees in rows and on the ground.
+  for (const part of ['## Ground', '## Rows and events', 'plan_seq', '`paved`', '`grade`', '`sinter`']) {
     assert.ok(founder.includes(part) && open.includes(part), 'both guides have ' + part);
+  }
+  // The lead's part (routes, streams, storage, files) is shown to no agent.
+  for (const part of ['## Terrain provider', '/api/', 'Last-Event-ID', 'SQLite', 'shared/', 'ADF_WORLD']) {
+    assert.ok(text.includes(part) && !founder.includes(part) && !open.includes(part), 'no guide shows ' + part);
   }
 });
 
@@ -131,7 +135,8 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
   assert.ok(Array.isArray((await server.json('/api/sites/jezero/land?x=0&z=0&radius_m=500')).parcels));
   // A stream needs a region, of a size a camera can see.
   assert.deepEqual(await server.json('/api/sites/jezero/events?since=0', {}, 400), { error: 'region_required' });
-  assert.deepEqual(await server.json('/api/sites/jezero/events?since=0&x=0&z=0&radius_m=2000', {}, 400), { error: 'bad_input' });
+  assert.deepEqual(await server.json('/api/sites/jezero/events?since=0&x=0&z=0&radius_m=2000', {}, 400),
+    { error: 'bad_input', field: 'radius_m', reason: 'expected a number from 1 to 1024 m', detail: { min: 1, max: 1024 } });
   const stream = await fetch(server.url() + '/api/sites/jezero/events?since=' + snapshot.seq + '&epoch=' + snapshot.epoch + '&x=0&z=0&radius_m=256', { signal: AbortSignal.timeout(4000) });
   assert.equal(stream.status, 200);
   assert.ok(new TextDecoder().decode((await stream.body.getReader().read()).value).includes('event: clock'));
@@ -156,7 +161,7 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
   t.after(() => Promise.all([signedIn.client.close(), anonymous.client.close()]));
   for (const name of READS) assert.ok(signedIn.names.includes(name), name);
   for (const name of ORDERS) assert.ok(!signedIn.names.includes(name) && !anonymous.names.includes(name), name + ' is not offered');
-  const said = signedIn.client.getInstructions() + (await signedIn.call('guide')).text + signedIn.tools.map((tool) => tool.description).join(' ');
+  const said = signedIn.client.getInstructions() + (await signedIn.call('guide', { topic: 'all' })).text + signedIn.tools.map((tool) => tool.description).join(' ');
   for (const name of ORDERS) assert.ok(!said.includes(name), 'nothing shown to an agent names ' + name);
   assert.ok(said.includes('FOUNDER') && said.includes('founder_only'));
   for (const name of ORDERS) {
@@ -166,7 +171,7 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
   const seen = JSON.parse((await signedIn.call('site_things', { site: 'jezero', pos: [0, 0], radius_m: 64 })).text);
   assert.ok(Array.isArray(seen.things));
   assert.equal(JSON.parse((await signedIn.call('machine_get', { id: thing.id })).text).thing.id, thing.id);
-  assert.deepEqual(JSON.parse((await signedIn.call('land_get', {})).text), { error: 'bad_input' }, 'there are no parcels of one’s own to list');
+  assert.equal((await signedIn.call('land_get', {})).text, 'bad_input: site: required', 'there are no parcels of one’s own to list');
 
   // None of that changed the world or made the scheduler plan anything.
   const after = await status();
@@ -184,7 +189,8 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
   assert.equal(listed.mode, 'founder');
   assert.ok(Array.isArray(listed.machines));
   assert.deepEqual(await server.json('/api/admin/world/machines/no-such-machine/program', { method: 'PUT', headers: admin, body: { steps: [{ kind: 'wait', seconds: 5 }] } }, 404), { error: 'not_found' });
-  assert.deepEqual(await server.json(`/api/admin/world/machines/${thing.id}/program`, { method: 'PUT', headers: admin, body: { steps: [{ kind: 'fly' }] } }, 400), { error: 'bad_program' });
+  const refusedProgram = await server.json(`/api/admin/world/machines/${thing.id}/program`, { method: 'PUT', headers: admin, body: { steps: [{ kind: 'fly' }] } }, 400);
+  assert.deepEqual([refusedProgram.error, refusedProgram.field], ['bad_program', 'steps[0].kind']);
 });
 
 test('founder mode: streams are counted against the read limit and capped per address group with their own codes', { timeout: 60000 }, async (t) => {
@@ -231,7 +237,8 @@ test('open mode: the tools that give orders are offered, and the limit on reads 
   assert.deepEqual(tools.filter((tool) => tool.annotations.readOnlyHint === false).map((tool) => tool.name).sort(), [...MCP_WRITES].filter((name) => !name.startsWith('claim_')).sort());
   for (const name of ['claim_register', 'claim_release']) assert.ok(!names.includes(name));
   assert.deepEqual(await server.json('/api/sites/jezero/events?since=0', {}, 400), { error: 'region_required' });
-  assert.deepEqual(await server.json('/api/sites/jezero/events?since=0&x=0&z=0&radius_m=1025', {}, 400), { error: 'bad_input' });
+  assert.deepEqual(await server.json('/api/sites/jezero/events?since=0&x=0&z=0&radius_m=1025', {}, 400),
+    { error: 'bad_input', field: 'radius_m', reason: 'expected a number from 1 to 1024 m', detail: { min: 1, max: 1024 } });
   const stream = await fetch(server.url() + '/api/sites/jezero/events?since=0&x=0&z=0&radius_m=1024', { signal: AbortSignal.timeout(3000) });
   assert.equal(stream.status, 200);
   await stream.body.cancel().catch(() => {});

@@ -12,7 +12,9 @@ performance are computed from physics. V0 prototype.
     npm test
 
 Environment: `PORT` (4310), `DATA_DIR` (./data), `PUBLIC_URL` (used in the MCP
-command shown to players), `WINDOW_DAYS` (7).
+link shown to players), `WINDOW_DAYS` (7; live uses 14), `ADF_WORLD` (`off`,
+`founder` or `open`; `founder` when unset) and `ADF_LANDING` (`on` lands
+loaded ships when the window closes). `docs/API.md` lists the rest.
 
 ## Connect an agent
 Create a callsign and password. The screen that follows ends with one link:
@@ -28,11 +30,15 @@ design format.
 - `DESIGN.md`: what the game is meant to become.
 - `AGENTS.md`: how the code is organised and the rules for look and interface.
 - `docs/DESIGN_FORMAT.md`: the design format. `docs/API.md`: HTTP and MCP.
+  `docs/WORLD.md`: machines on Mars. `docs/ECONOMY.md` and `MARKET.md`: the economy.
 - `shared/`: physics and pricing. `server/`: API, MCP, storage.
 - `client/`: the game. `content/season0/`: the founder's base, as designs.
 
 ## Status
-Prototype. The economy, renting and player ships landing are not built yet.
+Prototype, live at adfuturum.space with the economy release: players' ships
+land on Mars when the launch window closes, players command their own
+machines, and energy is traded on a market (sales, rentals, loans, soil and
+power orders, paid charging).
 Sign-in is a callsign and a password; there is no password recovery.
 
 ## Licence

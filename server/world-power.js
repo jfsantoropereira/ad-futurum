@@ -648,41 +648,67 @@ export function paidDepositUntil(site, source, time) {
   return end;
 }
 
+// A generator whose owner has banks at the site puts all it makes into them
+// (site.generation): a machine charging at the generator itself is given none.
+function generatorDetail(site, source, spec) {
+  if (isBank(source, spec)) return {};
+  const banks = [...site.power.get(source.owner.id)?.banks.keys() ?? []].sort();
+  if (!banks.length) return {};
+  return { why: 'this generator\'s output goes into its owner\'s banks at this site, not to a machine charging at it; charge from one of those banks',
+    generator_W: Math.round((spec.reactor_W ?? 0) + (spec.solar_W ?? 0)), banks };
+}
+
 export function* charge(site, thing, model, step, t, drive, segment, approach) {
   const { state } = thing, giving = step.kind === 'discharge';
   const source = site.things.get(giving ? step.to : step.source), sourceModel = source && site.model(source.design_id);
   const open = source?.owner.name === PUBLIC.name;
   let quote;
   if (giving) {
-    if (!source || !isBank(source, sourceModel) || open ||
-      source.owner.id === site.founder || thing.kind !== 'machine' || !(model.charge_W > 0)) return { stop: 'no_receiver' };
+    const none = (why, more) => ({ stop: 'no_receiver', detail: { to: step.to, why, ...more } });
+    if (!source) return none('no such thing at this site');
+    if (!isBank(source, sourceModel)) return none('only a deployed battery bank takes a discharge, and this is not one or is held');
+    if (open || source.owner.id === site.founder) return none(`${source.owner.name}'s banks take no discharge`);
+    if (thing.kind !== 'machine' || !(model.charge_W > 0)) return none('only a machine with a charger discharges');
     if (source.owner.id !== thing.owner.id) {
       const order = step.order ?? thing.work?.energy_order_id;
       quote = site.energyDelivery?.(thing.owner.id, source, t, order);
-      if (!quote || order !== undefined && order !== quote.tag.id) return { stop: 'no_receiver' };
+      if (!quote || order !== undefined && order !== quote.tag.id) {
+        return none(order !== undefined ? 'the energy order is gone (filled, cancelled or expired)' : 'another owner\'s bank takes a discharge only for an open energy buy order', { ...(order !== undefined && { order }) });
+      }
       thing.work = { ...thing.work, energy_order_id: quote.tag.id };
       readPower(site);
       if (dischargeRoom(site, source, sourceModel, t) < 1) return { stop: 'full' };
-    } else if (step.order !== undefined || thing.work?.energy_order_id !== undefined) return { stop: 'no_receiver' };
+    } else if (step.order !== undefined || thing.work?.energy_order_id !== undefined) {
+      return none('an order is for another owner\'s bank; this one is yours', { order: step.order ?? thing.work.energy_order_id });
+    }
   } else {
-    if (!source || source.id === thing.id || !source.deployed ||
-      !(isBank(source, sourceModel) || isGenerator(source, sourceModel)) || !(model.charge_W > 0)) return { stop: 'no_charge' };
+    // Why a charge cannot start, for the stop's detail.
+    const none = (why, more) => ({ stop: 'no_charge', detail: { source: step.source, why, ...more } });
+    if (!source || source.id === thing.id) return none('no such source at this site');
+    if (!source.deployed) return none('the source is not deployed');
+    if (!(isBank(source, sourceModel) || isGenerator(source, sourceModel))) return none('the source is neither a bank nor a generator, or is held');
+    if (!(model.charge_W > 0)) return none('this machine has no charger', { charge_W: 0 });
     if (open) {
-      if (thing.kind !== 'machine') return { stop: 'no_charge' };
+      if (thing.kind !== 'machine') return none('public reactors charge machines only');
     } else if (source.owner.id !== thing.owner.id) {
-      if (thing.kind !== 'machine' || !isBank(source, sourceModel)) return { stop: 'no_charge' };
+      if (thing.kind !== 'machine' || !isBank(source, sourceModel)) return none('another owner sells charge from a bank only, to machines, through a socket');
       quote = site.socket(thing.owner.id, source, t);
-      if (!(quote?.budget_J > 0)) return { stop: 'no_charge' };
+      if (!(quote?.budget_J > 0)) return none(quote ? 'your balance covers no charge at its socket price' : 'its owner offers no socket on it', { owner: source.owner.name });
     }
   }
   const aux = idleDemand(thing, model);
   const target = model.battery_Wh * (giving ? Math.max(step.to_fraction ?? 0, SLEEP_FRACTION) : step.to_fraction ?? 1);
   const asked = !giving && thing.wait?.source === source.id && thing.wait.target !== undefined;
-  if ((giving ? state.battery_Wh - target : target - state.battery_Wh) <= slack(aux, giving || asked ? 1 : STEADY_ROUNDS)) return { advance: true };
+  if ((giving ? state.battery_Wh - target : target - state.battery_Wh) <= slack(aux, giving || asked ? 1 : STEADY_ROUNDS)) {
+    if (giving && !thing.work?.given) noDelivery(thing, model, target);
+    return { advance: true };
+  }
   // A public reactor is shared between owners whose machines can take a kilowatt of it:
   // one that cannot is as full as it gets there.
   if (open && Math.min(model.charge_W, demandWatts(state.battery_Wh, target, aux, ROUND_MS)) < PUBLIC.floor_W) {
-    return model.charge_W < PUBLIC.floor_W ? { stop: 'no_charge' } : { advance: true };
+    // A public reactor serves only machines that draw at least its floor: the rule, with both numbers.
+    return model.charge_W < PUBLIC.floor_W ? { stop: 'no_charge', detail: { source: source.id, why: 'public reactors serve machines that charge at floor_W or more',
+      charge_W: model.charge_W, floor_W: PUBLIC.floor_W } } : { advance: true };
   }
   if (source.program) return { wait: 'charger_busy' };
 
@@ -735,9 +761,13 @@ export function* charge(site, thing, model, step, t, drive, segment, approach) {
   // their reservations up past what the source has. Storage others own stays.
   const sent = Math.floor(Math.min(watts * duration, limit));
   if (!(sent > 0)) {
-    return { wait: !round.apportioned.has(thing.id) ? 'charger_queue'
-      : site.generation(source, true).solar ? 'solar_night' : 'charger_empty',
-      ...(!round.apportioned.has(thing.id) && { until: Math.max(round.end, nextRound(t)) }), source: source.id, target };
+    const reason = !round.apportioned.has(thing.id) ? 'charger_queue' : site.generation(source, true).solar ? 'solar_night' : 'charger_empty';
+    // An empty charger says what the source holds and what of it this machine may have.
+    const detail = reason === 'charger_empty' && { source: source.id, stored_J: Math.floor(energyAt(site, source, t) * 3600),
+      spare_J: Number.isFinite(limit) ? Math.floor(limit / 1000) : null, granted_W: Math.round(grant),
+      ...(quote && { socket_budget_J: quote.budget_J }), ...generatorDetail(site, source, sourceModel) };
+    return { wait: reason, ...(!round.apportioned.has(thing.id) && { until: Math.max(round.end, nextRound(t)) }), source: source.id, target,
+      ...(detail && { detail }) };
   }
   const carry = thing.chargeCarry;
   const prefix = carry?.source === source.id && carry.time === t ? carry.sent_mJ : 0;
@@ -753,6 +783,14 @@ export function* charge(site, thing, model, step, t, drive, segment, approach) {
     current.end.battery_Wh = chargeFlow(current, current.t1).battery;
   }
   return { current, boundary: true };
+}
+
+// A delivery step that ends having given nothing says so: the battery was
+// already at or below the level the step leaves in it.
+function noDelivery(thing, model, target) {
+  const fraction = (Wh) => Math.round(Wh / model.battery_Wh * 1000) / 1000;
+  thing.outcome = { step: 'discharge', moved_J: 0, why: 'at_or_below_to_fraction',
+    battery_fraction: fraction(thing.state.battery_Wh), to_fraction: fraction(target) };
 }
 
 export function dischargeRoom(site, bank, bankModel, t) {
@@ -785,7 +823,12 @@ function discharge(site, thing, model, bank, bankModel, target, t, aux, segment,
   // (a watt for a millisecond is a millijoule)
   const duration = Math.max(1, Math.ceil(Math.min(spare / (watts + idle), most / watts, quote ? quote.expires - t : Infinity)));
   const given = Math.min(most, Math.floor(watts * duration), Math.floor(spare - idle * duration));
-  if (given < 1) return { advance: true };
+  if (given < 1) {
+    if (!thing.work?.given) noDelivery(thing, model, target);
+    return { advance: true };
+  }
+  thing.work = { ...thing.work, given: true };
+  thing.outcome = undefined;
   const power = { source: bank.id, generation_Wh: 0, storage_Wh: 0, discharge_Wh: given / MJ_PER_WH, kept: efficiency,
     ...(quote && { tag: quote.tag }) };
   const battery_Wh = Math.max(target, state.battery_Wh - (given + idle * duration) / MJ_PER_WH);

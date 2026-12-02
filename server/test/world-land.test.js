@@ -138,7 +138,10 @@ test('legacy work claims: two a ship, a hectare each, first come first served, c
   assert.equal(code(() => h.world.land.release(bob, released.id)), 'not_owner');
   h.world.land.release(ann, released.id);
   assert.equal(mine(), 0);
-  h.world.command(ann, 'a-dig', dig([10, 100], [14, 104]));
+  // Refused when the command arrives (C7).
+  assert.equal(code(() => h.world.command(ann, 'a-dig', dig([10, 100], [14, 104]))), 'no_rights', 'rights end with the claim');
+  // A program is left to the planner, which finds the same.
+  h.world.program(ann, 'a-dig', [dig([10, 100], [14, 104])]);
   await h.at(h.time + 60000);
   assert.equal(h.status('a-dig'), 'stopped/no_rights', 'rights end with the claim');
 });
@@ -209,7 +212,9 @@ test('machines on lawful ground stay protected and never block other movers', as
   const before = h.world.get('v-idle');
   // Remote shove: a cut named on top of the victim's parked machine, again and again.
   for (let i = 0; i < 20; i++) {
-    h.world.command(griefer, 'g-dig', dig([120, 0], [120, 0], { depth_m: 0.3 }));
+    assert.equal(code(() => h.world.command(griefer, 'g-dig', dig([120, 0], [120, 0], { depth_m: 0.3 }))), 'no_rights');
+    // A program is taken, and the planner stops it.
+    h.world.program(griefer, 'g-dig', [dig([120, 0], [120, 0], { depth_m: 0.3 })]);
     await h.at(h.time + 2000);
   }
   assert.equal(h.status('g-dig'), 'stopped/no_rights');
@@ -396,7 +401,8 @@ test('a rented digger can park on its lessor’s closed plot without gaining the
   assert.deepEqual(h.world.get('rented').state.pos, [0, 0]);
   h.close();
   await h.open();
-  h.world.command(bob, 'rented', dig([0, 0], [2, 1]));
+  assert.equal(code(() => h.world.command(bob, 'rented', dig([0, 0], [2, 1]))), 'no_rights');
+  h.world.program(bob, 'rented', [dig([0, 0], [2, 1])]);
   await h.at(h.time + 1000);
   assert.equal(h.status('rented'), 'stopped/no_rights');
   const wait = [{ kind: 'wait', seconds: 60 }];

@@ -153,6 +153,10 @@ export function makeAccountStore(sql, transaction) {
   // The world's tables are made after these, by the world's store on the same database.
   const worldParcels = () => Boolean(sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'world_parcels'").get());
   const active = 'NOT EXISTS (SELECT 1 FROM suspended_accounts a WHERE a.account_id = p.id)';
+  // A ship has landed once it has a landing record, or once the world holds its plot
+  // (an interrupted landing: the record follows). `ships` is the alias of the ships table.
+  const landed = (ships) => `(EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = ${ships}.id)` +
+    (worldParcels() ? ` OR EXISTS (SELECT 1 FROM world_parcels w WHERE w.id = 'plot-' || ${ships}.id))` : ')');
   const accounts = {
     suspended,
     suspendAccount(id, suspend) {
@@ -335,13 +339,23 @@ export function makeAccountStore(sql, transaction) {
         .map((row) => ({ number: row.number, site: row.site, mode: row.mode, version: row.version,
           pieces: row.pieces, created_at: iso(row.created_at) }));
     },
+    /** A ship's landing record as the player may see it, or null before it lands. */
+    shipLanding(shipId) {
+      const row = sql('SELECT site, spot, plot_id, time, json FROM landings WHERE ship_id = ?').get(shipId);
+      if (!row) return null;
+      const { rect, things, kept = [], unreached = [] } = JSON.parse(row.json);
+      return { site: row.site, spot: row.spot, plot_id: row.plot_id, time: row.time, rect, pieces_landed: things.length - 1, kept, unreached };
+    },
     ship(accountId, number) {
-      const row = sql(`SELECT s.id, s.number, s.site, EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id) AS landed
+      const row = sql(`SELECT s.id, s.number, s.site, ${landed('s')} AS landed
         FROM ships s WHERE s.account_id = ? AND s.number = ?`).get(accountId, number);
       return row && { id: row.id, number: row.number, site: row.site, landed: Boolean(row.landed) };
     },
-    /** A landed ship is on Mars: its hold and destination are fixed for good. */
-    shipLanded: (shipId) => Boolean(sql('SELECT 1 FROM landings WHERE ship_id = ?').get(shipId)),
+    /**
+     * A landed ship is on Mars: its hold and destination are fixed for good. Landed
+     * once it has a record, or once the world holds its plot (the record follows).
+     */
+    shipLanded: (shipId) => Boolean(sql(`SELECT ${landed('s')} AS landed FROM ships s WHERE s.id = ?`).get(shipId)?.landed),
     setShipSite(accountId, number, site) {
       const ship = accounts.ship(accountId, number);
       if (ship?.landed) throw new ApiError(409, 'ship_landed');
@@ -369,6 +383,42 @@ export function makeAccountStore(sql, transaction) {
       };
     },
     /**
+     * Move the cargo of ships from design `from` to design `to` (rows of both in one
+     * slot are added together) and bump their versions: for a founder design corrected
+     * in place (season0.js). Only while the window is open, and never for a ship that
+     * has landed (its hold is the record of what it carried) or whose account holds
+     * `from` as a design of its own (it loaded its own copy). `fits(cargo)` is asked of
+     * each ship's hold as it would be; a ship it refuses is left as it is.
+     * Returns { moved, kept, closed }: the ships changed and refused as
+     * { ship_id, account, number }, and whether the window has closed.
+     */
+    retypeCargo(from, to, fits = () => true) {
+      const out = { moved: [], kept: [], closed: false };
+      if (from === to) return out;
+      if (new Date().toISOString() >= sql('SELECT closes_at FROM world WHERE season = 1').get().closes_at) return { ...out, closed: true };
+      const ships = sql(`SELECT DISTINCT s.id AS ship_id, p.name AS account, s.number FROM ship_cargo c JOIN ships s ON s.id = c.ship_id
+        JOIN players p ON p.id = s.account_id WHERE c.design_id = ? AND NOT ${landed('s')}
+        AND NOT EXISTS (SELECT 1 FROM design_owners o WHERE o.design_id = c.design_id AND o.owner_id = s.account_id)
+        ORDER BY s.id`).all(from).map((row) => ({ ...row }));
+      for (const ship of ships) {
+        const after = new Map();
+        for (const { design_id, slot, qty } of sql('SELECT design_id, slot, qty FROM ship_cargo WHERE ship_id = ? AND qty > 0').all(ship.ship_id)) {
+          const id = design_id === from ? to : design_id, key = id + ':' + slot;
+          after.set(key, { design_id: id, slot, qty: (after.get(key)?.qty ?? 0) + qty });
+        }
+        if (!fits([...after.values()])) {
+          out.kept.push(ship);
+          continue;
+        }
+        sql(`INSERT INTO ship_cargo (ship_id, design_id, slot, qty) SELECT ship_id, ?, slot, qty FROM ship_cargo
+          WHERE ship_id = ? AND design_id = ? ON CONFLICT (ship_id, design_id, slot) DO UPDATE SET qty = qty + excluded.qty`).run(to, ship.ship_id, from);
+        sql('DELETE FROM ship_cargo WHERE ship_id = ? AND design_id = ?').run(ship.ship_id, from);
+        sql('UPDATE ships SET version = version + 1 WHERE id = ?').run(ship.ship_id);
+        out.moved.push(ship);
+      }
+      return out;
+    },
+    /**
      * The landing time of the window that closes at `closesAt`, fixed the first
      * time it is asked: the close itself if asked before it, otherwise a minute
      * after `now`. Every later call, from any restart, gets the same time.
@@ -378,6 +428,10 @@ export function makeAccountStore(sql, transaction) {
       sql('INSERT INTO landing_times VALUES (?, ?, ?) ON CONFLICT (closes_at) DO NOTHING')
         .run(closesAt, now < closes ? closes : now + 60000, now);
       return sql('SELECT time FROM landing_times WHERE closes_at = ?').get(closesAt).time;
+    },
+    /** The landing time already fixed for the window closing at `closesAt`, or null; fixes nothing. */
+    landingTimeIfSet(closesAt) {
+      return sql('SELECT time FROM landing_times WHERE closes_at = ?').get(closesAt)?.time ?? null;
     },
     /** Move a reserved landing time (one behind the world's last write can never be applied). */
     moveLandingTime(closesAt, time, now) {
@@ -427,6 +481,19 @@ export function makeAccountStore(sql, transaction) {
         return { ship_id, site: parcel.site, owner: { id: parcel.owner.id, name: parcel.owner.name }, rect: parcel.rect,
           time: parcel.created, things };
       });
+    },
+    /**
+     * An account's ships the world has landed (their plot is in the world) with no
+     * landing record yet: an interrupted landing. [{ ship_id, site, rect, time }].
+     */
+    worldPlots(accountId) {
+      if (!worldParcels()) return [];
+      return sql(`SELECT s.id AS ship_id, w.json FROM ships s JOIN world_parcels w ON w.id = 'plot-' || s.id
+        WHERE s.account_id = ? AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id)`).all(accountId)
+        .map(({ ship_id, json }) => {
+          const { site, rect, created } = JSON.parse(json);
+          return { ship_id, site, rect, time: created };
+        });
     },
     /**
      * Record landed ships, inside the caller's transaction (the world's own, when it

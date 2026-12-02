@@ -35,7 +35,7 @@ test('ADF_WORLD=off: the server runs without the engine’s routes, tools and sc
   for (const name of ['site_snapshot', 'site_changes', 'machines_list', 'machine_get', 'terrain_scan', 'site_things', 'land_get',
     'claim_register', 'machine_command', 'program_set', 'program_stop']) assert.ok(!list.includes(name), name + ' is not offered');
   assert.ok(list.includes('design_save') || list.includes('guide'), 'the other tools are: ' + list.join(' '));
-  const guide = await client.callTool({ name: 'guide', arguments: {} });
+  const guide = await client.callTool({ name: 'guide', arguments: { topic: 'all' } });
   assert.ok(!guide.content[0].text.includes('# Mars world'), 'the guide leaves the engine out');
   // No world tables were touched by a scheduler.
   await new Promise((resolve) => setTimeout(resolve, 300));

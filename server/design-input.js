@@ -1,5 +1,5 @@
 import { LIMITS, computeDesign } from '../shared/design.js';
-import { ApiError, DESIGN_BYTES, DESIGN_NAME, designContent, requireValue } from './input.js';
+import { ApiError, DESIGN_BYTES, DESIGN_NAME, designContent, refusal, requireValue } from './input.js';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value) => typeof value === 'string';
@@ -42,9 +42,30 @@ function check(value, schema, path) {
   }
 }
 
+const tooLarge = () => refusal(413, 'design_too_large', { reason: `a design is at most ${DESIGN_BYTES / 1024} KiB of JSON`,
+  detail: { max_bytes: DESIGN_BYTES } });
+
+/**
+ * At least how many bytes `value` takes as canonical JSON, counted only until that
+ * passes `limit`: strings and keys by their length (a UTF-8 byte or more each, with
+ * quotes), anything else as a byte. Lets an oversized design be refused before it is
+ * canonicalised and hashed. Nesting past canonicalJson's own limit is left to it.
+ */
+function lowerBound(value, limit, depth = 0) {
+  if (typeof value === 'string') return value.length + 2;
+  if (value === null || typeof value !== 'object' || depth > 32) return 1;
+  let total = 2;
+  for (const [key, entry] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    total += (typeof key === 'string' ? key.length + 3 : 1) + lowerBound(entry, limit - total, depth + 1);
+    if (total > limit) return total;
+  }
+  return total;
+}
+
 // Only incoming designs use the storage schema. Previously stored content keeps
 // its original bytes and id and is recomputed by storage as needed.
 export function validateIncomingDesign(design) {
+  if (lowerBound(design, DESIGN_BYTES) > DESIGN_BYTES) throw tooLarge();
   if (!object(design) || !Array.isArray(design.parts) || !design.parts.length ||
       design.parts.length > LIMITS.max_parts || !design.parts.every(object)) return { stats: computeDesign(design) };
   check(design, { format: text, name: text, kind: text, parts: Array.isArray }, '');
@@ -59,7 +80,7 @@ export function validateIncomingDesign(design) {
     if (part.stowed) check(part.stowed, stowedFields, path + 'stowed.');
   }
   const content = designContent(design);
-  if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw new ApiError(413, 'design_too_large');
+  if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
   return { ...content, stats: computeDesign(design) };
 }
 

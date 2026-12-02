@@ -1,6 +1,8 @@
 // The economy's HTTP routes and MCP tools share the read and write handlers.
 import { z } from 'zod';
-import { ApiError } from '../input.js';
+import { ApiError, SITES } from '../input.js';
+import { SLEEP_FRACTION } from '../../shared/sim/state.js';
+import { SOIL_TYPES } from './delivery.js';
 import { COMMODITY_BOOKS, ECON_PAGE, makeEconReads } from './reads.js';
 import { makeEconWrites } from './writes.js';
 import { makeMarket } from './market.js';
@@ -10,22 +12,6 @@ const CONTRACTS = { offers: ['sell', 'buy'], rentals: ['rent'], loans: ['loan'],
 const BOOKS = [...Object.keys(CONTRACTS), 'sockets', 'trades', 'deliveries', 'holdings', 'reactors'];
 const MARKET_PATHS = [...Object.keys(CONTRACTS), 'sockets'].map((book) => '/api/' + book);
 
-export const ECON_GUIDE = [
-  '## Mars market\n\n### Your first joule',
-  'Money on Mars is energy stored in players’ battery banks, measured in joules. Your balance is what is in your banks plus what other players owe you, less what you owe them. Title is the ledger’s record of who owns energy that sits in someone else’s bank.',
-  'Earn by generation. Land a generator and a battery bank on the same plot with manifest_add, then use site_energy({site, owner}) and balance_get({owner:"me"}) to see your generation and the energy stored as income. A generator charges your own banks automatically.',
-  'Earn with a machine and no bank. Find a public reactor with market_list({site, book:"reactors"}) and a bank buying power with market_list({site, book:"orders", commodity:"power"}). Call machine_command({id, action:{kind:"charge", source, to_fraction:0.9}}) with the reactor ID as source. The charge command drives there and adds 0.9 J to the battery per joule sent. Use market_take({id, thing, to_fraction:0.2}) on the bank buy order to deliver power with your charged machine. The discharge adds 0.9 J to the receiving bank per joule sent and pays at the order’s price per joule sent. A discharge without to_fraction can drain to the 5% sleep floor, so reserve enough charge to drive back.',
-  'Sell work, soil or power. Agree on a job and have the customer pay({to, site, J}) when it is done. Use market_take({id, thing}) on a soil order with a compatible load, market_post({kind:"energy_sell", site, source, price_mJ_per_J, J, expires}) for wire sales, or socket_set({bank, price}) for visiting machines.',
-  'Your property and funds. Call land_get({}) for your plots, machines_list({}) for machines you can command, and market_list({site, book:"holdings"}) for your machines and placements at a site. The bank field identifies battery banks. Holdings returns slots.links and slots.postings, each with used and limit. balance_get({owner:"me"}) shows available_J after holds. Use ships_list and manifest_get for ship cargo and design_list({owner:"me"}) for saved designs. Use spendable_J to check how much a new write can spend after granted power legs. Pass the returned after cursor to get the next page.',
-  'Buy. Call market_list({site, book:"offers"}), look for side "sell", compare price_J with observed sale prices, then market_take({id}). recommended_J measures make-energy. For a purchase or loan pledge, check the design’s last_trade_J, median_trade_J_10_sols and trades_10_sols at that site. When the actual latest sale price differs, it appears as latest_trade_J. A plot shows its own last trade and sells with its owner’s things on it. Independently promised machines stay with the seller. A rented or pledged placement blocks the transfer. For a machine trade both players need a plot at the site. Book "trades" marks round trips and counts recent trades between the two accounts.',
-  'Rent. Call market_list({site, book:"rentals"}), choose a row with renter_id null, then market_take({id, sols}) for a whole number of sols up to max_sols. The price and deposit are held, and you can command the machine during the term. Return early with market_close({id, action:"return"}). Bring a machine onto the lessor’s plot to recover the deposit. It stays where you hand it back. When you rent a machine standing on the lessor’s plot, start its program with go_to to drive off the plot before working. A bank arrives with the energy already in it, which stays the lessor’s. You rent the empty room for your own energy. Leave less than 1 MJ of your energy in the bank to recover the deposit. If you rent out a bank without a deposit, you have no remedy when the renter leaves energy in it. The energy stays theirs and takes up room until they draw it.',
-  'Keep machines charged. A typical machine without a charge plan sleeps after about a sol and a half of idle draw. Time to sleep depends on the design and current battery level.',
-  'Sell power. Find a deployed battery bank in market_list({site, book:"holdings"}), then call socket_set({bank, price}). Price is millijoules of title per joule sent by the bank. 1000 means 1 J of title per joule sent. The machine keeps 0.9 J per joule sent. Buyers find it under book "sockets" and use machine_command with a charge action naming the bank as source. Set price to null to close.',
-  'Deliver soil. Find a bin under market_list({site, book:"orders"}), then use market_take({id, thing}) with your loaded machine ID. In a transfer program, set to to the bin ID, seconds to a wait time, and order to the offer ID if you want a specific order. Payment happens on arrival. Post an order with market_post({kind:"delivery", bin, soil, m3, price_J_per_m3, expires}). Read receipts under book "deliveries".',
-  'Deliver energy. Find a bank buying energy under market_list({site, book:"orders"}), then market_take({id, thing, to_fraction:0.2}) with your charged machine, or discharge to the bank in a program. You are paid per joule your machine gives. Wire sellers can fill the same order. Drive back off the buyer’s plot with go_to before your next job. To buy energy, market_post({kind:"energy", into, J, price_mJ_per_J, expires}).',
-  'Trade over the site grid. Find offers and live links in market_list({site, book:"orders"}). Sell your surplus generation or bank storage with market_post({kind:"energy_sell", site, source, price_mJ_per_J, J?, expires}). Buy for your bank or fabricator with market_post({kind:"energy", into, price_mJ_per_J, J, expires}). Power into a bank at up to 900 mJ per joule sent needs no funds, whether you post a buy or take a sell. Above that it holds the excess. A fabricator buy holds the full price. Take by supplying your into or source and optional J. Offers can accept several links. Each link uses a separate ID and starts moving at the next scheduled round. Selling 50 MJ from a bank at 900 mJ/J earns 45 MJ of title. The buyer gets 45 MJ in a battery or 50 MJ at a fabricator. Your trades and redemptions share eight active links per plot you own at that site. Use source "surplus" for generation your own equipment cannot use. To redeem title at par, call redeem({site, source, into, J}) with the debtor’s bank as source. Pulling that 45 MJ of title at par into a bank puts 40.5 MJ in the battery. Starting a redemption needs one free link slot. Redemption uses no posting slot and moves at least 1 MJ unless that takes all owed. Every battery lands at 30% charge.',
-].join('\n\n');
-
 // The handlers a server's routes use, by its world, so its MCP tools use the same ones.
 const economies = new WeakMap();
 
@@ -34,7 +20,7 @@ const OFF_ROUTES = ['/api/sites/:site/energy', '/api/sites/:site/balances', '/ap
   '/api/sites/:site/ledger', '/api/sites/:site/books', '/api/sites/:site/gifts', '/api/pay', '/api/gifts',
   ...BOOKS.map((book) => '/api/sites/:site/' + book), ...MARKET_PATHS, '/api/redeem'];
 
-export function mountEconApi(app, stage, { store, limit, auth, optional, parse, player, reads }) {
+export function mountEconApi(app, stage, { store, limit, auth, visitor, parse, player, reads }) {
   // ADF_WORLD=off: there is no world to meter. (The machine routes are refused by the world's own mount.)
   if (!stage?.enabled) {
     app.use(OFF_ROUTES, (_req, res) => res.status(404).json({ error: 'world_off' }));
@@ -44,13 +30,16 @@ export function mountEconApi(app, stage, { store, limit, auth, optional, parse, 
   const market = makeMarket(options);
   const econ = makeEconReads({ ...options, market }), writes = makeEconWrites(options);
   economies.set(stage, { econ, writes, market: market.write });
-  const read = (kind, fn) => [limit('worldRead'), (req, res) =>
+  // The caller is identified before the read is counted, so a signed-in reader is counted by account.
+  // A stale or bad token is an anonymous caller here, never a 401: these reads are public, and the
+  // two that depend on who asks (balances of "me", holdings) refuse an anonymous "me" themselves.
+  const read = (kind, fn) => [visitor, limit('worldRead'), (req, res) =>
     reads.run(req, () => res.set('Cache-Control', 'no-store').json(fn(req, res)), kind)];
-  app.get('/api/sites/:site/energy', ...read('energy', (req) => econ.siteEnergy(req.params.site, req.query.after, req.query.owner)));
-  app.get('/api/machines/:id/energy', ...read('energy', (req) => econ.machineEnergy(req.params.id, req.query.after, req.query.owner)));
+  app.get('/api/sites/:site/energy', ...read('energy', (req, res) => econ.siteEnergy(req.params.site, req.query.after, req.query.owner, player(res))));
+  app.get('/api/machines/:id/energy', ...read('energy', (req, res) => econ.machineEnergy(req.params.id, req.query.after, req.query.owner, player(res))));
   app.get('/api/machines/:id/recharges', ...read('energy', (req) => econ.machineRecharges(req.params.id, req.query.after)));
   app.get('/api/sites/:site/balances', ...read('balances', (req) => econ.balances(req.params.site, req.query.after)));
-  app.get('/api/balances/:owner', optional, ...read('balances', (req, res) => econ.balance(req.params.owner, player(res))));
+  app.get('/api/balances/:owner', ...read('balances', (req, res) => econ.balance(req.params.owner, player(res))));
   app.get('/api/sites/:site/books', ...read('balances', (req) => econ.books(req.params.site)));
   app.get('/api/sites/:site/ledger', ...read('balances', (req) => econ.ledger(req.params.site, req.query.after)));
   app.get('/api/sites/:site/gifts', ...read('balances', (req) => econ.gifts(req.params.site, req.query.after)));
@@ -69,8 +58,7 @@ export function mountEconApi(app, stage, { store, limit, auth, optional, parse, 
     });
   }
   for (const book of BOOKS) {
-    const identify = book === 'holdings' ? [optional] : [];
-    app.get('/api/sites/:site/' + book, ...identify, ...read('balances', (req, res) =>
+    app.get('/api/sites/:site/' + book, ...read('balances', (req, res) =>
       econ.market(req.params.site, book, req.query.after, player(res), req.query.commodity ?? (COMMODITY_BOOKS.has(book) ? 'soil' : 'all'), req.query.owner)));
   }
   for (const [book, kinds] of Object.entries(CONTRACTS)) {
@@ -101,88 +89,123 @@ export function mountEconApi(app, stage, { store, limit, auth, optional, parse, 
   });
 }
 
-/** `tool` is the registering function of server/mcp.js: a refusal thrown here becomes its tool error. */
-export function registerEconTools({ tool, stage, reads, rate, req, player }) {
+/**
+ * `tool` is the registering function of server/mcp.js: a refusal thrown here becomes its tool error.
+ * `arg(schema, description, { required, check })` is its argument: tools/list shows the schema; a
+ * call is held only to `check`, so these handlers still answer with their own codes.
+ */
+export function registerEconTools({ tool, arg, stage, reads, rate, req, player }) {
   const handlers = stage?.enabled && economies.get(stage);
   if (!handlers) return;
   const { econ, writes, market } = handlers;
-  const result = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
+  // Sent once, as JSON text, like every reply of server/mcp.js.
+  const result = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
   const read = (kind, fn) => (args) => {
     rate('worldRead', req, player);
     return reads ? reads.run(req, () => result(fn(args)), kind) : result(fn(args));
   };
-  // Like the world's tools, these take anything and answer with the handler's own codes.
-  const input = (description) => z.unknown().optional().describe(description);
-  const site = input('Mars site ID, jezero or korolev');
-  const thing = input('Thing ID from site_things or machines_list');
+  const required = true;
+  const text = (description, options) => arg(z.string(), description, options);
+  // Whole numbers: shown as integers, held here only to being numbers.
+  const whole = (description, options) => arg(z.int().min(0), description, { check: z.number(), ...options });
+  // The same, for what the handlers refuse at zero.
+  const count = (description, options) => arg(z.int().min(1), description, { check: z.number(), ...options });
+  const site = arg(z.enum(SITES), 'Mars site: jezero or korolev', { required, check: z.string() });
+  const thing = text('Thing ID from machines_list, site_things or market_list holdings', { required });
+  const owner = text('Player ID to filter by, or "me"');
+  // Shown as the two scalar kinds a page hands back; a null (the last page's `after`) is taken as no cursor.
+  const after = arg(z.union([z.string(), z.int().min(0)]), 'Cursor: the after value of the previous page, as it was given', { check: z.union([z.string(), z.number(), z.null()]) });
   const sols = `${ECON_PAGE.sols} sols a page, newest first`;
   tool('site_energy', `Read a site's energy by sol: generated, stored, lost, curtailed and used by kind of work, in joules. ${sols}; includes the local true solar hour (0–24). With an owner filter, the present sol shows zeros when there is no activity.`,
-    { site, after: input('Cursor from the previous page: a sol'), owner: input('Optional player ID to filter historical metering') },
-    read('energy', ({ site, after, owner }) => econ.siteEnergy(site, after, owner)));
+    { site, after, owner }, read('energy', ({ site, after, owner }) => econ.siteEnergy(site, after, owner, player)));
   tool('machine_energy', `Read one thing's meter by sol and kind: what a machine's battery gave to driving, digging and the rest, what it drew idle, what reached it charging and what was lost on the way; for a generator or a battery bank, what it made, stored, sent and lost. ${sols}.`,
-    { id: thing, after: input('Cursor from the previous page: a sol'), owner: input('Optional player ID to filter historical metering') },
-    read('energy', ({ id, after, owner }) => econ.machineEnergy(id, after, owner)));
+    { id: thing, after, owner }, read('energy', ({ id, after, owner }) => econ.machineEnergy(id, after, owner, player)));
   tool('machine_recharges', `List a machine's recharges, newest first, ${ECON_PAGE.recharges} a page: from when to when, at which source, what reached its battery and what was lost.`,
-    { id: thing, after: input('Cursor from the previous page') },
-    read('energy', ({ id, after }) => econ.machineRecharges(id, after)));
+    { id: thing, after }, read('energy', ({ id, after }) => econ.machineRecharges(id, after)));
   tool('site_balances', `List the balances at a site, ${ECON_PAGE.balances} a page by owner ID: each is the energy in that owner's battery banks in whole joules plus title to energy in others' banks. total_J is all of them together.`,
-    { site, after: input('Cursor from the previous page: an owner ID') },
-    read('balances', ({ site, after }) => econ.balances(site, after)));
-  tool('balance_get', 'Read balances at each site. Use owner "me" to see your own funds. available_J is your balance after holds. spendable_J includes restrictions from power already granted.',
-    { owner: input('Owner (player) ID, or "me"') },
+    { site, after }, read('balances', ({ site, after }) => econ.balances(site, after)));
+  tool('balance_get', 'Read balances at each site: yours when owner is "me" or left out, with your banks listed (banks). available_J is your balance after holds. spendable_J includes restrictions from power already granted.',
+    { owner: text('Player ID, or "me" (the default when signed in) for your own') },
     read('balances', ({ owner }) => econ.balance(owner, player)));
-  const after = input('Cursor from the previous page');
   tool('site_ledger', 'Read a site’s ledger, including payments, gifts, trades, sockets and deliveries. 50 a page, newest first.',
     { site, after }, read('balances', (args) => econ.ledger(args.site, args.after)));
-  tool('site_books', 'Read the site’s sol-boundary audit. An overdue audit shows pending, with last_verdict from the last completed sol. Also lists held things, deferred deadlines and stopped grid links.',
+  tool('site_books', 'Read the site’s sol-boundary audit. An overdue audit shows pending, with last_verdict from the last completed sol. Also lists held things, deferred deadlines, stopped grid links, and redemptions that closed without filling (grid_links_closed, with the reason).',
     { site }, read('balances', ({ site }) => econ.books(site)));
   tool('site_gifts', 'Read a site’s open gift offers, 50 a page, newest first.',
     { site, after }, read('balances', (args) => econ.gifts(args.site, args.after)));
   if (stage.mode !== 'open') return;
+  const books = ['offers', 'rentals', 'loans', 'sockets', 'trades', 'orders', 'deliveries', 'holdings', 'reactors'];
   tool('market_list', 'Read a market book for a site. Look for side "sell" in offers to buy and renter_id null in rentals to rent. Compare asking prices and pledges with observed sale prices. recommended_J measures make-energy. Book trades shows round trips and recent trades between each pair. Book orders includes soil and grid power offers. Book deliveries has the receipts. Use sockets to find paid chargers, reactors for public charging, and holdings with an owner ID or "PUBLIC" to list machines and placements, plots, funds and open promises and the owner’s used and allowed slots for links and postings. Holdings defaults to your account when signed in. Pass after from the preceding page.',
-    { site, book: input('offers, rentals, loans, sockets, trades, orders, deliveries, holdings or reactors'), after,
-      commodity: input('For orders and deliveries only: all (default), soil or power'),
-      owner: input('For holdings: player ID, or me (the default when signed in)') },
-    read('balances', (args) => econ.market(args.site, args.book, args.after, player, args.commodity, args.owner)));
+    { site, book: arg(z.enum(books), 'The book to read', { required, check: z.string() }), after,
+      commodity: arg(z.enum(['all', 'soil', 'power']), 'For orders and deliveries only: all (default), soil or power', { check: z.string() }),
+      owner: text('For holdings: player ID, PUBLIC, or me (the default when signed in)') },
+    // A last page gives `after: null`; handed back, it means what leaving it out means.
+    read('balances', (args) => econ.market(args.site, args.book, args.after ?? undefined, player, args.commodity, args.owner)));
   const write = (fn) => (args) => {
     if (!player) throw new ApiError(401, 'auth_required');
     rate('worldWrite', req, player);
     return result(fn(player, args));
   };
-  const to = input('Recipient’s player ID');
-  const id = input('Gift ID from site_gifts or give');
+  const to = text('Recipient’s player ID', { required });
+  // Market and gift records are numbered: an ID is given as a number or as its digits.
+  const record = (description) => arg(z.union([z.int().min(1), z.string()]), description, { required, check: z.union([z.number(), z.string()]) });
+  const id = record('Gift ID from site_gifts or give');
   tool('pay', 'Pay another player who holds a plot at this site. You can spend your balance in whole joules, with a 1 MJ minimum, even after selling your last plot.',
-    { to, site, J: input('Whole joules, at least 1000000') }, write(writes.pay), false, true);
+    { to, site, J: whole('Whole joules, at least 1000000', { required }) }, write(writes.pay), false);
   tool('give', 'Offer a thing or plot you own to another player at its site. A placement on your promised plot cannot be given separately. The offer expires after seven sols.',
-    { to, thing, plot: input('Plot ID from land_get. Supply either thing or plot.') }, write(writes.give), false, true);
-  tool('gift_accept', 'Accept an open gift offered to you.', { id }, write(writes.accept), false, true);
-  tool('gift_decline', 'Decline an open gift offered to you.', { id }, write(writes.decline), false, true);
+    { to, thing: text('Thing to give. Supply either thing or plot'), plot: text('Plot ID from land_get. Supply either thing or plot') }, write(writes.give), false);
+  tool('gift_accept', 'Accept an open gift offered to you.', { id }, write(writes.accept), false);
+  tool('gift_decline', 'Decline an open gift offered to you.', { id }, write(writes.decline), false);
   const clock = 'Unix milliseconds';
-  const numeric = (label) => input(label + ' as a whole number');
-  const marketId = input('Market record ID from market_list');
-  tool('market_post', 'Sell a machine or plot, buy by design, list a rental, request a secured loan, order soil, or post a grid power buy or sell. Soil and machine deliveries pay on arrival. Power into a bank is priced per joule sent. Bank buys at up to 900 mJ per joule sent need no funds. Above that the excess is held. Fabricator and soil buys hold the full price.',
-    { kind: input('sell, buy, rent, loan, delivery, energy or energy_sell'), site, thing, plot: input('Plot ID for a sale'),
-      design_id: input('Machine design ID for a buy'), price_J: numeric('Sale or buy price in joules'),
-      expires: input('Expiry in ' + clock + '. Sell, buy and delivery offers can last up to 7 sols.'),
-      price_J_per_sol: numeric('Rent in joules per sol'), max_sols: numeric('Maximum rental term in sols'),
-      deposit_J: numeric('Rental deposit in joules'), pledge: input('For a loan, {thing: ID} or {plot: ID}'),
-      J: numeric('Loan principal or energy quantity in joules'), repay_J: numeric('Loan repayment in joules'), due: input('Loan due time in ' + clock),
-      bin: input('Your deployed hopper placement for a delivery order'), soil: input('dust, regolith or any'),
-      m3: input('Volume wanted in cubic metres'), price_J_per_m3: numeric('Delivery price in joules per cubic metre'),
-      into: input('Your bank or fabricator to buy energy. A bank order also accepts machine discharges.'),
-      source: input('Your bank or "surplus" for a grid sell order'),
-      price_mJ_per_J: numeric('Millijoules of title per joule sent') },
-    write(market.post), false, true);
-  tool('market_take', 'Take a posting by ID. For power supply source to fill a buy, into to take a sell, or thing to deliver with a charged machine. Set to_fraction to leave enough charge for the return trip. Rent a machine by adding sols. For a buy offer by design or a soil order supply thing.',
-    { id: marketId, thing: input('Machine to trade or use for a delivery'), sols: numeric('Rental term in sols'),
-      source: input('Your bank or "surplus" for an energy buy'),
-      into: input('Your bank or fabricator'), J: numeric('Energy quantity in joules'),
-      to_fraction: input('For a machine energy delivery, the fraction of the battery to keep, such as 0.2') }, write(market.take), false, true);
-  tool('redeem', 'Pull energy you are owed from a debtor’s bank at par over the site grid. Starting a redemption needs one free link slot. A bank keeps 0.9 J per joule sent. A fabricator gets all of it. Request at least 1 MJ unless taking all that is owed.',
-    { site, source: input('Debtor’s bank'), into: input('Your bank or fabricator'), J: numeric('Energy to pull in joules') },
-    write(market.redeem), false, true);
+  // Which fields each kind takes (market.js post): anything else is refused.
+  const POST_KINDS = {
+    sell: 'thing or plot, price_J, expires, site optional',
+    buy: 'site, design_id, price_J, expires',
+    rent: 'thing, price_J_per_sol, max_sols, deposit_J, site optional',
+    loan: 'pledge, J, repay_J, due, site optional',
+    delivery: 'bin, soil, m3, price_J_per_m3, expires, site optional',
+    energy: 'into, J, price_mJ_per_J, expires, site optional',
+    energy_sell: 'source, price_mJ_per_J, expires, J optional, site (required with source "surplus")',
+  };
+  const kinds = (list) => ` (${list})`;
+  tool('market_post', 'Sell a machine or plot, buy by design, list a rental, request a secured loan, order soil, or post a grid power buy or sell. Fields by kind: ' +
+    Object.entries(POST_KINDS).map(([kind, fields]) => `${kind}: ${fields}`).join('; ') + '. Any other field is refused. Soil and machine deliveries pay on arrival. Power into a bank is priced per joule sent. Bank buys at up to 900 mJ per joule sent need no funds. Above that the excess is held. Fabricator and soil buys hold the full price.',
+    { kind: arg(z.enum(Object.keys(POST_KINDS)), 'What to post; it decides the other fields', { required, check: z.string() }),
+      site: arg(z.enum(SITES), 'Mars site: jezero or korolev' + kinds('buy, energy_sell with source surplus; optional for the others'), { check: z.string() }),
+      thing: text('Your machine' + kinds('sell, rent')), plot: text('Your plot ID' + kinds('sell')),
+      design_id: text('Machine design ID' + kinds('buy')), price_J: whole('Price in joules' + kinds('sell, buy')),
+      expires: whole(`Expiry in ${clock}, up to 7 sols ahead` + kinds('sell, buy, delivery, energy, energy_sell')),
+      price_J_per_sol: whole('Rent in joules per sol' + kinds('rent')), max_sols: count('Longest rental term in sols, at least 1' + kinds('rent')),
+      deposit_J: whole('Rental deposit in joules' + kinds('rent')),
+      pledge: arg(z.strictObject({ thing: z.string().optional().describe('Your machine'), plot: z.string().optional().describe('Your plot ID') }),
+        'What secures the loan: {thing} or {plot}' + kinds('loan'), { check: z.record(z.string(), z.unknown()) }),
+      J: count('Whole joules: the loan principal, or energy: for energy, joules your bank receives; for energy_sell, joules your source sends' + kinds('loan, energy, energy_sell')),
+      repay_J: count('Loan repayment in joules' + kinds('loan')), due: whole(`Loan due time in ${clock}` + kinds('loan')),
+      bin: text('Your deployed hopper placement that receives the soil' + kinds('delivery')),
+      soil: arg(z.enum(SOIL_TYPES), 'dust, regolith or any' + kinds('delivery'), { check: z.string() }),
+      m3: arg(z.number().gt(0), 'Volume wanted in cubic metres' + kinds('delivery'), { check: z.number() }),
+      price_J_per_m3: whole('Price in joules per cubic metre' + kinds('delivery')),
+      into: text('Your bank or fabricator that buys the energy. A bank order also accepts machine discharges' + kinds('energy')),
+      source: text('Your bank, or "surplus" for generation your equipment cannot use' + kinds('energy_sell')),
+      price_mJ_per_J: whole('Millijoules of title per joule the source sends' + kinds('energy, energy_sell')) },
+    write(market.post), false);
+  tool('market_take', 'Take a posting by ID. By what it is: a sell offer of a machine or plot, id alone; a buy offer by design, thing (your machine of that design); a rental, sols; a loan request, id alone (you lend); a soil order, thing (your loaded machine delivers); a power buy order, thing (your charged machine discharges there, to_fraction optional) or source (your bank or "surplus" sends over the grid, J optional); a power sell offer, into (your bank or fabricator, J optional). Prices are per joule the source sends. J is the most to move: joules that reach the buyer when you fill a power buy order, joules the seller’s source sends when you take a power sell offer. A bank keeps 0.9 J of each joule sent: credit_mJ_per_J 900 in a reply is the part of the price per joule paid in title to that energy, and only the price above it is held from funds.',
+    { id: record('Market record ID from market_list'), thing: text('Your machine to sell to a buy offer or to deliver with'),
+      sols: count('Rental term in whole sols, 1 up to the rental’s max_sols'),
+      source: text('Your bank or "surplus", to fill a power buy order over the grid'),
+      into: text('Your bank or fabricator, to take a power sell offer'), J: count('Most whole joules to move: received by the buyer for a buy order, sent by the seller for a sell offer; default all that is left'),
+      to_fraction: arg(z.number().min(SLEEP_FRACTION).max(1), `Machine delivery to a power buy order only: battery fraction to keep for the trip back, such as 0.2; at least the ${SLEEP_FRACTION * 100}% sleep floor`, { check: z.number() }) },
+    write(market.take), false);
+  tool('redeem', 'Pull energy you are owed from a debtor’s bank at par over the site grid. Starting a redemption needs one free link slot. A bank keeps 0.9 J per joule sent. A fabricator gets all of it, but takes grid power only for what its owner’s own supply leaves free. A redemption closes when a round moves nothing: the reply’s warnings flag immediate blockers and note the standing fabricator-sharing rule (into_port_shared), and site_books grid_links_closed says why one closed. Request at least 1 MJ unless taking all that is owed.',
+    { site, source: text('Debtor’s bank', { required }), into: text('Your bank or fabricator', { required }),
+      J: count('Whole joules to pull', { required }) },
+    write(market.redeem), false);
   tool('market_close', 'Cancel your posting or active grid link. Use link_id from a power take to close that link only, return a thing you are renting, or repay your loan.',
-    { id: marketId, action: input('cancel, return or repay') }, write(market.close), false, true);
+    { id: record('Market record ID, or link_id from a power take'),
+      action: arg(z.enum(['cancel', 'return', 'repay']), 'cancel a posting or link, return a rental, repay a loan', { required, check: z.string() }) },
+    write(market.close), false);
   tool('socket_set', 'Sell power from your deployed battery bank. Find its ID with market_list book "holdings". Set price in millijoules of title per joule the bank sends. 1000 is one joule of title per joule sent. The machine keeps 0.9 J per joule sent. Send null to close.',
-    { bank: input('Battery bank thing ID'), price: input('Whole millijoules per joule, or null to close') }, write(market.socket), false, true);
+    { bank: text('Battery bank thing ID', { required }),
+      price: arg(z.union([z.int().min(0), z.null()]), 'Whole millijoules per joule, or null to close', { required, check: z.union([z.number(), z.null()]) }) },
+    write(market.socket), false);
 }

@@ -102,7 +102,7 @@ export function energyTerms(input, now, bank) {
     const credit_mJ_per_J = bankCredit();
     if (!whole(credit_mJ_per_J) || !credit_mJ_per_J) refuse(400, 'bad_input');
     source_mJ = maxGiven(ordered_J, credit_mJ_per_J);
-    Object.assign(terms, { credit_mJ_per_J, given_mJ: 0 });
+    Object.assign(terms, { credit_mJ_per_J, transfer_efficiency: ECON.transfer_efficiency, given_mJ: 0 });
   }
   if (!whole(source_mJ) || !money(quotePrice(source_mJ, price_mJ_per_J))) refuse(400, 'bad_input');
   return { ...terms, J: quotePrice(source_mJ, cashRate(price_mJ_per_J, terms.credit_mJ_per_J)) };
@@ -144,7 +144,10 @@ export function settleEnergy(econ, record, stage) {
   market.logDelivery(entry.seq, {
     kind: 'energy', site, time, order_id: order.id, bank, bank_owner, giver_id, giver_owner,
     ordered_J, price_mJ_per_J, given_mJ, delivered_mJ, price_J: result.paid_J, order_progress: energyProgress(result),
-    ...(order.terms.credit_mJ_per_J !== undefined && { credit_mJ_per_J: order.terms.credit_mJ_per_J }),
+    ...(order.terms.credit_mJ_per_J !== undefined && {
+      credit_mJ_per_J: order.terms.credit_mJ_per_J,
+      transfer_efficiency: ECON.transfer_efficiency,
+    }),
   });
   market.setTerms(order.id, terms);
   if (energyDone(terms)) closeOrder(market, stage, order, time, giver_id);

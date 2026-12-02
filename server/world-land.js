@@ -187,8 +187,19 @@ export function loadSiteFeeds(sites, dir = fileURLToPath(new URL('../content/sea
   return feeds;
 }
 
+export const CLAIMS_OFF_NOTE = 'Work claims are off in this season; plots come from landed ships.';
+
+export const landLimits = (config = LAND) => ({
+  plot_side_m: config.plot_side_m,
+  claims_per_ship: config.claims_per_ship,
+  ...(!config.claims_per_ship && { claims_note: CLAIMS_OFF_NOTE }),
+  claim_area_m2: config.claim_area_m2,
+  claim_lapse_ms: config.claim_lapse_ms,
+  gap_m: config.gap_m,
+});
+
 export const parcelView = (p) => ({
-  id: p.id, kind: p.kind, ...(p.use && { use: p.use }), ...(p.name && { name: p.name }),
+  id: p.id, kind: p.kind, ...(p.site && { site: p.site }), ...(p.use && { use: p.use }), ...(p.name && { name: p.name }),
   owner: p.owner, rect: p.rect, ...(p.polygon && { polygon: p.polygon }), open: p.open,
   ...(p.ship !== undefined && { ship: p.ship }), ...(p.kind === 'claim' && { worked: p.worked, lapses: p.worked + p.lapse }),
 });
@@ -204,8 +215,11 @@ export class Land {
     this.revision = 0;
   }
 
+  limits() { return landLimits(this.config); }
+
   add(parcel) {
     this.remove(parcel.id);
+    if (parcel.site === undefined && this.site) parcel.site = this.site;
     if (parcel.kind === 'claim') parcel.lapse = this.config.claim_lapse_ms;
     this.parcels.set(parcel.id, parcel);
     this.index.add(parcel.id, parcel.rect, parcel);

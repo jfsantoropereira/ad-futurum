@@ -220,7 +220,12 @@ hardened.
   `plot_full`, so a player learns it before launch. A piece that still cannot
   land stays in the hold and is reported with why: no valid stats, `no_room`,
   `no_way_out` (a machine with no way off the plot) or `unreached` (something
-  machines come to that none can reach).
+  machines come to that none can reach). `ships_list` and `manifest_get` give
+  these as `kept` (each with `reason` and a plain `why`) and `unreached`, and
+  `transit { reason, why }` for a loaded ship that did not land
+  (`no_free_spot`, `nothing_landable`). Before the close `ships_list` shows
+  each ship's `landing_plot`: the spot it would take if the window closed now,
+  which can move until then.
 - A plan already recorded is never made again: deploy landing changes between
   windows.
 - Ships of suspended accounts do not land.
@@ -591,7 +596,13 @@ need to carry energy between owners in a machine's battery.
   Surplus generation sold this way never enters the seller's account first.
 - **Title is redeemable over the grid**: an owner who is owed energy pulls it
   from the debtor's banks into its own bank or fabricator at par, up to what
-  is owed. Machines buy at priced sockets and can discharge into a bank
+  is owed. Title is netted across the whole site: a redemption from a debtor
+  who owes the caller nothing on balance is refused `nothing_owed`, with
+  `caller_title_J`, `debtor_title_J`, `owed_J` and `requested_J`.
+- Every link reports which end its quantity is measured at: `limit_side`
+  (`sent` for sells and redemptions, `received` for buys), `limit_sent_J`,
+  `limit_received_J` and `transfer_efficiency` (0.9 into a bank, 1 into a
+  fabricator). `credit_mJ_per_J: 900` is the same 0.9. Machines buy at priced sockets and can discharge into a bank
   under a power buy order.
 - No loop gains energy or money: every pass through a battery loses a tenth.
 - **Landing charge**: `LANDING.charge_fraction` is 0.3. Every battery lands at

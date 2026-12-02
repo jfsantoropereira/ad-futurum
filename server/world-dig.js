@@ -98,6 +98,42 @@ function layout(step, model, ground) {
   };
 }
 
+// The owner's plot nearest a point, for a refusal to point at.
+export function ownLand(site, owner, pos) {
+  let best = null, gap = Infinity;
+  for (const p of site.land.owned(owner)) {
+    if ((p.kind === 'area') !== (owner === site.founder)) continue;
+    const [x0, z0, x1, z1] = p.rect, dx = Math.max(x0 - pos[0], 0, pos[0] - x1), dz = Math.max(z0 - pos[1], 0, pos[1] - z1);
+    // Equal gaps go to the lower ID: the answer is stored with a stop and must replay the same.
+    const d = Math.hypot(dx, dz);
+    if (d < gap || d === gap && p.id < best.id) [best, gap] = [p, d];
+  }
+  return best ? { own_plot: best.id, own_x0_m: best.rect[0], own_z0_m: best.rect[1], own_x1_m: best.rect[2], own_z1_m: best.rect[3] } : { own_plot: null };
+}
+
+// A drive that failed, as a lane or a side shut for it keeps it: the point, the stop
+// and what stood in the way (route detail, kept small: this rides in the work cursor).
+function noWay(point, move) {
+  const d = move.detail ?? {};
+  return { cause: 'no_way_there', point: point.map((v) => Math.round(v * 100) / 100), stop: move.stop,
+    ...(d.blocker && { blocker: d.blocker, keep_out_m: d.keep_out_m }), ...(d.parcel && { parcel: d.parcel }),
+    ...(d.nearest_clear && { nearest_clear: d.nearest_clear }) };
+}
+// Counts of why lanes or sides were shut, under `prefix`, and the first that had no way there.
+function shutCauses(shut, prefix) {
+  const out = { [prefix + 'no_way_there']: 0, [prefix + 'not_drivable']: 0, [prefix + 'nothing_left']: 0, [prefix + 'off_your_land']: 0, [prefix + 'occupied']: 0 };
+  let approach = null;
+  for (const key of Object.keys(shut ?? {}).sort((a, b) => a - b)) {
+    const why = shut[key];
+    // Older cursors kept only true.
+    const cause = why?.cause ?? 'not_drivable';
+    out[prefix + cause] = (out[prefix + cause] ?? 0) + 1;
+    if (cause === 'no_way_there' && !approach) approach = { point: why.point, stop: why.stop, ...(why.blocker && { blocker: why.blocker, keep_out_m: why.keep_out_m }),
+      ...(why.parcel && { parcel: why.parcel }), ...(why.nearest_clear && { nearest_clear: why.nearest_clear }) };
+  }
+  return { ...out, ...(approach && { approach }) };
+}
+
 /** How far down a node may be cut: all the way in soil, to the slab on paved ground, and on rock only what lies on it. */
 export function cutRoom(ground, x, z) {
   const cell = ground.layersAt(x, z);
@@ -119,8 +155,10 @@ export function* dig(site, thing, model, step, t) {
   if (!model.cutter || !model.drive_W || !model.hopper_m3 || !(model.scoop_reach_m > 0)) return { stop: 'blocked' };
   const owner = thing.owner.id, { state } = thing, ground = site.ground;
   const plan = layout(step, model, ground), { lanes, reach } = plan;
-  if (plan.rect ? !site.land.mayWork(owner, plan.rect)
-    : !site.land.mayWork(owner, [step.from[0], step.from[1], step.from[0], step.from[1]])) return { stop: 'no_rights' };
+  const rightsDetail = (box) => ({ x0_m: box[0], z0_m: box[1], x1_m: box[2], z1_m: box[3],
+    ...ownLand(site, owner, [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]) });
+  const area = plan.rect ?? [step.from[0], step.from[1], step.from[0], step.from[1]];
+  if (!site.land.mayWork(owner, area)) return { stop: 'no_rights', detail: rightsDetail(area) };
   const work = thing.work ??= { lane: -1, phase: 'cut', dug: false };
   const test = legs(site, thing, model);
   // A machine goes into the cut empty and comes out full. It only takes a lane
@@ -145,12 +183,19 @@ export function* dig(site, thing, model, step, t) {
     if (leg && distance(leg.end.pos, exit) <= NEAR_M) return { current: leg };
     if (leg) return { stop: 'no_charge' };
     const mouths = [exit, ...lanes.map((c) => plan.point(c, -reach)).sort((p, q) => distance(state.pos, p) - distance(state.pos, q) || p[0] - q[0] || p[1] - q[1]).slice(0, 4)];
+    let last = null;
     for (const mouth of mouths) {
       const move = yield* drive(site, { ...thing, work: { travel: 0 } }, model, mouth, t, true);
       if (move.current) return move;
+      last = move;
     }
     work.stuck = (work.stuck ?? 0) + 1;
-    if (work.stuck > 40) return { stop: 'no_exit' };
+    if (work.stuck > 40) {
+      // Down in its cut with every way out tried, again and again.
+      return { stop: 'no_exit', detail: { why: 'no lane mouth of the cut could be reached from where the machine stands', tries: work.stuck,
+        mouths: mouths.map((p) => p.map((v) => Math.round(v * 100) / 100)), last_stop: last?.stop ?? null,
+        ...(last?.detail?.blocker !== undefined && { blocker: last.detail.blocker }), ...(last?.detail?.parcel && { parcel: last.detail.parcel }) } };
+    }
     return { wait: 'reserved', box: plan.rect, until: t + 15000 };
   }
   if (work.phase === 'leave') {
@@ -212,6 +257,8 @@ export function* dig(site, thing, model, step, t) {
   // Why a lane with soil left was passed over: something in the way, or only
   // the pit's own walls (`benched`: the machine cannot stand that close to them).
   let chosen = null, busy = null, rights = false, hindered = false, benched = false, finished = 0;
+  // Why lanes were passed over, for a dig_blocked stop to say.
+  const passed = { lanes_shut: 0, lanes_rock: 0, lanes_too_hard: 0, lanes_occupied: 0, lanes_too_steep: 0 };
   const wait = (box, until) => {
     if (!busy || until < busy.until) busy = { box, until };
   };
@@ -223,7 +270,7 @@ export function* dig(site, thing, model, step, t) {
     const open = [];
     for (let j = 0; j < lanes.length; j++) {
       if (j && j % 4 === 0) yield;
-      if (work.shut?.[j]) { hindered = true; continue; }
+      if (work.shut?.[j]) { hindered = true; passed.lanes_shut++; continue; }
       const run = stretch(lanes[j]);
       if (run) open.push({ j, run });
       else finished++;
@@ -234,18 +281,18 @@ export function* dig(site, thing, model, step, t) {
   let tried = 0;
   for (const entry of order) {
     const j = entry.j;
-    if (work.shut?.[j]) { hindered = true; continue; }
+    if (work.shut?.[j]) { hindered = true; passed.lanes_shut++; continue; }
     if (tried++) yield;
     const run = entry.run ?? stretch(lanes[j]);
     if (!run) continue;
     const from = plan.point(lanes[j], run.from), to = plan.point(lanes[j], run.to);
     const soil = stripSoil(ground, from, to);
-    if (!soil) { hindered = true; continue; }
+    if (!soil) { hindered = true; passed.lanes_rock++; continue; }
     const stand = plan.point(lanes[j], run.from - reach);
     const back = plan.point(lanes[j], run.from - reach - Math.max(0.5, model.wheelbase_m));
     const slope = (ground.heightAt(stand[0], stand[1]) - ground.heightAt(back[0], back[1])) / Math.max(0.5, model.wheelbase_m);
     const perf = digPerformance(model, loadKg, Math.min(run.most, model.cutter.max_depth_m), model.cutter.width_m, slope, soil);
-    if (!perf) { hindered = true; continue; }
+    if (!perf) { hindered = true; passed.lanes_too_hard++; continue; }
     const strip = run.to > run.from;
     const bite = {
       kind: 'dig', rule: 2, x: from[0], z: from[1], ...(strip && { x2: to[0], z2: to[1] }), radius: plan.radius,
@@ -256,7 +303,7 @@ export function* dig(site, thing, model, step, t) {
     };
     ground.spread(bite);
     const box = biteBounds(bite);
-    if (!site.land.mayWork(owner, box)) { rights = true; continue; }
+    if (!site.land.mayWork(owner, box)) { rights = box; continue; }
     // The strip itself, inside the rectangle: where a crew mate must not be
     // standing, and what nobody else's cut may be about to touch.
     const core = [Math.min(from[0], to[0]) - plan.radius, Math.min(from[1], to[1]) - plan.radius,
@@ -272,19 +319,19 @@ export function* dig(site, thing, model, step, t) {
     const pass = t + Math.ceil(((run.to - run.from) / perf.speed_mps + 2) * 1000);
     const standing = site.protect(thing, box, t, core, pass);
     if (standing === 'passing' || standing === 'yield') { wait(box, t + 2000); continue; }
-    if (standing) { hindered = true; continue; }
+    if (standing) { hindered = true; passed.lanes_occupied++; continue; }
     // The pass carries the machine along the lane to where it stands for the
     // end of the strip. It must be able to stand all that way with a full hopper.
     const mouth = plan.point(lanes[j], -reach);
     if (!(loaded.edge(mouth, plan.point(lanes[j], run.to - reach)) > 0)) {
-      if (!strip || !(loaded.edge(mouth, stand) > 0)) { benched = true; continue; }
+      if (!strip || !(loaded.edge(mouth, stand) > 0)) { benched = true; passed.lanes_too_steep++; continue; }
       // Only part of the way: take the strip as far as the ground carries it.
       let reachable = run.from;
       while (reachable + 1 < run.to && loaded.edge(mouth, plan.point(lanes[j], reachable + 1 - reach)) > 0) {
         reachable += 1;
         if (reachable % 3 === 0) yield;
       }
-      if (reachable <= run.from) { benched = true; continue; }
+      if (reachable <= run.from) { benched = true; passed.lanes_too_steep++; continue; }
       const to2 = plan.point(lanes[j], reachable);
       const { spread_m, ...shorter } = bite;
       const cut = ground.spread({ ...shorter, x2: to2[0], z2: to2[1] });
@@ -303,7 +350,10 @@ export function* dig(site, thing, model, step, t) {
     // A pit is finished when all that is left is the bench along its own
     // walls. Ground too steep to enter anywhere is a different matter.
     const steep = benched && !(work.lane < 0 && finished > 0);
-    return yield* leave(work.dug ? { advance: true } : { stop: rights ? 'no_rights' : hindered || steep ? 'dig_blocked' : 'nothing_to_dig' });
+    const stop = rights ? 'no_rights' : hindered || steep ? 'dig_blocked' : 'nothing_to_dig';
+    const detail = stop === 'no_rights' ? rightsDetail(rights) : stop === 'dig_blocked' ? { lanes: lanes.length, ...passed, ...shutCauses(work.shut, 'lanes_shut_'),
+      cutter_width_m: model.cutter.width_m, cutter_max_depth_m: model.cutter.max_depth_m } : undefined;
+    return yield* leave(work.dug ? { advance: true } : { stop, ...(detail && { detail }) });
   }
 
   const { j, run, perf, stand } = chosen;
@@ -320,13 +370,13 @@ export function* dig(site, thing, model, step, t) {
         return { current: leg };
       }
       if (leg) return { stop: 'no_charge' };
-      work.shut = { ...work.shut, [j]: true };
+      work.shut = { ...work.shut, [j]: { cause: 'not_drivable' } };
       return outside ? { skip: true } : yield* leave({ skip: true });
     }
     if (!outside) return yield* leave({ skip: true });
     const move = yield* drive(site, thing, model, entry, t, true);
     if (move.stop === 'no_path' || move.stop === 'no_entry') {
-      thing.work = { ...thing.work, route: null, travel: 0, shut: { ...work.shut, [j]: true } };
+      thing.work = { ...thing.work, route: null, travel: 0, shut: { ...work.shut, [j]: noWay(entry, move) } };
       return { skip: true };
     }
     return move;
@@ -344,12 +394,12 @@ export function* dig(site, thing, model, step, t) {
       const to = plan.point(c, run.from + length);
       const { spread_m, ...shorter } = bite;
       bite = ground.spread({ ...shorter, x2: to[0], z2: to[1], cap_m3: cap });
-      if (!site.land.mayWork(owner, biteBounds(bite))) return { stop: 'no_rights' };
+      if (!site.land.mayWork(owner, biteBounds(bite))) return { stop: 'no_rights', detail: rightsDetail(biteBounds(bite)) };
     } else bite = { ...bite, cap_m3: cap };
     edit = site.prepare(bite);
   }
   if (edit.volume_m3 <= EPS) {
-    work.shut = { ...work.shut, [j]: true };
+    work.shut = { ...work.shut, [j]: { cause: 'nothing_left' } };
     return { skip: true };
   }
   const length = bite.x2 === undefined ? 0 : distance([bite.x, bite.z], [bite.x2, bite.z2]);
@@ -390,6 +440,7 @@ export function* dump(site, thing, model, step, t) {
     const away = distance(state.pos, centre) > EPS ? Math.atan2(state.pos[1] - centre[1], state.pos[0] - centre[0]) : 0;
     const start = Math.round(away / (2 * Math.PI / BEARINGS));
     let rights = 0, tried = 0, busy = null;
+    const sides = { sides_piled_full: 0, sides_occupied: 0, sides_no_stand: 0 };
     for (let k = 0; k < BEARINGS && !work.dump; k++) {
       // Nearest side first, then alternately either way round the pile.
       const index = ((start + (k % 2 ? (k + 1) / 2 : -k / 2)) % BEARINGS + BEARINGS) % BEARINGS;
@@ -400,7 +451,7 @@ export function* dump(site, thing, model, step, t) {
       // The toe: the first bare ground going out from the centre.
       let toe = 0;
       while (toe <= radius && pile(centre[0] + toe * ux, centre[1] + toe * uz) > 0.05) toe += 0.5;
-      if (toe > radius - 1) continue;
+      if (toe > radius - 1) { sides.sides_piled_full++; continue; }
       const at = Math.max(0, toe - 0.25);
       const p = [centre[0] + at * ux, centre[1] + at * uz], q = [p[0] + reach * ux, p[1] + reach * uz];
       const bite = ground.spread({ kind: 'dump', rule: 2, x: p[0], z: p[1], soil });
@@ -410,7 +461,8 @@ export function* dump(site, thing, model, step, t) {
       if (held) { if (!busy || held.until < busy.until) busy = held; continue; }
       const standing = site.protect(thing, box, t, [p[0] - 1.5, p[1] - 1.5, p[0] + 1.5, p[1] + 1.5], lands + 60000);
       if (standing === 'passing') { busy ??= { box, until: t + 2000 }; continue; }
-      if (standing || !site.land.mayEnter(owner, q[0], q[1])) continue;
+      if (standing) { sides.sides_occupied++; continue; }
+      if (!site.land.mayEnter(owner, q[0], q[1])) { sides.sides_no_stand++; continue; }
       work.dump = { p, q, index };
     }
     if (!work.dump && busy) {
@@ -424,31 +476,37 @@ export function* dump(site, thing, model, step, t) {
       }
       return { wait: 'reserved', box: busy.box, until: busy.until };
     }
-    if (!work.dump) return { stop: tried && rights === tried ? 'no_rights' : 'dump_full' };
+    if (!work.dump) {
+      const stop = tried && rights === tried ? 'no_rights' : 'dump_full';
+      // Sides shut on earlier tries are not tried again: say why they were.
+      return { stop, detail: { pos: centre, radius_m: radius, sides: BEARINGS, sides_tried: tried, sides_off_your_land: rights, ...sides,
+        sides_shut: Object.keys(work.full ?? {}).length, ...shutCauses(work.full, 'sides_shut_'),
+        ...(stop === 'no_rights' && ownLand(site, owner, centre)) } };
+    }
   }
 
   const { p, q, index } = work.dump;
-  const shut = () => {
-    thing.work = { full: { ...work.full, [index]: true } };
+  const shut = (why) => {
+    thing.work = { full: { ...work.full, [index]: why } };
     return { skip: true };
   };
   if (distance(state.pos, q) > 0.3) {
     const move = yield* drive(site, thing, model, q, t, true);
-    return move.stop === 'no_path' || move.stop === 'no_entry' ? shut() : move;
+    return move.stop === 'no_path' || move.stop === 'no_entry' ? shut(noWay(q, move)) : move;
   }
   const bite = ground.spread({ kind: 'dump', rule: 2, x: p[0], z: p[1], soil });
   const box = biteBounds(bite);
-  if (!site.land.mayWork(owner, box)) return shut();
+  if (!site.land.mayWork(owner, box)) return shut({ cause: 'off_your_land' });
   // Look again now that the load is about to tip: someone may have come to
   // stand here since this side was chosen.
   const standing = site.protect(thing, box, t, [p[0] - 1.5, p[1] - 1.5, p[0] + 1.5, p[1] + 1.5], lands);
   if (standing === 'passing') return { wait: 'reserved', box, until: t + 2000 };
-  if (standing) return shut();
+  if (standing) return shut({ cause: 'occupied' });
   const taken = site.reserve(thing, box, lands);
   if (taken === 'plan_boundary') return { wait: taken };
   if (taken) return { wait: 'reserved', box: taken.box, until: taken.until };
   const edit = site.prepare(bite);
-  if (edit.volume_m3 <= EPS) return shut();
+  if (edit.volume_m3 <= EPS) return shut({ cause: 'nothing_left' });
   const cost = unloadCost(model, edit.soil);
   if (state.battery_Wh < cost.energy) return { stop: 'no_charge' };
   thing.work = { full: work.full };

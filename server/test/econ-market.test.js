@@ -178,7 +178,7 @@ test('holds block pay and other takes, and a buy hold is paid, cancelled or rele
   const trade = take(b, wanted, { thing: 'sale' });
   assert.deepEqual([trade.price_J, h.world.get('sale').thing.owner.id], [480 * MJ, a.id]);
   assert.equal(balance(a).held_J, 0);
-  assert.deepEqual(reads.market(site, 'trades').trades, [trade]);
+  assert.deepEqual(reads.market(site, 'trades').trades, [{ ...trade, buyer_name: a.name, seller_name: b.name }]);
   assert.equal(econ.market.holds().length, 0);
   const cancelled = buy(a, 15 * MJ);
   close(a, cancelled, 'cancel');

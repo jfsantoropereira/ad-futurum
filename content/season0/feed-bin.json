@@ -1,7 +1,7 @@
 {
   "format": "adf/0",
   "name": "Feed bin",
-  "kind": "machine",
+  "kind": "structure",
   "parts": [
     { "type": "box", "size": [4.4, 0.2, 3.2], "pos": [0, 0.1, 0], "material": "steel", "shell": 0.008, "color": "#2b2d31" },
     { "type": "hopper", "size": [4, 1.4, 3], "pos": [0, 0.9, 0], "material": "steel", "shell": 0.008, "color": "#8d9197" },

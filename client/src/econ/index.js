@@ -253,7 +253,7 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
       const banks = (d?.things ?? []).filter((t) => t.kind === 'placement' && t.battery_Wh > 0).reduce((s, t) => s + t.battery_Wh * 3600, 0);
       fill(
         h('div.econ-head', h('b', 'PLOT'), h('span', S.nameOf(p.owner?.id)), close),
-        h('div.econ-kv', h('i', 'SIZE'), h('span.num', `${Math.round(w)} × ${Math.round(hgt)} m`), h('i', 'SHIP'), h('span.num', String(p.ship ?? '—')), h('i', p.open ? 'OPEN' : 'CLOSED')),
+        h('div.econ-kv', h('i', 'SIZE'), h('span.num', `${Math.round(w)} × ${Math.round(hgt)} m`), h('i', 'SHIP'), h('span.num', String(p.ship_number ?? p.ship ?? '—')), h('i', p.open ? 'OPEN' : 'CLOSED')),
         offerLine(d?.market),
         table([{ label: 'ON IT' }, { label: 'TO MAKE', num: true }], (d?.things ?? []).map((t) => ({
           cells: [t.name.toUpperCase() + (t.owner?.id !== p.owner?.id ? ' · ' + S.nameOf(t.owner?.id) : '') + (t.away ? ' · AWAY' : ''), joules(t.cost_J)],

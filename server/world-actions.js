@@ -102,14 +102,18 @@ export function stepVisit(site, thing, sourceId, time, kind, order) {
 }
 
 export const powerQueue = (reason) => reason === 'charger_queue' || reason === 'bank_queue';
+// Waits a visitor spends beside what it came for: a power source, or a bin
+// that is busy or full.
+export const visitQueue = (reason) => powerQueue(reason) || reason === 'receiver_busy' || reason === 'bin_full';
 
 export function standingVisit(thing, leg) {
-  if (['charge', 'discharge', 'transfer'].includes(leg?.kind) || leg?.kind === 'waiting' && powerQueue(leg.reason)) {
+  if (['charge', 'discharge', 'transfer'].includes(leg?.kind) || leg?.kind === 'waiting' && visitQueue(leg.reason)) {
     return thing.visit;
   }
 }
 
-export function mayStand(site, thing, model, pos, visit, lessor = site.lessor?.(thing.id)) {
+// The plot a visit lets this machine stand on at `pos`: the source's plot, in range of it.
+function visitPlotAt(site, thing, model, pos, visit) {
   const radius = radiusOf(thing, model);
   const source = visit && site.things.get(visit.source);
   const delivery = visit?.kind === 'transfer';
@@ -117,7 +121,44 @@ export function mayStand(site, thing, model, pos, visit, lessor = site.lessor?.(
   const range = delivery ? PROGRAM_LIMITS.transfer_range_m : PROGRAM_LIMITS.charge_range_m;
   const inRange = plot && plot.id === visit.plot &&
     distance(pos, source.state.pos) <= radius + radiusOf(source, site.model(source.design_id)) + range;
-  return site.land.mayEnter(thing.owner.id, ...pos, radius, inRange ? plot.id : undefined, lessor);
+  return inRange ? plot.id : undefined;
+}
+
+export function mayStand(site, thing, model, pos, visit, lessor = site.lessor?.(thing.id)) {
+  return site.land.mayEnter(thing.owner.id, ...pos, radiusOf(thing, model), visitPlotAt(site, thing, model, pos, visit), lessor);
+}
+
+/**
+ * The parcel that keeps this machine from standing at `pos`, as mayStand() judges it:
+ * any its footprint touches that does not admit it (its owner's, a lessor's, the visit's
+ * in range). The lowest ID when there are several, so a stored detail replays the same.
+ */
+export function refusingParcel(site, thing, model, pos, visit = null) {
+  const radius = radiusOf(thing, model), lessor = site.lessor?.(thing.id) ?? null;
+  const admitted = visitPlotAt(site, thing, model, pos, visit);
+  return site.land.near(bounds(pos, pos, radius))
+    .filter((p) => !site.land.admits(thing.owner.id, p, admitted, lessor) && site.land.holds(p, pos[0], pos[1], radius))
+    .sort(byId)[0] ?? null;
+}
+
+/**
+ * The owner's nearest bank (or generator, for an owner with no banks, whose output then
+ * goes to machines) and how close a machine at `pos` must be to charge from it: no
+ * nearer than reach_m between centres, as charge() judges it.
+ */
+export function nearestSource(site, thing, model, pos) {
+  const roster = site.power.get(thing.owner.id);
+  const ids = roster?.banks.size ? [...roster.banks.keys()] : [...roster?.generators.keys() ?? []];
+  let best = null;
+  for (const id of ids.sort()) {
+    const source = site.things.get(id);
+    if (!source) continue;
+    const gap = distance(pos, source.state.pos), reach = radiusOf(thing, model) + radiusOf(source, site.model(source.design_id)) + PROGRAM_LIMITS.charge_range_m;
+    if (!best || gap - reach < best.gap - best.reach) best = { id, gap, reach };
+  }
+  // in_reach is judged on the exact figures; only what is shown is rounded.
+  return best ? { nearest_source: best.id, nearest_source_m: Math.round(best.gap * 10) / 10, reach_m: Math.round(best.reach * 10) / 10,
+    in_reach: best.gap <= best.reach } : { nearest_source: null, in_reach: false };
 }
 
 // What stops a straight drive: a fixed placement's keep-out, a parcel closed
@@ -477,7 +518,125 @@ function waypoint(site, owner, from, target, direct, lessor) {
   return pointToward(from, target, 224 / direct);
 }
 
+const round2 = (v) => Math.round(v * 100) / 100;
+const roundPos = (p) => [round2(p[0]), round2(p[1])];
+// A stop's detail is stored and replayed: candidates are taken in an order that
+// depends only on where they are and their IDs, never on how sets were filled.
+const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+const nearestEdge = (point) => (a, b) => (distance(point, a.center) - a.r) - (distance(point, b.center) - b.r) || byId(a, b);
+
+/**
+ * What stands in a drive's way, for the detail of a no_path or no_entry stop. For
+ * no_entry, first the parcel at the target where this owner may not stop, open or
+ * closed. Then the keep-out of a placement over the target (or on the straight line
+ * to it), or a parcel closed to this owner, with whose it is, its size and the
+ * nearest point clear of it. `destination` is the thing the drive approaches (a bin,
+ * a bank): never named as what is in the way.
+ */
+export function routeDetail(site, thing, model, target, visit = null, { stop = 'no_path', destination } = {}) {
+  const from = thing.state.pos, radius = radiusOf(thing, model), owner = thing.owner.id;
+  const lessor = site.lessor?.(thing.id) ?? null, direct = distance(from, target);
+  const detail = { target: roundPos(target), distance_m: round2(direct) };
+  if (direct > ROUTE_LIMITS.max_m) detail.route_search_m = ROUTE_LIMITS.max_m;
+  const parcelDetail = (parcel, at) => {
+    const [x0, z0, x1, z1] = parcel.rect, pad = radius + 0.5;
+    // Ties go to the first side in this fixed order: west, east, south, north.
+    const out = [[x0 - pad, at[1]], [x1 + pad, at[1]], [at[0], z0 - pad], [at[0], z1 + pad]]
+      .reduce((best, p) => distance(p, at) < distance(best, at) ? p : best);
+    return Object.assign(detail, { parcel: parcel.id, parcel_kind: parcel.kind, parcel_owner: parcel.owner.name,
+      parcel_open: Boolean(parcel.open), nearest_clear: roundPos(out) });
+  };
+  if (stop === 'no_entry') {
+    // A machine may cross an open plot of another owner's but never stop on it.
+    const spots = destination ? [target, destination.center] : [target];
+    for (const at of spots) {
+      const parcel = refusingParcel(site, thing, model, at, visit);
+      if (parcel) return parcelDetail(parcel, at);
+    }
+  }
+  const skip = (entry) => destination && entry.center[0] === destination.center[0] && entry.center[1] === destination.center[1];
+  // Keep-outs over the target, or else the nearest one across a short straight line to it.
+  const near = site.space.entries.size ? site.space.find(bounds(target, target, radius), thing.id).filter((e) => !skip(e)) : [];
+  let hit = near.filter(({ center, r }) => distance(target, center) < r + radius).sort(nearestEdge(target))[0];
+  if (!hit && direct <= 512 && site.space.entries.size) {
+    const along = site.space.find(bounds(from, target, radius), thing.id)
+      .filter((e) => !skip(e)).filter(({ center, r }) => intersectsCircle(from, target, ...center, r + radius) && distance(from, center) >= r + radius);
+    hit = along.sort(nearestEdge(from))[0];
+  }
+  if (hit) {
+    const blocker = site.things.get(hit.id), spec = blocker && site.model(blocker.design_id);
+    const span = distance(from, hit.center), clear = hit.r + radius + 0.5;
+    const ux = span > EPS ? (from[0] - hit.center[0]) / span : 1, uz = span > EPS ? (from[1] - hit.center[1]) / span : 0;
+    Object.assign(detail, { blocker: hit.id, blocker_owner: blocker?.owner.name ?? null, blocker_pos: roundPos(hit.center),
+      keep_out_m: round2(hit.r), clearance_m: round2(hit.r + radius), inside_keep_out: distance(target, hit.center) < hit.r + radius,
+      nearest_clear: roundPos([hit.center[0] + ux * clear, hit.center[1] + uz * clear]) });
+    // A bank or generator is reached by charging from it, not by driving to it (N6).
+    if (spec && (spec.battery_Wh > 0 || spec.solar_W > 0 || spec.reactor_W > 0)) {
+      Object.assign(detail, { charge_range_m: PROGRAM_LIMITS.charge_range_m,
+        hint: `to charge from ${hit.id}, use a charge step with source ${hit.id}: the machine drives to within charge_range_m of the keep-out edge by itself` });
+    }
+    return detail;
+  }
+  const parcel = site.land.near(bounds(target, target, radius))
+    .filter((p) => site.land.closedTo(owner, p, visit?.plot, lessor) && site.land.holds(p, target[0], target[1], radius)).sort(byId)[0];
+  if (parcel) return parcelDetail(parcel, target);
+  return Object.assign(detail, { blocker: null });
+}
+
+// A drive that cannot go says what is in its way.
 export function* drive(site, thing, model, target, t, localWork = false, visit = null, destination) {
+  const result = yield* driveTo(site, thing, model, target, t, localWork, visit, destination);
+  if (result?.stop !== 'no_path' && result?.stop !== 'no_entry' || result.detail) return result;
+  const detail = routeDetail(site, thing, model, target, visit, { stop: result.stop, destination });
+  // A machine that can make no move at all from where it stands is in a hole, not cut
+  // off by anything on the map: say that first, and how it gets out. Only for a drive
+  // whose stop is kept (work steps try spots and drop the ones they cannot reach).
+  if (result.stop === 'no_path' && !localWork && boxedIn(site, thing, model)) {
+    Object.assign(detail, { stuck_where_it_stands: true,
+      why: 'the machine cannot drive a step from where it stands: the ground around it is too steep for it (a cut or a pit)',
+      hint: 'a dig with escape: [x, z] cuts a ramp out toward that point' + (model.cutter ? '' : '; this machine has no cutter, so another must cut it') });
+  }
+  return { ...result, detail: destination ? { ...detail, sides: approachSides(site, thing, model, target, destination, visit) } : detail };
+}
+
+// Whether no short step in any of eight directions can be driven, keep-outs and plots
+// aside: the ground holds the machine where it is. An explanation: it runs to the end
+// at once, with no meter, so it bills no planning and leaves the plan's slicing as it was.
+function boxedIn(site, thing, model) {
+  if (!model.drive_W || !model.wheels?.length) return false;
+  const quiet = Object.create(site, { meter: { value: null } });
+  const test = legs(quiet, thing, model), [x, z] = thing.state.pos;
+  const run = (steps) => { let next = steps.next(); while (!next.done) next = steps.next(); return next.value; };
+  for (let k = 0; k < 8; k++) {
+    const a = k * Math.PI / 4, to = [x + 3 * Math.cos(a), z + 3 * Math.sin(a)];
+    if (!test.allowed(...to)) continue;
+    if (run(test.edgeSteps(thing.state.pos, to)) > 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Every side of a placement an approach may use, nearest first, and what keeps a machine
+ * from each: a plot it may not stand on, a keep-out (whose, and its radius), ground it
+ * cannot stand on (ice, the map's edge), or nothing ('clear': the drive aims for the
+ * nearest clear side, and found no route there). Read from the map; nothing is searched.
+ */
+function approachSides(site, thing, model, preferred, destination, visit) {
+  const radius = radiusOf(thing, model), test = legs(site, thing, model);
+  const own = (e) => e.center[0] === destination.center[0] && e.center[1] === destination.center[1];
+  return approachPoints(preferred, destination).map((p) => {
+    const side = { pos: roundPos(p) };
+    const parcel = refusingParcel(site, thing, model, p, visit);
+    if (parcel) return { ...side, blocked_by: 'plot', parcel: parcel.id, parcel_owner: parcel.owner.name };
+    const hit = site.space.entries.size ? site.space.find(bounds(p, p, radius), thing.id)
+      .filter((e) => !own(e) && distance(p, e.center) < e.r + radius).sort(nearestEdge(p))[0] : null;
+    if (hit) return { ...side, blocked_by: 'keep_out', blocker: hit.id, keep_out_m: round2(hit.r) };
+    if (!test.allowed(...p)) return { ...side, blocked_by: 'ground' };
+    return { ...side, blocked_by: 'clear' };
+  });
+}
+
+function* driveTo(site, thing, model, target, t, localWork = false, visit = null, destination) {
   const { state } = thing, owner = thing.owner.id;
   const lessor = site.lessor?.(thing.id) ?? null;
   const goals = destination && approachPoints(target, destination);
@@ -490,7 +649,10 @@ export function* drive(site, thing, model, target, t, localWork = false, visit =
   const direct = distance(state.pos, target);
   if (direct <= EPS) return { advance: true };
   if (!model.drive_W || !model.wheels.length) return { stop: 'blocked' };
-  if (state.battery_Wh <= EPS) return { stop: 'no_charge' };
+  if (state.battery_Wh <= EPS) {
+    // It cannot drive to a charger: only one already within reach can charge it.
+    return { stop: 'no_charge', detail: { why: 'the battery is empty', battery_Wh: 0, ...nearestSource(site, thing, model, state.pos) } };
+  }
   const travel = thing.work?.travel ?? 0;
   if (localWork && travel > TRAVEL_LIMIT_M) return { stop: 'no_path' };
   // A machine does not go and stand where a cut or a load is about to land. It
@@ -707,7 +869,12 @@ function* quarryDig(site, thing, model, step, t) {
   const owner = thing.owner.id, lessor = site.lessor?.(thing.id);
   const radius = radiusOf(thing, model);
   const mayEnter = (p) => site.land.mayEnter(owner, ...p, radius, undefined, lessor);
-  if (!mayEnter(mouth)) return { stop: 'no_exit' };
+  const where = (p) => p.map((v) => Math.round(v * 100) / 100);
+  if (!mayEnter(mouth)) {
+    const parcel = refusingParcel(site, thing, model, mouth);
+    return { stop: 'no_exit', detail: { why: 'the mouth of the lane it would back out of is on land it may not stand on', mouth: where(mouth),
+      ...(parcel && { parcel: parcel.id, parcel_owner: parcel.owner.name }) } };
+  }
   const ground = result.edit ? site.ground.fork() : site.ground;
   if (result.edit) ground.merge(result.edit);
   const reverse = legs({ ...site, ground }, thing, model, model.hopper_kg);
@@ -716,7 +883,8 @@ function* quarryDig(site, thing, model, step, t) {
   const { path } = yield* searchLocalRoute(pos, mouth, {
     edge: reverse.edgeSteps, blocked, minGrid_m: 1, maxExpansions: 64, maxSamples: 2000,
   });
-  if (!path) return { stop: 'no_exit' };
+  if (!path) return { stop: 'no_exit', detail: { why: 'with a full hopper it could not back out of the cut to the lane\'s mouth: too steep, or blocked',
+    from: where(pos), mouth: where(mouth), hopper_kg: model.hopper_kg } };
   return { ...result, retreats: path.slice(1).map((end, i) => bounds(path[i], end, radius)) };
 }
 
@@ -759,10 +927,16 @@ function* escapeRamp(site, thing, model, target, t) {
   if (left <= 0.05) return { advance: true };
   const ux = (target[0] - state.pos[0]) / left, uz = (target[1] - state.pos[1]) / left;
   if (!thing.work?.plane) {
-    if (left > PROGRAM_LIMITS.dig_span_m) return { stop: 'no_exit' };
+    if (left > PROGRAM_LIMITS.dig_span_m) {
+      return { stop: 'no_exit', detail: { why: 'an escape dig reaches at most dig_span_m', distance_m: Math.round(left * 100) / 100, dig_span_m: PROGRAM_LIMITS.dig_span_m } };
+    }
     const at = stance(ground, model, ...state.pos, ux, uz, {}).height;
     const grade = (ground.heightAt(...target) - at) / left;
-    if (Math.abs(grade) > 0.8 * slopeLimit(model, model.hopper_kg, 'graded')) return { stop: 'no_exit' };
+    const limit = 0.8 * slopeLimit(model, model.hopper_kg, 'graded');
+    if (Math.abs(grade) > limit) {
+      return { stop: 'no_exit', detail: { why: 'the ramp to the escape point would be steeper than the machine climbs with a full hopper',
+        grade: Math.round(grade * 1000) / 1000, max_grade: Math.round(limit * 1000) / 1000 } };
+    }
     thing.work = { plane: [...state.pos, at, grade * ux, grade * uz] };
   }
   const radius = radiusOf(thing, model), lessor = site.lessor?.(thing.id);
@@ -808,7 +982,9 @@ function* escapeRamp(site, thing, model, target, t) {
       battery_Wh: state.battery_Wh - energy, soil: state.soil.map((v, i) => Math.max(0, v + edit.soil[i])) }, { bite }), edit };
   }
   if (!rights) return { stop: 'no_rights' };
-  return room <= EPS ? yield* rampSpoil(site, thing, model, ux, uz, t) : { stop: 'no_exit' };
+  return room <= EPS ? yield* rampSpoil(site, thing, model, ux, uz, t)
+    : { stop: 'no_exit', detail: { why: 'the ramp toward the escape point can be neither cut nor filled further: something stands on it, or it is done but cannot be driven',
+      target: target.map((v) => Math.round(v * 100) / 100) } };
 }
 
 // Try other positions in range when the nearest side of a placement faces
@@ -827,34 +1003,71 @@ function* transfer(site, thing, model, step, t, visit) {
   const { state } = thing;
   if (volumeOf(state.soil) <= EPS) return { advance: true };
   const work = thing.work ??= { since: t };
-  // Wait for the receiver in one piece. It wakes this machine when it starts to load.
+  // Wait for the receiver in one piece. It wakes this machine when it starts
+  // to load, or for a bin, when the bin's own work ends.
   const deadline = work.since + Math.ceil(step.seconds * 1000);
-  const waiting = (until = deadline) => t >= deadline
-    ? { stop: 'no_receiver' } : { wait: 'receiver', until: Math.min(until, deadline), peer: step.to };
+  // A paid load waits no longer than its order lasts: then it is looked up again and found gone.
+  let expires = Infinity;
   const other = site.things.get(step.to);
-  if (!other || other.id === thing.id || !other.deployed || other.designHold || other.booksHold) return { stop: 'no_receiver' };
+  // Why no receiver: the plain cause and the numbers behind it.
+  const none = (why, more) => ({ stop: 'no_receiver', detail: { to: step.to, why, ...more } });
+  const m3 = (v) => Math.max(0, Math.floor(v * 1000) / 1000);
+  const waiting = (until = deadline, reason = 'receiver', room) => {
+    if (t >= deadline) {
+      // The deadline counts from the step's start, the drive to the receiver included.
+      const gap = other ? Math.max(0, distance(state.pos, other.state.pos) - radiusOf(thing, model) -
+        radiusOf(other, site.model(other.design_id)) - PROGRAM_LIMITS.transfer_range_m) : null;
+      return none(gap > EPS ? 'its seconds ran out before it reached the receiver' : 'its seconds ran out while it waited beside the receiver',
+        { seconds: step.seconds, elapsed_s: Math.round((t - work.since) / 1000), waiting_for: reason,
+          ...(gap !== null && { still_to_drive_m: Math.round(gap * 10) / 10 }), ...(room !== undefined && { room_m3: m3(room) }) });
+    }
+    return { wait: reason, until: Math.max(t + 1, Math.min(until, deadline, expires)), peer: step.to, ...(room !== undefined && { room_m3: m3(room) }) };
+  };
+  if (!other) return none('no such thing at this site');
+  if (other.id === thing.id) return none('a machine cannot transfer to itself');
+  if (!other.deployed) return none('the receiver is not deployed');
+  if (other.designHold || other.booksHold) return none('the receiver is held (an invalid design or a books error)');
   const foreign = other.owner.id !== thing.owner.id, order = step.order ?? work.delivery_order_id;
   const quote = foreign && deliveryQuote(site, thing, other, t, state.soil, order);
-  if (foreign && !quote || !foreign && order !== undefined) return { stop: 'no_receiver' };
-  if (quote) work.delivery_order_id = quote.tag.id;
+  if (foreign && !quote) {
+    // What is left of the order, looked up without the load: gone, too little room, or another soil.
+    const open = order !== undefined ? site.delivery?.(thing.owner.id, other, t, order) : null, load = volumeOf(state.soil);
+    const why = order === undefined ? 'another owner\'s bin takes soil only for an open delivery order that fits the load'
+      : !open ? 'the order is gone: filled, cancelled or expired'
+        : load - open.m3 > 4 * Number.EPSILON * open.m3 ? 'the order has less left than the load, and a paid load goes in whole'
+          : 'the order does not take this soil';
+    return none(why, { ...(order !== undefined && { order, order_open: Boolean(open), order_left_m3: m3(open?.m3 ?? 0) }), load_m3: m3(load),
+      ...(open?.tag?.soil && { order_soil: open.tag.soil }) });
+  }
+  if (!foreign && order !== undefined) return none('an order is for another owner\'s bin; this one is yours', { order });
+  if (quote) {
+    work.delivery_order_id = quote.tag.id;
+    if (Number.isFinite(quote.expires)) expires = quote.expires;
+  }
   const spec = site.model(other.design_id);
-  if (!(spec.hopper_m3 > 0)) return { stop: 'no_receiver' };
+  if (!(spec.hopper_m3 > 0)) return none('the receiver has no hopper');
   const plan = other.resume ? [] : other.plan ?? [], active = plan[planIndex(plan, t)];
-  const receiving = other.kind === 'placement'
-    ? !active : active?.kind === 'load' && active.t0 <= t && !active.take;
-  if (!receiving) return waiting();
+  const bin = other.kind === 'placement';
+  // A building fabricator is settled to no plan between its power rounds: its
+  // program and build say it is still busy.
+  const receiving = bin ? !active && !other.program && !other.fabrication : active?.kind === 'load' && active.t0 <= t && !active.take;
+  if (!bin && !receiving) return waiting();
   // A feed bin has room for what it has used up since it was last filled.
-  const at = other.kind === 'placement' ? site.binState(other, t) : active.start;
+  const at = bin ? site.binState(other, t) : active.start;
   const clearance = radiusOf(thing, model) + radiusOf(other, spec), span = distance(state.pos, at.pos);
   if (span > clearance + PROGRAM_LIMITS.transfer_range_m) {
     // Mobile receivers rendezvous at their chosen loading point. A stationary
-    // bin is a destination in its own right, even when both pieces are ours.
-    if (other.kind !== 'placement') return waiting();
+    // bin is a destination in its own right, even when both pieces are ours:
+    // drive there first, busy or not, and wait beside it.
+    if (!bin) return waiting();
     const port = approach(state.pos, at.pos, clearance + PROGRAM_LIMITS.transfer_range_m / 2, span);
     return yield* drive(site, thing, model, port, t, false, visit, { center: at.pos, gap: distance(at.pos, port) });
   }
   const load = volumeOf(state.soil), carried = publicState(at), room = hopperSpace(spec, carried);
-  if (foreign && load - room > EPS) return { stop: 'no_receiver' };
+  // A bin with work of its own (a fabricator building) takes no soil until it is done.
+  if (!receiving) return waiting(deadline, 'receiver_busy', room);
+  const full = (until) => bin ? waiting(until, 'bin_full', room) : waiting(until);
+  if (foreign && load - room > EPS) return none('a paid load goes in whole, and the bin has no room for it', { load_m3: m3(load), room_m3: m3(room) });
   const rate = !foreign && site.feeds?.get(other.id);
   if (rate) {
     const density = soilDensity('regolith');
@@ -864,18 +1077,18 @@ function* transfer(site, thing, model, step, t, visit) {
       // and weight capacity, up to the transfer's existing deadline.
       const missing = Math.max(carried.load_m3 + batch - spec.hopper_m3,
         carried.load_m3 * (carried.load_kg + batch * density - spec.hopper_kg) / carried.load_kg);
-      return waiting(t + Math.ceil(missing / rate));
+      return full(t + Math.ceil(missing / rate));
     }
   }
-  if (room <= EPS) return waiting();
+  if (room <= EPS) return full();
   const share = foreign ? 1 : Math.min(1, room / load);
   const soil = state.soil.map((v) => v * share);
-  if (!(volumeOf(soil) > EPS)) return waiting();
+  if (!(volumeOf(soil) > EPS)) return full();
   const { seconds, energy } = unloadCost(model, soil);
   if (state.battery_Wh < energy) return { stop: 'no_charge' };
   const duration = minDuration(seconds);
   // Soil moves at the end of unloading. Start only if it can land by expiry.
-  if (foreign && t + duration > quote.expires) return { stop: 'no_receiver' };
+  if (foreign && t + duration > quote.expires) return none('the order expires before the unload would end', { expires_ms: quote.expires, unload_ends_ms: t + duration });
   // The receiver must still be there when the soil lands.
   if (other.kind === 'machine' && active.t1 < t + duration) return waiting();
   return {

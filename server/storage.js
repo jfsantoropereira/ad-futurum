@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { computeDesign, DESIGN_STATS_VERSION } from '../shared/design.js';
-import { ApiError, DESIGN_QUOTA, SITES, YOUNG_QUOTA } from './input.js';
+import { computeDesign, designCapabilities, DESIGN_STATS_VERSION } from '../shared/design.js';
+import { describeDesign } from './landing.js';
+import { ApiError, DESIGN_QUOTA, refusal, SITES, YOUNG_QUOTA } from './input.js';
 import { makeWorldStore } from './world-store.js';
 import { makeEconStore } from './econ/store.js';
 import { startCheckpointer } from './world-wal.js';
@@ -10,6 +11,29 @@ import { makeAccountStore, migrateAccounts } from './account-store.js';
 import { cargoHullOffsets } from '../shared/packer.js';
 
 const now = () => new Date().toISOString();
+
+/**
+ * What is stored beside a design's stats (design_stats.summary_json), from the design
+ * and its computed stats: what lists show, how it packs, what it can do and how it
+ * lands. Pure, so a draft can be judged the same way without storing it (game.js).
+ */
+export function summaryOf(design, stats) {
+  const summary = { name: design.name, kind: design.kind || 'machine', mass_kg: null, cost_J: null, size: null };
+  if (stats.ok) {
+    const { name, kind, mass_kg, cost_J, parts_count, bbox } = stats;
+    const stowed = stats.states?.stowed ?? stats;
+    const center = stowed.bbox.min.map((min, i) => min + stowed.bbox.size[i] / 2);
+    // What a list needs to show what the design can do and whether it can ship, worked
+    // out once here and not per list (game.js): its capabilities, and how it lands.
+    const { model, ...plot } = describeDesign(design, stats);
+    Object.assign(summary, {
+      name, kind, mass_kg, cost_J, parts_count, size: bbox.size,
+      cargo: { size: stowed.bbox.size, center, hull: stowed.hull, hullOffsets: cargoHullOffsets(design, stowed) },
+      caps: designCapabilities(stats), plot,
+    });
+  }
+  return summary;
+}
 
 export function openStore(dataDir, windowDays) {
   const file = path.join(dataDir, 'adf.db');
@@ -84,6 +108,10 @@ export function openStore(dataDir, windowDays) {
     if (!statements.has(query)) statements.set(query, db.prepare(query));
     return statements.get(query);
   };
+  // Counts of changes to what the landing plans from (`holds`) and to stored design stats
+  // (`designs`), for caches of it (server/landing.js). Kept in this process, so they only
+  // grow: a rolled-back transaction bumps both, since what was read inside it is undone.
+  const revisions = { holds: 0, designs: 0 };
   const transaction = (fn) => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -91,7 +119,11 @@ export function openStore(dataDir, windowDays) {
       db.exec('COMMIT');
       return result;
     } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
+      if (db.isTransaction) {
+        db.exec('ROLLBACK');
+        revisions.holds++;
+        revisions.designs++;
+      }
       throw error;
     }
   };
@@ -153,6 +185,24 @@ export function openStore(dataDir, windowDays) {
   const accounts = makeAccountStore(sql, transaction);
   const worldStore = transaction(() => makeWorldStore(db, sql));
   const econ = transaction(() => makeEconStore(db, sql));
+  // Every write in this connection to a table the landing plans from bumps `holds`; a
+  // change or removal of a design's stats bumps both. Triggers that live in this
+  // connection only, like design_total's; another connection's commits are seen
+  // through PRAGMA data_version.
+  db.function('adf_landing_changed', (designs) => {
+    revisions.holds++;
+    if (designs) revisions.designs++;
+    return null;
+  });
+  for (const [table, events, designs] of [['ships', ['INSERT', 'UPDATE', 'DELETE'], 0], ['ship_cargo', ['INSERT', 'UPDATE', 'DELETE'], 0],
+    ['landings', ['INSERT', 'UPDATE', 'DELETE'], 0], ['suspended_accounts', ['INSERT', 'UPDATE', 'DELETE'], 0],
+    ['world_parcels', ['INSERT', 'UPDATE', 'DELETE'], 0], ['design_stats', ['UPDATE', 'DELETE'], 1], ['designs', ['UPDATE', 'DELETE'], 1]]) {
+    for (const event of events) {
+      db.exec(`CREATE TEMP TRIGGER landing_${table}_${event.toLowerCase()} AFTER ${event} ON main.${table}
+        BEGIN SELECT adf_landing_changed(${designs}); END;`);
+    }
+  }
+  const dataVersion = () => sql('PRAGMA data_version').get().data_version;
   // The balance column from before the economy was never money: an account is derived.
   econ.zeroLegacyBalances();
   const opens = Date.now();
@@ -185,16 +235,7 @@ export function openStore(dataDir, windowDays) {
   const designQuery = `FROM designs d JOIN design_owners o ON o.design_id = d.id JOIN players p ON p.id = o.owner_id
     LEFT JOIN design_stats s ON s.design_id = d.id AND s.version = ?`;
   function putStats(id, design, stats) {
-    const summary = { name: design.name, kind: design.kind || 'machine', mass_kg: null, cost_J: null, size: null };
-    if (stats.ok) {
-      const { name, kind, mass_kg, cost_J, parts_count, bbox } = stats;
-      const stowed = stats.states?.stowed ?? stats;
-      const center = stowed.bbox.min.map((min, i) => min + stowed.bbox.size[i] / 2);
-      Object.assign(summary, {
-        name, kind, mass_kg, cost_J, parts_count, size: bbox.size,
-        cargo: { size: stowed.bbox.size, center, hull: stowed.hull, hullOffsets: cargoHullOffsets(design, stowed) },
-      });
-    }
+    const summary = summaryOf(design, stats);
     sql(`INSERT INTO design_stats VALUES (?, ?, ?, ?) ON CONFLICT(design_id) DO UPDATE SET
       version = excluded.version, stats_json = excluded.stats_json, summary_json = excluded.summary_json`)
       .run(id, DESIGN_STATS_VERSION, JSON.stringify(stats), JSON.stringify(summary));
@@ -239,6 +280,18 @@ export function openStore(dataDir, windowDays) {
         WHERE EXISTS (SELECT 1 FROM ship_cargo c WHERE c.ship_id = s.id) GROUP BY site`).all()) ships[site] = count;
       const { players } = sql('SELECT COUNT(DISTINCT account_id) AS players FROM ships').get();
       return { season: 1, window: { opens_at, closes_at }, now: now(), players, ships };
+    },
+    /**
+     * Changes exactly when anything the landing plans from may have changed: ships,
+     * their cargo and destinations, landings, suspensions, plots in the world, stored
+     * design stats; in this connection or committed by another.
+     */
+    landingRevision: () => `${dataVersion()}:${revisions.holds}`,
+    /** Changes whenever a stored design's stats may have changed or gone. */
+    designRevision: () => `${dataVersion()}:${revisions.designs}`,
+    /** When this window closes (ISO text): what world() says, without its counts. */
+    windowClosesAt() {
+      return sql('SELECT closes_at FROM world WHERE season = 1').get().closes_at;
     },
     manifestIsOpen() {
       return now() < sql('SELECT closes_at FROM world WHERE season = 1').get().closes_at;
@@ -364,7 +417,31 @@ export function openStore(dataDir, windowDays) {
       return sql('SELECT name FROM design_owners WHERE owner_id = ? AND design_id = ? AND active = 1').get(ownerId, id);
     },
     changeDesign(ownerId, id, action) {
-      const own = sql('SELECT active, published FROM design_owners WHERE owner_id = ? AND design_id = ?').get(ownerId, id);
+      const own = sql('SELECT name, active, published FROM design_owners WHERE owner_id = ? AND design_id = ?').get(ownerId, id);
+      // The author's own version that is off their list (replaced by a save under the same
+      // name, or deleted) but kept because something carries it: unpublishing it is harmless
+      // and done; publishing or deleting it again is refused with the truth.
+      if (own && !own.active) {
+        if (action === 'unpublish') {
+          if (own.published) sql('UPDATE design_owners SET published = 0 WHERE owner_id = ? AND design_id = ?').run(ownerId, id);
+          return store.design(id, ownerId);
+        }
+        const current = sql('SELECT design_id FROM design_owners WHERE owner_id = ? AND name = ? AND active = 1').get(ownerId, own.name)?.design_id ?? null;
+        // Each ship once, however many slots hold it; a landed ship cannot unload, so it is named apart.
+        const carriers = sql(`SELECT DISTINCT s.id, s.number FROM ship_cargo c JOIN ships s ON s.id = c.ship_id
+          WHERE c.design_id = ? AND s.account_id = ? ORDER BY s.number`).all(id, ownerId);
+        const ships = carriers.filter(({ id: ship }) => !store.shipLanded(ship)).map(({ number }) => number);
+        const landed_ships = carriers.filter(({ id: ship }) => store.shipLanded(ship)).map(({ number }) => number);
+        const names = (list) => `ship${list.length > 1 ? 's' : ''} ${list.join(' and ')}`;
+        const carried = !carriers.length ? "; it is kept only because another player's ship or something on Mars uses it, and does not count in your quota"
+          : '; it is kept, and counts in your quota' +
+            (ships.length ? `, while your ${names(ships)} ${ships.length > 1 ? 'carry' : 'carries'} it: unload it there to free it` : '') +
+            (landed_ships.length ? `${ships.length ? '; ' : ', because '}your landed ${names(landed_ships)} carried it, and a landed ship's hold stays as it landed` : '');
+        const what = current ? `this is an earlier version of your design "${own.name}", replaced by ${current}` : `you deleted this design "${own.name}"`;
+        throw refusal(409, current ? 'design_superseded' : 'design_deleted', { field: 'id',
+          reason: what + (action === 'publish' ? ', so it cannot be published' + (current ? `: publish ${current}` : '') : '') + carried,
+          detail: { design_id: id, name: own.name, current_id: current, ships, landed_ships, counts_in_quota: carriers.length > 0 } });
+      }
       if (!own?.active) {
         if (!store.design(id, ownerId)) throw new ApiError(404, 'Design not found');
         throw new ApiError(403, 'Design belongs to another player');
@@ -406,6 +483,11 @@ export function openStore(dataDir, windowDays) {
     designSummary(id) {
       return sql('SELECT summary_json FROM design_stats WHERE design_id = ? AND version = ?')
         .get(id, DESIGN_STATS_VERSION)?.summary_json;
+    },
+    /** The current computed stats of a design as stored (JSON text), or undefined. */
+    designStatsJson(id) {
+      return sql('SELECT stats_json FROM design_stats WHERE design_id = ? AND version = ?')
+        .get(id, DESIGN_STATS_VERSION)?.stats_json;
     },
     refreshDesignStats(id) {
       transaction(() => {

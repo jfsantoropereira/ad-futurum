@@ -140,7 +140,7 @@ test('gifts require the recipient, expire in seven sols, and keep bank title wit
   const expired = give('ada-bank');
   const { version } = check(), before = version();
   h.time = expired.expires_at - 1;
-  assert.deepEqual(reads.gifts(site).gifts, [expired]);
+  assert.deepEqual(reads.gifts(site).gifts, [{ ...expired, from_name: a.name, to_name: b.name }]);
   h.time++;
   assert.deepEqual(reads.gifts(site).gifts, []);
   assert.equal(version(), before, 'listing both sides of expiry leaves the database untouched');
@@ -151,7 +151,7 @@ test('gifts require the recipient, expire in seven sols, and keep bank title wit
   writes.pay(a, { to: b.id, site, J: MJ });
   assert.throws(() => writes.accept(b, { id: pending.id }), code(409, 'insufficient_balance'));
   assert.equal(h.world.get('ada-bank').thing.owner.id, a.id);
-  assert.deepEqual(reads.gifts(site).gifts, [pending]);
+  assert.deepEqual(reads.gifts(site).gifts, [{ ...pending, from_name: a.name, to_name: b.name }]);
   writes.pay(b, { to: a.id, site, J: 2 * MJ });
   const accepted = writes.accept(b, { id: pending.id }).entry;
   assert.equal(accepted.kind, 'give');

@@ -104,7 +104,9 @@ async function plays(link) {
     await client.connect(new StreamableHTTPClientTransport(new URL(at.pathname + at.search, base)));
     const answer = await client.callTool({ name: 'ships_list', arguments: {} });
     // an account always has its first Starship
-    return !answer.isError && answer.structuredContent?.ships?.length > 0 ? '' : 'ships_list gave no ships';
+    // A plain reply is JSON text only: the server sends each reply once.
+    const reply = answer.structuredContent ?? JSON.parse(answer.content?.[0]?.text ?? 'null');
+    return !answer.isError && reply?.ships?.length > 0 ? '' : 'ships_list gave no ships';
   } catch (e) {
     return 'refused: ' + (e.code ?? '') + ' ' + String(e.message || e).slice(0, 120);
   } finally { await client.close().catch(() => {}); }

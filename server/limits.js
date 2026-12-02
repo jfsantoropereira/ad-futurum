@@ -8,6 +8,12 @@ const MINUTE = 60, HOUR = 3600;
 // None of these is a pool for the whole site: what all callers share (sign-up
 // places, the read budget, streams, renders, storage) is shared out per address
 // group where it is kept, so that no one caller can use it up for the rest.
+// A signed-in caller is counted by account wherever a kind has a per-account
+// number, so that players behind one address (a carrier, a cloud host's egress)
+// do not use up each other's calls; the address number counts anonymous callers
+// only. Everything from one address, signed in or not, is also counted against
+// a backstop: BACKSTOP accounts' worth, and never less than the address number.
+// Only a flood from one address meets it, however many accounts it holds.
 const budgets = {
   signup: [[MINUTE, 30], [HOUR, 300]],        // attempts; places are counted in signupPlace()
   signupName: [[MINUTE, 0, 5]],               // the same callsign: 5 tries a minute
@@ -20,11 +26,12 @@ const budgets = {
   mcpPost: [[MINUTE, 600, 300]],              // POSTs, before the body is read: only a flood meets it
   presence: [[MINUTE, 12]],
   worldWrite: [[MINUTE, 240, 60]],
-  worldRead: [[MINUTE, 120]],
+  worldRead: [[MINUTE, 120, 120]],
   tiles: [[MINUTE, 300]],                     // ground pages: a region is up to 24 of them
   machineSnapshot: [[MINUTE, 1200]],
   worldFresh: [[MINUTE, 30]],
 };
+export const BACKSTOP = 8;
 const codes = { write: 'Rate limit reached', preview: 'Rate limit reached', presence: 'Rate limit reached' };
 // Keys tracked per kind and window. Past this, new addresses share one overflow
 // counter with a larger budget instead of being refused outright, so filling the
@@ -84,7 +91,7 @@ export function makeLimits(now = () => Date.now()) {
    * it is held, so many requests at once cannot overshoot the hour.
    */
   function signupPlace(req) {
-    const hour = Math.floor(now() / (HOUR * 1000));
+    const second = Math.floor(now() / 1000), hour = Math.floor(second / HOUR);
     if (signupHour?.hour !== hour) signupHour = { hour, groups: new Map(), total: 0, regular: 0 };
     const state = signupHour, key = wideGroup(req.ip);
     const used = state.groups.get(key) ?? 0;
@@ -94,7 +101,7 @@ export function makeLimits(now = () => Date.now()) {
     if (!room) {
       refuse('signup_full');
       const error = new ApiError(429, 'signup_full');
-      error.retryAfter = (hour + 1) * HOUR - Math.floor(now() / 1000);
+      error.retryAfter = (hour + 1) * HOUR - second;
       throw error;
     }
     state.groups.set(key, used + 1);
@@ -117,37 +124,49 @@ export function makeLimits(now = () => Date.now()) {
     };
   }
 
-  const take = (kind, period, key, max, count) => {
-    const name = `${kind}:${period}`, window = Math.floor(now() / 1000 / period);
+  // What a call would use of one count, or the seconds until it may: nothing is taken until every count has room,
+  // so a refused call uses up none of them (an account over its own count does not spend its address's backstop).
+  // `second` is read once for the whole call, so that every count and its wait are of the same window.
+  const check = (kind, period, second, key, max, count) => {
+    const name = `${kind}:${period}`, window = Math.floor(second / period);
     let table = tables.get(name);
     if (!table || table.window !== window) tables.set(name, table = { window, counts: new Map() });
     let used = table.counts.get(key);
     if (used === undefined && table.counts.size >= MAX_KEYS) {
-      if (kind === 'presence') return;
+      if (kind === 'presence') return null;
       key = 'overflow';
       max *= OVERFLOW_FACTOR;
       used = table.counts.get(key);
     }
     used ??= 0;
     // A call that counts for several (an MCP batch) is taken whole or not at all.
-    if (used + count > max) {
-      refuse(kind);
-      const error = new ApiError(429, codes[kind] ?? 'rate_limit');
-      error.retryAfter = (window + 1) * period - Math.floor(now() / 1000);
-      throw error;
-    }
-    table.counts.set(key, used + count);
+    if (used + count > max) return { wait: (window + 1) * period - second };
+    return { table, key, used };
   };
 
   /** `who` is the signed-in player, or { name } for sign-up and sign-in. `count` is how many this call stands for. */
   const rate = (kind, req, who, count = 1) => {
+    const second = Math.floor(now() / 1000), taken = [];
     for (const [period, perAddress, perKey] of budgets[kind]) {
+      const byAccount = Boolean(who?.id && perKey);
       if (perAddress) {
         const groups = kind === 'signup' || kind === 'signin' ? addressGroups(req.ip) : [addressKey(req.ip)];
-        for (const group of groups) take(kind, period, 'ip:' + group, perAddress, count);
+        for (const group of groups) {
+          if (!byAccount) taken.push(check(kind, period, second, 'ip:' + group, perAddress, count));
+          if (perKey) taken.push(check(kind, period, second, 'all:' + group, Math.max(perAddress, BACKSTOP * perKey), count));
+        }
       }
-      if (who && perKey) take(kind, period, who.id ? 'player:' + who.id : 'name:' + who.name, perKey, count);
+      if (who && perKey) taken.push(check(kind, period, second, who.id ? 'player:' + who.id : 'name:' + who.name, perKey, count));
     }
+    const waits = taken.filter((entry) => entry?.wait !== undefined).map(({ wait }) => wait);
+    if (waits.length) {
+      const wait = Math.max(...waits);
+      refuse(kind);
+      const error = new ApiError(429, codes[kind] ?? 'rate_limit');
+      error.retryAfter = wait;
+      throw error;
+    }
+    for (const entry of taken) if (entry) entry.table.counts.set(entry.key, entry.used + count);
   };
   rate.signupPlace = signupPlace;
   /** Count a refusal made elsewhere (storage, renders), for the owner's counters. */

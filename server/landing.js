@@ -20,7 +20,7 @@ import { legs } from './world-actions.js';
 import { searchLocalRoute } from './world-reach.js';
 import { loadSiteAreas, polygonMeetsRect } from './world-land.js';
 import { STARSHIP } from '../shared/constants.js';
-import { ApiError, SITES } from './input.js';
+import { refusal, SITES } from './input.js';
 
 export const LANDING = {
   charge_fraction: 0.3,
@@ -382,7 +382,7 @@ function arrange(pieces, starship, rules) {
     add({ ...piece, ...found, orient, rect: footprintAt(fp, found.s, found.t, orient) });
     last = { design_id: piece.design_id, ...found };
   }
-  return { fixed, machines, unplaced, band };
+  return { fixed, machines, unplaced, band, denseStart };
 }
 
 // The ground of a site as the engine's leg test reads it, made once per provider.
@@ -573,6 +573,37 @@ export function plotFit(cargo, describe, starship, rules = LANDING) {
  */
 export function planLanding({ time, ships, cargo, designs, spots, landed = [], starship, terrain = {}, towards = {}, areas = {}, keepOuts = {}, rules = LANDING }) {
   const describe = (id) => (designs instanceof Map ? designs.get(id) : designs[id]) ?? { ok: false };
+  const landings = [], waiting = [], empty = [], kept = [], unreached = [];
+  for (const { ship, pieces, invalid, spot } of assignSpots({ ships, cargo, describe, spots, landed, areas, keepOuts, rules })) {
+    kept.push(...invalid.map((piece) => ({ ship_id: ship.id, ...piece, reason: 'invalid_design' })));
+    if (!pieces.length) {
+      empty.push(ship.id);
+      continue;
+    }
+    if (!spot) {
+      waiting.push(ship.id);
+      continue;
+    }
+    const plot = layoutPlot({ spot, pieces, ship: starship, rules, ground: legGround(terrain[ship.site]), towards: towards[ship.site] });
+    for (const { n: number, design_id, slot, reason } of plot.unplaced) kept.push({ ship_id: ship.id, design_id, slot, n: number, reason });
+    for (const number of plot.unreached) unreached.push({ ship_id: ship.id, n: number });
+    const things = [{ id: `land-${ship.id}-ship`, design_id: starship.design_id, pos: plot.ship.pos, heading: plot.ship.heading },
+      ...plot.things.map(({ n: number, design_id, pos, heading }) => ({ id: `land-${ship.id}-${number}`, design_id, pos, heading }))];
+    landings.push({ ship_id: ship.id, site: ship.site, spot: spot.spot,
+      owner: { id: ship.owner.id, name: ship.owner.name }, rect: spot.rect, things });
+  }
+  kept.sort((a, b) => compare(a.ship_id, b.ship_id) || a.n - b.n);
+  return { time, landings, waiting, empty, kept, unreached };
+}
+
+/**
+ * Who gets which spot, the first part of planLanding: every ship in landing
+ * order with its hold split into pieces that can land and pieces that cannot,
+ * and the spot it gets ({ spot, pos, rect }), or null when none is free. A ship
+ * with nothing landable takes no spot. It does not depend on how a plot is laid
+ * out, so the spots can be worked out before the landing (expectedSpots).
+ */
+export function assignSpots({ ships, cargo, describe, spots, landed = [], areas = {}, keepOuts = {}, rules = LANDING }) {
   const holds = new Map();
   for (const row of cargo) {
     if (!holds.has(row.ship_id)) holds.set(row.ship_id, []);
@@ -602,7 +633,6 @@ export function planLanding({ time, ships, cargo, designs, spots, landed = [], s
     next.set(site, list.length);
     return null;
   };
-  const landings = [], waiting = [], empty = [], kept = [], unreached = [];
   // Every login's first ship with something landable before anyone's second,
   // seconds before thirds; each round in sign-up order.
   const bySignup = ships.toSorted((a, b) => a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
@@ -616,28 +646,52 @@ export function planLanding({ time, ships, cargo, designs, spots, landed = [], s
   }
   const ordered = bySignup.toSorted((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) ||
     a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
-  for (const ship of ordered) {
+  return ordered.map((ship) => {
     const { pieces, invalid } = holdsOf.get(ship.id);
-    kept.push(...invalid.map((piece) => ({ ship_id: ship.id, ...piece, reason: 'invalid_design' })));
-    if (!pieces.length) {
-      empty.push(ship.id);
-      continue;
-    }
-    const spot = freeSpot(ship.site);
-    if (!spot) {
-      waiting.push(ship.id);
-      continue;
-    }
-    const plot = layoutPlot({ spot, pieces, ship: starship, rules, ground: legGround(terrain[ship.site]), towards: towards[ship.site] });
-    for (const { n: number, design_id, slot, reason } of plot.unplaced) kept.push({ ship_id: ship.id, design_id, slot, n: number, reason });
-    for (const number of plot.unreached) unreached.push({ ship_id: ship.id, n: number });
-    const things = [{ id: `land-${ship.id}-ship`, design_id: starship.design_id, pos: plot.ship.pos, heading: plot.ship.heading },
-      ...plot.things.map(({ n: number, design_id, pos, heading }) => ({ id: `land-${ship.id}-${number}`, design_id, pos, heading }))];
-    landings.push({ ship_id: ship.id, site: ship.site, spot: spot.spot,
-      owner: { id: ship.owner.id, name: ship.owner.name }, rect: spot.rect, things });
+    return { ship, pieces, invalid, spot: pieces.length ? freeSpot(ship.site) : null };
+  });
+}
+
+let siteData = null;
+/** The spot lists, public reactors and areas, read once: they change only with a deploy. */
+export function landingSites() {
+  siteData ??= { spots: loadSpots(), keepOuts: loadKeepOuts(), areas: loadAreaPolygons() };
+  return siteData;
+}
+
+/**
+ * Where each ship not yet landed would come down if the window closed now: the
+ * landing's own spot order over every hold as it is at this moment. It moves as
+ * anyone loads, unloads or picks a site before the close. Map from ship ID to
+ * { spot, pos, rect }, or null when no spot would be free; a ship with nothing
+ * landable is left out. null when this store cannot read designs as the world does.
+ */
+// The last expected spots of each store, with the revision they were worked out at.
+const expectations = new WeakMap();
+export function expectedSpots(store, data = landingSites()) {
+  if (!store.stage?.design) return null;
+  // Every hold of every ship is read and laid out only when one of them may have changed.
+  const revision = store.landingRevision?.() ?? null, cached = expectations.get(store);
+  if (revision !== null && cached?.revision === revision && cached.data === data) return cached.out;
+  const input = store.landingInput();
+  const plots = SITES.flatMap((site) => (store.stage.parcels?.(site) ?? []).map(({ rect }) => ({ site, rect })));
+  const out = new Map();
+  for (const { ship, pieces, spot } of assignSpots({ ships: input.ships, cargo: input.cargo, describe: (id) => describeStored(store, id),
+    spots: data.spots, landed: [...input.landed, ...plots], areas: data.areas, keepOuts: data.keepOuts })) {
+    if (pieces.length) out.set(ship.id, spot);
   }
-  kept.sort((a, b) => compare(a.ship_id, b.ship_id) || a.n - b.n);
-  return { time, landings, waiting, empty, kept, unreached };
+  if (revision !== null) expectations.set(store, { revision, data, out });
+  return out;
+}
+
+/** The public reactor nearest a point at a site, in a straight line, or null if the site has none. */
+export function nearestReactor(site, [x, z], data = landingSites()) {
+  let best = null;
+  for (const { pos } of data.keepOuts[site] ?? []) {
+    const distance_m = Math.round(Math.hypot(pos[0] - x, pos[1] - z));
+    if (!best || distance_m < best.distance_m) best = { pos, distance_m };
+  }
+  return best;
 }
 
 /** The designs a landing needs described, read through the world's store as the world reads them. */
@@ -650,22 +704,29 @@ export function describeCargo(store, ids) {
   return out;
 }
 
-// Descriptions of stored designs, by stats version and ID: a design ID is its content's hash.
-const described = new Map();
+// Descriptions of stored designs, by store, by ID (a design ID is its content's hash),
+// dropped whenever that store's design stats change (storage.js, designRevision).
+const described = new WeakMap();
+function storeCache(caches, store) {
+  const revision = store.designRevision?.() ?? null;
+  let cache = caches.get(store);
+  if (!cache || cache.revision !== revision || revision === null) caches.set(store, cache = { revision, map: new Map() });
+  return cache.map;
+}
 function describeStored(store, id) {
-  const key = DESIGN_STATS_VERSION + ':' + id;
-  let found = described.get(key);
+  const cache = storeCache(described, store);
+  let found = cache.get(id);
   if (!found) {
     const design = store.stage.design(id);
     found = describeDesign(design, design && (store.stage.designStats(id, DESIGN_STATS_VERSION) ?? computeDesign(design)));
-    if (described.size >= 4096) described.delete(described.keys().next().value);
-    described.set(key, found);
+    if (cache.size >= 4096) cache.delete(cache.keys().next().value);
+    cache.set(id, found);
   }
   return found;
 }
 
-// The room of the last holds asked about, by their content.
-const rooms = new Map();
+// The room of the last holds asked about, by store and their content, dropped as descriptions are.
+const roomCaches = new WeakMap();
 
 /**
  * A ship's plot as the manifest shows it (docs/API.md, Manifest): whether the
@@ -678,8 +739,9 @@ export function plotRoom(store, cargo, maxPieces = STARSHIP.max_pieces) {
   const rows = cargo.filter(({ qty }) => qty > 0).map(({ design_id, slot, qty }) => ({ design_id, slot, qty }))
     .sort((a, b) => a.slot - b.slot || compare(a.design_id, b.design_id));
   // A store without the seeded Starship (or without the world's design reads) has no plot to lay out.
-  const starshipId = store.stage && store.seededDesign?.('starship.json')?.id;
-  if (!starshipId) return null;
+  const context = plotContext(store);
+  if (!context) return null;
+  const { describe, starship } = context, starshipId = starship.design_id, rooms = storeCache(roomCaches, store);
   const key = JSON.stringify([starshipId, maxPieces, rows.map(({ design_id, slot, qty }) => [design_id, slot, qty])]);
   if (rooms.has(key)) {
     const room = rooms.get(key);
@@ -687,9 +749,6 @@ export function plotRoom(store, cargo, maxPieces = STARSHIP.max_pieces) {
     rooms.set(key, room);
     return room;
   }
-  const describe = (id) => describeStored(store, id), ship = describe(starshipId);
-  if (!ship.ok) return null;
-  const starship = { design_id: starshipId, ...ship };
   const fit = plotFit(rows, describe, starship);
   const fits = fit.unplaced.length === 0, total = rows.reduce((sum, { qty }) => sum + qty, 0);
   const more = [];
@@ -734,10 +793,107 @@ export function plotRoom(store, cargo, maxPieces = STARSHIP.max_pieces) {
   return room;
 }
 
-/** Refuse a hold its plot cannot lay out whole: 409 plot_full, naming the design being added. */
-export function requirePlotRoom(store, cargo, designId, added) {
+// The largest keep-out radius any plot takes: every keep-out lies inside it, inset_m from each edge.
+export const MAX_KEEP_OUT_M = (LANDING.plot_side_m - 2 * LANDING.inset_m) / 2;
+/**
+ * The largest keep-out radius, in whole hundredths of a metre, that a piece of the
+ * dense block can take when the block starts `denseStart` metres in: as arrange()
+ * places it, its centre on the step grid, behind the start, inside the plot.
+ */
+function denseRoom(denseStart, rules = LANDING) {
+  const { plot_side_m: side, inset_m: inset, step_m: step } = rules;
+  for (let k = Math.floor((side - inset - denseStart) / 2 * 100 + 1e-6); k >= 0; k--) {
+    const R = k / 100;
+    const t = Math.max(Math.ceil((R + inset) / step) * step, Math.ceil((denseStart + R) / step) * step);
+    const s = Math.ceil((R + inset) / step) * step;
+    if (t + R <= side - inset + 1e-9 && s + R <= side - inset + 1e-9) return R;
+  }
+  return 0;
+}
+
+/** The Starship and the describer a stored hold is laid out with, or null when there is none. */
+function plotContext(store) {
+  const starshipId = store.stage && store.seededDesign?.('starship.json')?.id;
+  if (!starshipId) return null;
+  const describe = (id) => describeStored(store, id), ship = describe(starshipId);
+  return ship.ok ? { describe, starship: { design_id: starshipId, ...ship } } : null;
+}
+
+/**
+ * Whether one copy of a stored design can be laid out on an empty plot, and its
+ * keep-out radius; null when there is no plot to lay out (no Starship design).
+ */
+export function plotAlone(store, designId, description = null) {
+  const context = plotContext(store);
+  if (!context) return null;
+  // A description already at hand (a stored summary's, or a draft's) spares reading and modelling the design.
+  const design = description ?? context.describe(designId);
+  if (!design.ok) return { fits: false, keep_out_m: null, how: null };
+  const describe = description ? (id) => id === designId ? description : context.describe(id) : context.describe;
+  return { fits: plotFit([{ design_id: designId, slot: -1, qty: 1 }], describe, context.starship).unplaced.length === 0,
+    keep_out_m: round2(design.radius_m), how: keepOutHow(design) };
+}
+
+/**
+ * How a described design's keep-out radius is worked out, in plain words: for a
+ * structure (machineModel's structure radius) the distance from the design's
+ * origin to the farthest corner of its deployed footprint, or its reactor's
+ * keep-out where that is larger; for a machine, the reach of its wheels.
+ */
+export function keepOutHow(design) {
+  if (!design?.ok) return null;
+  if (design.kind !== 'placement') return 'a machine keeps others at the reach of its wheels from its centre';
+  const [x0, z0, x1, z1] = design.footprint;
+  const corner = Math.hypot(Math.max(Math.abs(x0), Math.abs(x1)), Math.max(Math.abs(z0), Math.abs(z1)));
+  return Math.abs(corner - design.radius_m) < 0.01
+    ? 'a keep-out is the distance from the design\'s origin to the farthest corner of its deployed footprint (as on Mars, not stowed)'
+    : 'its keep-out is its reactor\'s, 100 m at 10 kWe growing with the square root of the power, larger than its footprint';
+}
+
+/** Why one copy of a design that fits no empty plot can never ship, in plain words. */
+export function neverFitsPlot(keepOut, how = null) {
+  const side = LANDING.plot_side_m;
+  return keepOut > MAX_KEEP_OUT_M
+    ? `it can never ship: its keep-out radius of ${keepOut} m does not fit a ${side} m landing plot, which takes keep-outs up to ${MAX_KEEP_OUT_M} m (each ${LANDING.inset_m} m in from the edge)` +
+      (how ? `; ${how}` : '')
+    : `it can never ship: one copy cannot be laid out on an empty ${side} m landing plot`;
+}
+
+/**
+ * Refuse a hold its plot cannot lay out whole: 409 plot_full, naming the design
+ * being added, and saying what did not fit, against what limit, and why.
+ */
+export function requirePlotRoom(store, cargo, designId, added, name = () => null) {
   const room = plotRoom(store, cargo);
-  if (room && !room.fits) throw new ApiError(409, 'plot_full', [{ design_id: designId, qty: added, reason: 'plot_full' }]);
+  if (!room || room.fits) return;
+  const context = plotContext(store);
+  const rows = cargo.filter(({ qty }) => qty > 0).map(({ design_id, slot, qty }) => ({ design_id, slot, qty }));
+  const { pieces } = holdPieces(rows, context.describe);
+  const laid = arrange(pieces, context.starship, LANDING);
+  const unplaced = laid.unplaced.toSorted((a, b) => a.n - b.n);
+  // A copy of the design being added if one is left out, else the first piece left out.
+  const first = unplaced.find((piece) => piece.design_id === designId) ?? unplaced[0];
+  const alone = plotAlone(store, designId);
+  const side = LANDING.plot_side_m, keepOut = alone?.keep_out_m ?? null;
+  // With a lane, keep-outs in the block behind it stand between the lane and the far edge.
+  const room_keep_out_m = laid.band ? denseRoom(laid.denseStart) : MAX_KEEP_OUT_M;
+  // The lane takes room only from the dense block (and banks that overflow into it).
+  const lanes = (piece) => laid.band && (piece.role === 'dense' || piece.bank) && piece.R > room_keep_out_m;
+  const detail = { design_id: designId, adding: added, plot_side_m: side, keep_out_m: keepOut, max_keep_out_m: MAX_KEEP_OUT_M,
+    can_ship: Boolean(alone?.fits), pieces: pieces.length, placed: pieces.length - laid.unplaced.length,
+    unplaced_design_id: first.design_id, unplaced_keep_out_m: round2(first.R), lane: Boolean(laid.band), room_keep_out_m };
+  const lane = `a lane kept open for machines to drive leaves room for keep-outs up to ${room_keep_out_m} m`;
+  let reason;
+  if (!alone?.fits) reason = neverFitsPlot(keepOut, alone?.how);
+  else if (first.design_id !== designId) {
+    const other = name(first.design_id) ?? first.design_id;
+    reason = `adding it leaves ${other} (keep-out ${round2(first.R)} m) without room on the ${side} m plot` +
+      (lanes(first) ? `: ${lane}` : '');
+  } else if (lanes(first)) reason = `${lane}, and its keep-out is ${round2(first.R)} m`;
+  else reason = `no room left on the ${side} m plot: ${detail.placed} of the ${pieces.length} pieces would be laid out`;
+  const error = refusal(409, 'plot_full', { field: 'design_id', reason, detail });
+  error.failures = [{ design_id: designId, qty: added, reason: 'plot_full' }];
+  throw error;
 }
 
 /**

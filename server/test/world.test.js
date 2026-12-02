@@ -26,6 +26,9 @@ import { makeWorld, newThing } from '../world.js';
 import { fixture, root } from './fixture.js';
 import { exhibit, forever } from './world-fixture.js';
 
+// A tool reply's JSON: a refusal's data, or the text a reply is sent as.
+const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
+
 const EPOCH = 1800000000000;
 const provider = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, version: 'test-flat' };
 const providers = new Map([['jezero', provider], ['korolev', provider]]);
@@ -154,12 +157,13 @@ test('HTTP and MCP share owner authorization, read state, command and stream', {
   await spectator.connect(new StreamableHTTPClientTransport(url));
   t.after(() => spectator.close());
   const publicMachine = await spectator.callTool({ name: 'machine_get', arguments: { id: 'pilot-rover' } });
-  assert.equal(publicMachine.structuredContent.thing.id, 'pilot-rover');
+  assert.equal(data(publicMachine).thing.id, 'pilot-rover');
   const unauthorized = await spectator.callTool({ name: 'program_stop', arguments: { id: 'pilot-rover' } });
-  assert.deepEqual(unauthorized.structuredContent, { error: 'auth_required' });
+  assert.deepEqual(data(unauthorized), { error: 'auth_required' });
   const invalid = await tool('program_set', { id: 'pilot-rover', steps: [{ kind: 'eval' }] });
   assert.equal(invalid.isError, true);
-  assert.deepEqual(invalid.structuredContent, { error: 'bad_program' });
+  assert.equal(data(invalid).error, 'bad_program');
+  assert.equal(data(invalid).field, 'steps[0].kind');
   const events = await f.request('/api/sites/jezero/events?x=0&z=50&radius_m=128&since=' + snapshot.seq, { headers: { Accept: 'text/event-stream' } });
   assert.equal(events.status, 200);
   const stream = events.body.getReader();
@@ -167,7 +171,7 @@ test('HTTP and MCP share owner authorization, read state, command and stream', {
   // Leave the program installed until the DELETE, even if the stream is slow.
   const steps = forever([{ kind: 'wait', seconds: 10 }]);
   const started = await tool('program_set', { id: 'pilot-rover', steps });
-  assert.equal(started.structuredContent.thing.status, 'waiting');
+  assert.equal(data(started).thing.status, 'waiting');
   // (The founder's base is seeded over the first turns: its 800 things may still be arriving ahead of this change.)
   let text = '';
   while (!/event: change[^]*pilot-rover/.test(text)) {
@@ -177,7 +181,7 @@ test('HTTP and MCP share owner authorization, read state, command and stream', {
   }
   assert.match(text, /pilot-rover/);
   const get = await tool('machine_get', { id: 'pilot-rover' });
-  assert.deepEqual(get.structuredContent.program, steps);
+  assert.deepEqual(data(get).program, steps);
   await stream.cancel();
   const stopped = await f.json(base + '/program', { method: 'DELETE', token: key.token });
   assert.equal(stopped.thing.reason, 'cancelled');
@@ -306,9 +310,8 @@ test('founder ID, command equipment and developer placement are enforced', async
   plot(h.world, alice, -8000, -8000, h.time);
   plot(h.world, bob, -7800, -8000, h.time);
   h.world.add([make('bob', bob, rover, { pos: [8, 0], battery_Wh: 0 })]);
-  h.world.command(bob, 'bob', { kind: 'charge', source: 'bank' });
-  await h.at();
-  assert.equal(h.world.get('bob').thing.reason, 'no_charge');
+  // The 'bank' here is a machine, so the charge is refused when it arrives (C6).
+  assert.throws(() => h.world.command(bob, 'bob', { kind: 'charge', source: 'bank' }), { message: 'no_charge' });
   assert.throws(() => h.world.command(alice, 'unlinked', actionAt('go_to', [-25, 0])), { message: 'no_link' });
   assert.throws(() => h.world.place(alice, 'jezero', { design_id: rover.id, pos: [50, 10] }), { message: 'not_found' });
   const enabled = await makeWorld(h.store, providers, { devPlacement: true, now: () => EPOCH, auto: false });

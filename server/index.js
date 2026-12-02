@@ -15,6 +15,8 @@ import { makeWorld } from './world.js';
 import { openStore } from './storage.js';
 import { makeMarketRuntime } from './econ/market.js';
 import { makeLanding, reserveLanding } from './landing.js';
+import { mountShare } from './share.js';
+import { makeReadBudget } from './read-budget.js';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // `/mcp/` with nothing after it is the plain address, as it always was, and is left to Express.
@@ -94,10 +96,13 @@ export async function startServer({
     if (landing.enabled && !stage.enabled) console.warn('landing: ADF_LANDING=on but the world is off; nothing lands');
     else landing.start();
     app.use('/content', express.static(path.join(root, 'content')));
+    // One budget of the server's time for public reads: the API's and the share pages'.
+    const reads = readBudget ?? makeReadBudget();
     await mountApi(app, {
-      root, store, previews, stage, dataDir, env, authProviders, providerFetch, readBudget,
+      root, store, previews, stage, dataDir, env, authProviders, providerFetch, readBudget: reads,
       publicUrl: () => publicUrl?.replace(/\/+$/, '') || `http://localhost:${listenPort()}`,
     });
+    mountShare(app, { store, reads, publicUrl: () => publicUrl?.replace(/\/+$/, '') || `http://localhost:${listenPort()}` });
 
     if (dev) {
       const { createServer } = await import('vite');

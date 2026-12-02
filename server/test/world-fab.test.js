@@ -410,15 +410,22 @@ test('an empty bank waits for sunlight, and an owner change settles and cancels 
   assert.deepEqual(products(h), []);
 });
 
-test('a completed build with no clear position waits and can be cancelled', withRounds, async (t) => {
+test('a build with no clear position for its product waits before spending anything and can be cancelled', withRounds, async (t) => {
   const h = await harness(t, { withMeter: true });
-  const { owner } = workshop(h, { stock_Wh: 5000 });
-  const blueprint = product(h, owner, { wide: true });
+  const { owner, maker } = workshop(h, { stock_Wh: 5000 });
+  // A product that can never fit the plot is refused when the order arrives (C6). This one
+  // fits the plot only near its middle, where the fabricator itself stands.
+  const box = { type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] };
+  const blueprint = makeDesign({ name: 'Nearly plot wide', kind: 'structure', parts: [{ ...box, pos: [-54, 0, 0] }, { ...box, pos: [54, 0, 0] }] });
+  h.store.transaction(() => h.store.putDesign(owner.id, blueprint, true));
   h.world.program(owner, 'fab', [build(blueprint)]);
   await h.until(() => h.world.get('fab').thing.reason === 'no_room', 180000, 500);
   const stopped = h.world.get('fab');
   assert.equal(stopped.thing.reason, 'no_room');
-  assert.equal(stopped.thing.build.used_mJ, stopped.thing.build.total_mJ);
+  assert.equal(stopped.thing.build, undefined);
+  assert.equal(stopped.thing.soil_mJ, maker.soil_mJ);
+  assert.equal(stopped.state.load_m3, 1);
+  assert.deepEqual(rows(h, 'build'), []);
   assert.deepEqual(products(h), []);
   h.world.stop(owner, 'fab');
   assert.equal(h.world.get('fab').thing.build, undefined);

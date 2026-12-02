@@ -307,7 +307,9 @@ test('a carried v2 design that fails current rules stays readable, deletable and
   await assert.rejects(game.setCargo(player, entry.id, { add: 1 }), { message: 'invalid_design' });
   const read = await game.get(entry.id, player);
   assert.deepEqual(read.design, dense);
-  assert.deepEqual(read.stats, computeDesign(dense));
+  const { can_ship, cannot_ship, keep_out_m, ...readStats } = read.stats;
+  assert.deepEqual([can_ship, cannot_ship.code, keep_out_m], [false, 'invalid_design', null]);
+  assert.deepEqual(readStats, computeDesign(dense));
   assert.deepEqual((await game.manifest(player, 1)).failures, [{ design_id: entry.id, qty: 1, reason: 'invalid_design' }]);
   game.remove(player, entry.id);
   assert.equal(store.ownedDesign(player.id, entry.id), undefined);
