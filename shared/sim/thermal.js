@@ -953,12 +953,19 @@ export function stepThermalNode({
  *   heat_exchanger_effectiveness?: number,
  *   heat_exchanger_range_m?: number,
  * }>} nodes
- * @returns {Map<string, number>} Map of `targetId -> captured_prox_W`
+ * @returns {Map<string, number>} Map of `targetId -> captured_prox_W`. The map's non-enumerable
+ *   `emitted` property is a Map of `sourceId -> W` given away: the heat a receiver captures leaves
+ *   its source, so a caller that feeds `waste_out_W` from a source's own waste input must take
+ *   `emitted` off that input (sum of captured === sum of emitted).
  */
 export function computeProximityHeat(nodes) {
-  const captured = new Map();
+  const captured = new Map(), emitted = new Map();
+  Object.defineProperty(captured, 'emitted', { value: emitted });
   if (!Array.isArray(nodes) || nodes.length < 2) return captured;
-  for (const n of nodes) captured.set(n.id, 0);
+  for (const n of nodes) {
+    captured.set(n.id, 0);
+    emitted.set(n.id, 0);
+  }
 
   for (let i = 0; i < nodes.length; i++) {
     const src = nodes[i];
@@ -1013,9 +1020,12 @@ export function computeProximityHeat(nodes) {
     if (reqSum > EPS) {
       const cap = srcWaste * HEAT_EXCHANGER_DEFAULTS.max_source_capture_frac;
       const scale = reqSum > cap ? cap / reqSum : 1.0;
+      let given = 0;
       for (const req of requests) {
         captured.set(req.id, (captured.get(req.id) ?? 0) + req.q * scale);
+        given += req.q * scale;
       }
+      emitted.set(src.id, (emitted.get(src.id) ?? 0) + given);
     }
   }
 

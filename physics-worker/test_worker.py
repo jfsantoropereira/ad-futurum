@@ -226,6 +226,80 @@ class TestPhysicsWorker(unittest.TestCase):
         bubble.step_control_tick()
         self.assertEqual(bubble.machines[0].status, "ok")
 
+    def test_03b_brownout_draw_never_exceeds_battery(self) -> None:
+        """Reported elec_draw_mJ never exceeds the starting battery, and an empty battery draws 0 mJ."""
+        for mode, extra in (
+            ("stock_firmware", {"waypoint": [20.0, 0.0], "dig": True}),
+            ("manual_drive", {}),
+            ("brake_hold", {}),
+        ):
+            with self.subTest(mode=mode):
+                bubble = PhysicsBubble(
+                    bubble_id=f"test-conserve-{mode}",
+                    site="jezero",
+                    machines_cfg=[
+                        {"id": "r", "pos": [0.0, 0.0], "control_mode": mode, "battery_mJ": 50_000, **extra}
+                    ],
+                    t_start_ms=1796585000000,
+                )
+                if mode == "manual_drive":
+                    bubble.set_manual_command("r", {"throttle": 1.0, "steer": 0.4, "arm_pitch": 0.9, "scoop_curl": 0.6})
+                total_mj = 0
+                emptied_at = None
+                for i in range(12):
+                    for _ in range(50):
+                        bubble.step_control_tick()
+                    receipt, _ = bubble.emit_checkpoint()
+                    draw = receipt["machines"][0]["elec_draw_mJ"]
+                    total_mj += draw
+                    self.assertLessEqual(total_mj, 50_000)
+                    if emptied_at is not None:
+                        # Already empty for the whole window: nothing may be drawn.
+                        self.assertEqual(draw, 0, f"window {i} drew {draw} mJ while browned out")
+                        self.assertEqual(receipt["machines"][0]["status"], "browned_out")
+                    elif bubble.machines[0].battery_mj <= 0.0:
+                        emptied_at = i
+                if mode != "brake_hold":
+                    self.assertIsNotNone(emptied_at, "50 J should run out under load")
+                    self.assertGreaterEqual(total_mj, 49_000)
+                self.assertEqual(bubble.machines[0].battery_mj, 0.0 if emptied_at is not None else bubble.machines[0].battery_mj)
+
+                # Limp, not braked: every actuator has zero force while empty.
+                if emptied_at is not None:
+                    for act in bubble.machines[0].spec.actuators:
+                        self.assertEqual(float(bubble.data.actuator_force[act.index]), 0.0)
+
+    def test_03c_manual_aliases_and_non_finite_frames(self) -> None:
+        """scoop_curl aliases scoop_pitch, brake and dig are accepted, and NaN/Inf frames are rejected."""
+        bubble = PhysicsBubble(
+            bubble_id="test-manual",
+            site="jezero",
+            machines_cfg=[{"id": "m", "pos": [0.0, 0.0], "control_mode": "manual_drive", "battery_mJ": 1e9}],
+            t_start_ms=1796585000000,
+        )
+        bubble.set_manual_command(
+            "m", {"throttle": 1.0, "scoop_curl": 0.5, "dig": True, "brake": 1, "machine_id": "x", "bogus": 3, "steer": float("nan")}
+        )
+        cmd = bubble.machines[0].manual_cmd
+        self.assertEqual(cmd, {"throttle": 1.0, "scoop_pitch": 0.5, "dig": 1.0, "brake": 1.0})
+        for _ in range(25):
+            bubble.step_control_tick()
+        wheel_v = float(bubble.data.qvel[bubble.machines[0].actuator_dof_adrs[0]])
+        self.assertLess(abs(wheel_v), 0.2, "brake must hold the wheels")
+
+        good = encode_control_frame(seq=1, client_ts_ms=1.0, robot_slot=0, ttl_ms=100, ctrl=[1.0, 2.0])
+        decode_control_frame(good)
+        import struct as _struct
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            bad = bytearray(good)
+            _struct.pack_into("<f", bad, 24 + 4, bad_val)
+            with self.assertRaises(ValueError):
+                decode_control_frame(bytes(bad))
+            bad_ts = bytearray(good)
+            _struct.pack_into("<d", bad_ts, 4, bad_val)
+            with self.assertRaises(ValueError):
+                decode_control_frame(bytes(bad_ts))
+
     def test_04_deterministic_replay_bit_identical(self) -> None:
         """Recorded checkpoint window replays bit-identically (initial_state_hash -> final_state_hash)."""
         bubble = PhysicsBubble(

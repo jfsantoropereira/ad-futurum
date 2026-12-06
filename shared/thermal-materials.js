@@ -223,4 +223,3 @@ export function validateThermalMaterials() {
   }
   return { ok: errors.length === 0, errors };
 }
-

@@ -115,4 +115,3 @@ export async function close() {
   }
   activeManagers.clear();
 }
-

@@ -114,8 +114,8 @@ export function marsGeodesicDistanceM(lat1Deg, lon1Deg, lat2Deg, lon2Deg) {
 }
 
 /**
- * Distance in metres and heading in degrees (0 = +X east, 90 = +Z south in ADF
- * XZ frame) between two Mars site positions. Uses exact local Euclidean distance
+ * Distance in metres and heading in degrees (0 = +X east, +90 = -Z north, -90 = +Z south
+ * in ADF XZ frame) between two Mars site positions. Uses exact local Euclidean distance
  * for same-site hops and exact spherical haversine geodesy across sites.
  */
 export function siteDistanceAndHeading(fromSite, fromPos = [0, 0], toSite = fromSite, toPos = [0, 0]) {
@@ -864,7 +864,7 @@ export function sampleFlightAt(flight, elapsedS) {
   const tPos = flight.to_pos ?? [0, 0];
   const headingRad = (flight.heading_deg ?? 0) * DEG_TO_RAD;
   const dirX = Math.cos(headingRad);
-  const dirZ = Math.sin(headingRad);
+  const dirZ = -Math.sin(headingRad);
 
   const apexM = flight.apex_altitude_m ?? (flight.apex_altitude_km ?? 0) * 1000;
   // Smooth ballistic altitude profile: 0 at launch/landing, apexM at midpoint, smooth derivative.

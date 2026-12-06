@@ -11,6 +11,7 @@ import * as orch4Flights from './orch4-flights.js';
 const MODULES = [orch1Export, orch2Physics, orch3Thermal, orch4Flights];
 const wiredBridgeThermal = new WeakMap();
 const wiredFlightsBridge = new WeakMap();
+const wiredFlightsThermal = new WeakMap();
 
 /** MCP tool names from V3 modules that mutate state (charged as writes in `server/mcp.js`). */
 export function v3McpWriteNames() {
@@ -25,14 +26,17 @@ export function v3McpWriteNames() {
  * Wire cross-workstream runtime links idempotently per component pair:
  * 1. Orch 2 -> Orch 3: MuJoCo checkpoint `waste_heat_mJ` streams into `worldThermal.ingestWasteHeat()`
  *    (never metered into `econ_meter`; only `elec_draw_mJ` enters `econ_meter`).
- * 2. Orch 4 -> Orch 2: Methalox launch detaches the flyer from any active MuJoCo bubble (M6),
- *    and landing emits `flyer_landed` so bubbles can re-admit it at the destination site.
+ * 2. Orch 4 <-> Orch 2: Methalox launch awaits bubble detach (`onBeforeLaunch`) so `final_checkpoint`
+ *    settles before `inFlight` flips to `true`, retains `onBubbleDetach` as a safety net for sync callers,
+ *    and landing clears any stale origin-site detachment state and emits `flyer_landed`.
+ * 3. Orch 4 -> Orch 3: Landing notifies `worldThermal.tickSite()` to immediately re-evaluate the
+ *    destination site thermal environment for the relocated flyer.
  */
 export function wireV3CrossLinks(stage, store = null) {
   if (!stage?.enabled) return false;
   const bridge = orch2Physics.getPhysicsBridge?.(stage);
   const thermal = orch3Thermal.getWorldThermal?.(stage);
-  const flights = orch4Flights.getFlightManager?.(stage, store);
+  const flights = orch4Flights.getFlightManager?.(stage, { store });
   let wiredAny = false;
 
   if (bridge && thermal) {
@@ -57,21 +61,52 @@ export function wireV3CrossLinks(stage, store = null) {
   }
 
   if (flights && bridge && wiredFlightsBridge.get(flights) !== bridge) {
+    const detachFlyer = async (flyerId) => {
+      if (typeof bridge.detachMachine === 'function') {
+        return await bridge.detachMachine(flyerId);
+      }
+      const bubble = bridge.getBubbleForMachine?.(flyerId);
+      if (bubble) return await bridge.hibernateBubble(bubble.bubble_id);
+      return { ok: true, detached: false };
+    };
+
     flights.setBubbleCallbacks({
+      onBeforeLaunch: async ({ flyerId }) => detachFlyer(flyerId),
       onBubbleDetach: ({ flyerId }) => {
-        if (typeof bridge.detachMachine === 'function') {
-          bridge.detachMachine(flyerId).catch(() => {});
-        } else {
-          const bubble = bridge.getBubbleForMachine?.(flyerId);
-          if (bubble) bridge.hibernateBubble(bubble.bubble_id).catch(() => {});
-        }
+        detachFlyer(flyerId).catch(() => {});
       },
       onBubbleAttach: ({ flyerId, siteId, pos }) => {
+        // Clear any stale origin-site bubble binding without opening an idle bubble
+        // unnecessarily if no control client is attached.
+        const stale = bridge.getBubbleForMachine?.(flyerId);
+        if (stale && stale.site !== siteId && typeof bridge.detachMachine === 'function') {
+          bridge.detachMachine(flyerId).catch(() => {});
+        }
         bridge.events.emit('flyer_landed', { machine_id: flyerId, site: siteId, pos });
       },
     });
     wiredFlightsBridge.set(flights, bridge);
     wiredAny = true;
+  }
+
+  if (flights && thermal) {
+    let seen = wiredFlightsThermal.get(flights);
+    if (!seen) {
+      seen = new WeakSet();
+      wiredFlightsThermal.set(flights, seen);
+    }
+    if (!seen.has(thermal)) {
+      flights.onLand?.(({ siteId, landedAt }) => {
+        if (!siteId) return;
+        try {
+          thermal.tickSite(siteId, landedAt);
+        } catch (err) {
+          console.error('v3 landing thermal tick:', err?.message ?? err);
+        }
+      });
+      seen.add(thermal);
+      wiredAny = true;
+    }
   }
 
   return wiredAny;
@@ -90,6 +125,7 @@ export function registerV3McpTools(ctx) {
   for (const mod of MODULES) {
     mod.registerMcpTools?.(ctx);
   }
+  wireV3CrossLinks(ctx?.stage, ctx?.store);
 }
 
 /**

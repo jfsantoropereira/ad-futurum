@@ -1,10 +1,10 @@
 // Authoritative Node Physics Bridge for Ad Futurum V3 (Orchestrator 2).
 //
-// Manages multi-host headless MuJoCo 4.1 workers (Operator Linux x86_64 and
-// Apple Silicon macOS arm64 over Tailscale WS), arch-pinned bubble scheduling,
-// hibernation/wake lifecycle, separate 50 Hz control & 20 Hz pose routing,
-// replay envelope logging, and authoritative 1 Hz checkpoint settlement into
-// `world.v3.settleMachineDraw()` (H3).
+// Manages multi-host headless MuJoCo 4.1 workers (x86_64 Linux and arm64 Apple
+// Silicon over WS), arch-pinned bubble scheduling, hibernation/wake lifecycle,
+// separate 50 Hz control & 20 Hz pose routing, replay envelope logging, and
+// authoritative 1 Hz checkpoint settlement into `world.v3.settleBubbleCheckpoint()`
+// (one transaction for every machine and voxel edit of a checkpoint; H3).
 
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -24,6 +24,11 @@ import {
 const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 20_000;
 const DEFAULT_REPLAY_RING_SIZE = 30;
+// Receipts held for retry while the world refuses writes with 503 (overloaded / frozen).
+// Past this the bubble is hibernated so no more unpaid physics piles up behind them.
+const MAX_PENDING_SETTLES = 30;
+const SETTLE_RETRY_MS = 1000;
+const CTRL_CONNECT_TIMEOUT_MS = 8000;
 const RAD_TO_DEG = 180 / Math.PI;
 
 /** Extract yaw heading in degrees around +Y (ADF Y-up) from quaternion [w, x, y, z]. */
@@ -56,14 +61,63 @@ export function parseWorkerEnv(raw) {
   if (!raw || typeof raw !== 'string' || !raw.trim()) return [];
   const trimmed = raw.trim();
   if (trimmed.startsWith('[')) {
-    const parsed = JSON.parse(trimmed);
-    return Array.isArray(parsed) ? parsed : [];
+    // A typo in the env var must not stop the server from booting: run with no workers.
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      console.warn(`ADF_PHYSICS_WORKERS is not valid JSON, starting with no physics workers: ${err?.message ?? err}`);
+      return [];
+    }
+    return Array.isArray(parsed)
+      ? parsed.filter((w) => w && typeof w === 'object' && !Array.isArray(w))
+      : [];
   }
   return trimmed
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
     .map((url) => ({ url }));
+}
+
+/**
+ * Convert `stage.v3.getTerrainPatch()` output (`{ origin, half_extent_m, grid, heights,
+ * voxel_boxes }`, heights row-major with rows along +Z and columns along +X, as in
+ * shared/export/terrain.js) into the worker's `bubble_open.terrain` config. The worker's
+ * heightfield rows run along +Y Z-up, which is -Z in ADF, so the rows are reversed.
+ * Returns null when the patch is missing or malformed.
+ */
+export function terrainPatchToWorkerCfg(patch) {
+  if (!patch || typeof patch !== 'object') return null;
+  const half = Number(patch.half_extent_m);
+  if (!(half > 0)) return null;
+  const raw = patch.heights;
+  let rows = null;
+  if (Array.isArray(raw) && raw.length >= 2 && Array.isArray(raw[0])) {
+    rows = raw.map((r) => Array.from(r, Number));
+  } else if (raw && typeof raw.length === 'number') {
+    const grid = Number.isInteger(patch.grid) ? patch.grid : Math.round(Math.sqrt(raw.length));
+    if (grid < 2 || grid * grid !== raw.length) return null;
+    rows = [];
+    for (let j = 0; j < grid; j++) rows.push(Array.from(raw.slice(j * grid, (j + 1) * grid), Number));
+  }
+  if (!rows || rows.length < 2 || rows.some((r) => r.length !== rows[0].length || r.length < 2 || !r.every(Number.isFinite))) {
+    return null;
+  }
+  rows.reverse();
+  // The heights already include digs and placed voxels. Only solid boxes (`{ pos, size }`, as
+  // extractVoxelBoxesFromChunks makes) become colliders: chunk descriptors (`{ cx, cy, cz,
+  // min, max }`) say where edits are, not that the whole chunk is solid.
+  const voxels = (Array.isArray(patch.voxel_boxes) ? patch.voxel_boxes : []).filter((b) => b
+    && Array.isArray(b.pos) && b.pos.length === 3 && b.pos.every(Number.isFinite)
+    && Array.isArray(b.size) && b.size.length === 3 && b.size.every((v) => Number.isFinite(v) && v > 0));
+  return {
+    kind: 'site',
+    size_m: 2 * half,
+    grid: rows.length,
+    heights: rows,
+    voxels,
+  };
 }
 
 /**
@@ -108,6 +162,18 @@ export function createPhysicsBridge({
   const activeCtrlHandles = new Map();
   // Pending RPC requests: req_id -> { resolve, reject, timer }
   const pendingRpc = new Map();
+  // machine_id -> in-flight wakeMachine() promise (two wakes for one machine share it)
+  const pendingWakes = new Map();
+  // bubble_id -> in-flight openBubble() promise
+  const pendingOpens = new Map();
+  // bubble_id -> { worker_id, buffered: receipt[] } while bubble_open awaits its reply
+  const openingBubbles = new Map();
+  // bubble_id -> [{ msg, bubble, settledIds, voxelsSettled, results, energyOnly }] awaiting a 503 retry
+  const pendingSettles = new Map();
+  // bubble_id -> retry timer
+  const settleRetryTimers = new Map();
+  // machine_id -> wall time it was detached for launch (its final receipt may settle in flight)
+  const detachedAt = new Map();
 
   let closed = false;
   let sweepTimer = null;
@@ -231,7 +297,7 @@ export function createPhysicsBridge({
       }
       case 'bubble_checkpoint': {
         try {
-          handleCheckpoint(msg);
+          handleCheckpoint(msg, { worker: workerEntry });
         } catch (err) {
           events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: err });
         }
@@ -277,7 +343,7 @@ export function createPhysicsBridge({
         cfg.adapter.onPose(fanOutPoseFrame);
       }
       if (typeof cfg.adapter.onCheckpoint === 'function') {
-        cfg.adapter.onCheckpoint((ckpt) => handleCheckpoint(ckpt));
+        cfg.adapter.onCheckpoint((ckpt) => handleCheckpoint(ckpt, { worker: entry }));
       }
       entry.readyPromise = Promise.resolve(entry);
       return entry;
@@ -332,7 +398,7 @@ export function createPhysicsBridge({
 
   /**
    * Pick the best online worker honoring arch pinning and balancing load across
-   * registered Linux `x86_64` and Mac Mini `arm64` workers.
+   * registered `x86_64` and `arm64` workers.
    */
   function selectWorker({ pinnedArch = null } = {}) {
     const t = now();
@@ -391,8 +457,38 @@ export function createPhysicsBridge({
     };
   }
 
-  async function openBubble({
-    bubbleId = null,
+  /** Sample the site's authoritative terrain + voxels around `pos` for a new bubble, or null. */
+  function seedTerrain(site, pos) {
+    if (typeof stage?.v3?.getTerrainPatch !== 'function' || !Array.isArray(pos)) return null;
+    try {
+      const patch = stage.v3.getTerrainPatch(site, pos[0], pos[1]);
+      const cfg = terrainPatchToWorkerCfg(patch);
+      if (!cfg) return null;
+      const origin = Array.isArray(patch.origin) && patch.origin.length >= 2
+        && Number.isFinite(patch.origin[0]) && Number.isFinite(patch.origin[1])
+        ? [patch.origin[0], patch.origin[1]]
+        : [pos[0], pos[1]];
+      return { terrain: cfg, center: origin };
+    } catch (err) {
+      events.emit('bubble_error', { site, error: `terrain_seed_failed: ${String(err?.message ?? err)}` });
+      return null;
+    }
+  }
+
+  function openBubble(args = {}) {
+    const bid = args.bubbleId || `${args.site || 'jezero'}-b-${randomUUID().slice(0, 8)}`;
+    // Two opens of one bubble (two machines of a hibernated bubble waking together) share one RPC.
+    const inFlight = pendingOpens.get(bid);
+    if (inFlight) return inFlight;
+    const p = doOpenBubble({ ...args, bubbleId: bid }).finally(() => {
+      if (pendingOpens.get(bid) === p) pendingOpens.delete(bid);
+    });
+    pendingOpens.set(bid, p);
+    return p;
+  }
+
+  async function doOpenBubble({
+    bubbleId,
     site = 'jezero',
     center = null,
     machines = [],
@@ -401,7 +497,7 @@ export function createPhysicsBridge({
     seed = 0,
     paceRealtime,
   }) {
-    const bid = bubbleId || `${site}-b-${randomUUID().slice(0, 8)}`;
+    const bid = bubbleId;
     const existing = bubbles.get(bid);
 
     // Enforce arch pinning on existing/hibernated bubbles
@@ -423,12 +519,26 @@ export function createPhysicsBridge({
       );
     }
 
-    const machineSpecs = (machines.length > 0 ? machines : existing?.machine_specs || []).map(buildMachineOpenSpec);
+    // A bubble whose worker state diverged from the world (a refused checkpoint) is rebuilt
+    // from authoritative machine snapshots and terrain instead of its own snapshot.
+    const resync = Boolean(existing?.resync);
+    let machineSpecs;
+    if (machines.length > 0) machineSpecs = machines.map(buildMachineOpenSpec);
+    else if (resync) machineSpecs = existing.machines.map((id) => buildMachineOpenSpec(id));
+    else machineSpecs = (existing?.machine_specs || []).map(buildMachineOpenSpec);
     const resolvedSite = site || machineSpecs[0]?.site || existing?.site || 'jezero';
-    const resolvedCenter = center || existing?.center || (
+    let resolvedCenter = center || (!resync && existing?.center) || (
       machineSpecs[0]?.pos ? [machineSpecs[0].pos[0], machineSpecs[0].pos[1]] : [0, 0]
     );
-    const tStartMs = existing?.last_t_ms ?? now();
+    let resolvedTerrain = Object.keys(terrain).length > 0 ? terrain : (!resync && existing?.terrain) || {};
+    if (resync && Object.keys(terrain).length === 0) {
+      const seeded = seedTerrain(resolvedSite, resolvedCenter);
+      if (seeded) {
+        resolvedTerrain = seeded.terrain;
+        resolvedCenter = seeded.center;
+      }
+    }
+    const tStartMs = resync ? now() : (existing?.last_t_ms ?? now());
 
     const openMsg = {
       type: 'bubble_open',
@@ -436,19 +546,30 @@ export function createPhysicsBridge({
       site: resolvedSite,
       arch: worker.arch,
       center: resolvedCenter,
-      terrain: Object.keys(terrain).length > 0 ? terrain : (existing?.terrain || {}),
+      terrain: resolvedTerrain,
       seed: existing?.seed ?? seed,
       t_start_ms: tStartMs,
       machines: machineSpecs,
-      ...(existing?.snapshot ? { snapshot: existing.snapshot } : {}),
+      ...(!resync && existing?.snapshot ? { snapshot: existing.snapshot } : {}),
       ...(paceRealtime !== undefined ? { pace_realtime: paceRealtime } : {}),
     };
 
-    const reply = await sendRpc(worker, openMsg);
-    if (reply.arch && reply.arch !== worker.arch) {
-      throw new Error(`worker_arch_mismatch: expected ${worker.arch}, got ${reply.arch}`);
+    // Receipts can race the bubble_opened reply; hold them until the bubble is registered.
+    openingBubbles.set(bid, { worker_id: worker.worker_id, buffered: [] });
+    let reply;
+    try {
+      reply = await sendRpc(worker, openMsg);
+      if (reply.arch && reply.arch !== worker.arch) {
+        throw new Error(`worker_arch_mismatch: expected ${worker.arch}, got ${reply.arch}`);
+      }
+    } catch (err) {
+      openingBubbles.delete(bid);
+      throw err;
     }
+    const buffered = openingBubbles.get(bid)?.buffered ?? [];
+    openingBubbles.delete(bid);
 
+    if (resync) lastCheckpoints.delete(bid);
     worker.active_bubbles += 1;
     const entry = {
       bubble_id: bid,
@@ -461,6 +582,7 @@ export function createPhysicsBridge({
       terrain: openMsg.terrain,
       seed: openMsg.seed,
       status: 'active',
+      resync: false,
       machines: machineSpecs.map((m) => m.id),
       machine_specs: machineSpecs,
       machine_states: existing?.machine_states || new Map(),
@@ -474,6 +596,13 @@ export function createPhysicsBridge({
       if (!machineModes.has(m.id)) machineModes.set(m.id, m.control_mode);
     }
     events.emit('bubble_opened', entry);
+    for (const receipt of buffered) {
+      try {
+        handleCheckpoint(receipt, { worker });
+      } catch (err) {
+        events.emit('checkpoint_error', { bubble_id: bid, error: err });
+      }
+    }
     return entry;
   }
 
@@ -486,14 +615,15 @@ export function createPhysicsBridge({
       worker.active_bubbles = Math.max(0, worker.active_bubbles - 1);
       try {
         const reply = await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bubbleId });
-        if (reply?.snapshot) entry.snapshot = reply.snapshot;
+        if (reply?.snapshot && !entry.resync) entry.snapshot = reply.snapshot;
         if (reply?.final_checkpoint) {
-          handleCheckpoint(reply.final_checkpoint);
+          handleCheckpoint(reply.final_checkpoint, { worker });
         }
       } catch (err) {
         events.emit('bubble_error', { bubble_id: bubbleId, error: String(err?.message ?? err) });
       }
     }
+    if (entry.resync) entry.snapshot = null;
     events.emit('bubble_hibernated', entry);
     return { ok: true, bubble_id: bubbleId, arch: entry.arch, status: entry.status };
   }
@@ -502,8 +632,15 @@ export function createPhysicsBridge({
     const bid = machineToBubble.get(machineId);
     if (!bid) return { ok: true, detached: false };
     const entry = bubbles.get(bid);
-    if (entry && entry.status === 'active') {
-      await hibernateBubble(bid);
+    // The final receipt covers time up to the detach (a launch): it may settle even though
+    // the world already has the machine in flight.
+    detachedAt.set(machineId, now());
+    try {
+      if (entry && entry.status === 'active') {
+        await hibernateBubble(bid);
+      }
+    } finally {
+      detachedAt.delete(machineId);
     }
     machineToBubble.delete(machineId);
     if (entry) {
@@ -520,7 +657,18 @@ export function createPhysicsBridge({
     return { ok: true, detached: true, bubble_id: bid };
   }
 
-  async function wakeMachine(machineId, opts = {}) {
+  function wakeMachine(machineId, opts = {}) {
+    // Overlapping wakes for one machine share one open, so it never lands in two bubbles.
+    const inFlight = pendingWakes.get(machineId);
+    if (inFlight) return inFlight;
+    const p = doWakeMachine(machineId, opts).finally(() => {
+      if (pendingWakes.get(machineId) === p) pendingWakes.delete(machineId);
+    });
+    pendingWakes.set(machineId, p);
+    return p;
+  }
+
+  async function doWakeMachine(machineId, opts) {
     const existingBid = machineToBubble.get(machineId);
     if (existingBid) {
       const b = bubbles.get(existingBid);
@@ -533,13 +681,23 @@ export function createPhysicsBridge({
       }
     }
     const spec = buildMachineOpenSpec({ id: machineId, ...opts });
+    const site = opts.site || spec.site || 'jezero';
+    let center = opts.center || [spec.pos[0], spec.pos[1]];
+    let terrain = opts.terrain;
+    if (terrain === undefined) {
+      const seeded = seedTerrain(site, [spec.pos[0], spec.pos[1]]);
+      if (seeded) {
+        terrain = seeded.terrain;
+        if (!opts.center) center = seeded.center;
+      }
+    }
     return openBubble({
       bubbleId: opts.bubbleId,
-      site: opts.site || spec.site || 'jezero',
-      center: opts.center || [spec.pos[0], spec.pos[1]],
+      site,
+      center,
       machines: [spec],
       arch: opts.arch || null,
-      terrain: opts.terrain || {},
+      terrain: terrain || {},
       paceRealtime: opts.paceRealtime,
     });
   }
@@ -574,67 +732,217 @@ export function createPhysicsBridge({
   // Authoritative 1 Hz Checkpoint Settlement (H3)
   // ------------------------------------------------------------------
 
-  function handleCheckpoint(msg) {
+  const refuseReceipt = (error, errors) => ({ ok: false, error, errors });
+
+  /**
+   * Validate and settle one `bubble_checkpoint` receipt. `worker` is the worker entry it
+   * arrived from; receipts from any worker other than the bubble's current one, for an
+   * unknown bubble, or naming machines that are not members of the bubble are rejected.
+   */
+  function handleCheckpoint(msg, { worker = null } = {}) {
     const valid = validateCheckpointReceipt(msg);
     if (!valid.ok) {
-      return { ok: false, error: 'invalid_receipt', errors: valid.errors };
+      return refuseReceipt('invalid_receipt', valid.errors);
     }
 
     const bubble = bubbles.get(msg.bubble_id);
-    if (bubble && bubble.arch !== msg.arch) {
-      return {
-        ok: false,
-        error: 'arch_mismatch',
-        errors: [`bubble ${msg.bubble_id} is arch-pinned to ${bubble.arch}, received ${msg.arch}`],
-      };
+    if (!bubble) {
+      const opening = openingBubbles.get(msg.bubble_id);
+      if (opening && (!worker || opening.worker_id === worker.worker_id)) {
+        if (opening.buffered.length < MAX_PENDING_SETTLES) opening.buffered.push(msg);
+        return { ok: false, error: 'bubble_opening', deferred: true };
+      }
+      events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'unknown_bubble' });
+      return refuseReceipt('unknown_bubble', [`no bubble ${msg.bubble_id} on this server`]);
+    }
+    if (bubble.arch !== msg.arch) {
+      return refuseReceipt('arch_mismatch', [`bubble ${msg.bubble_id} is arch-pinned to ${bubble.arch}, received ${msg.arch}`]);
+    }
+    if (worker && worker.worker_id !== bubble.worker_id) {
+      events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'stale_worker', worker_id: worker.worker_id });
+      return refuseReceipt('stale_worker', [`bubble ${msg.bubble_id} runs on ${bubble.worker_id}, not ${worker.worker_id}`]);
+    }
+    const members = new Set(bubble.machines);
+    const strangers = msg.machines.map((m) => m.id).filter((id) => !members.has(id));
+    if (strangers.length > 0 || new Set(msg.machines.map((m) => m.id)).size !== msg.machines.length) {
+      events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'machine_not_in_bubble', machines: strangers });
+      return refuseReceipt('machine_not_in_bubble', strangers.length > 0
+        ? strangers.map((id) => `machine ${id} is not a member of bubble ${msg.bubble_id}`)
+        : ['machine listed twice']);
     }
 
-    const prev = lastCheckpoints.get(msg.bubble_id) || null;
+    // Receipts chain: after the last settled one, or after the last one still waiting to settle.
+    const queue = pendingSettles.get(msg.bubble_id);
+    const prev = queue?.length ? queue[queue.length - 1].msg : (lastCheckpoints.get(msg.bubble_id) || null);
     const seqCheck = validateCheckpointSequence(prev, msg);
     if (!seqCheck.ok) {
       events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'sequence_violation', errors: seqCheck.errors });
-      return { ok: false, error: 'sequence_violation', errors: seqCheck.errors };
+      return refuseReceipt('sequence_violation', seqCheck.errors);
     }
 
+    // Captured now, so a receipt that waits for a 503 retry keeps its pre-launch allowance.
+    const launchedAt = new Map();
+    for (const m of msg.machines) {
+      if (detachedAt.has(m.id)) launchedAt.set(m.id, Math.max(detachedAt.get(m.id), msg.t_end_ms));
+    }
+    const item = {
+      msg, bubble, launchedAt, settledIds: new Set(), voxelsSettled: false, results: new Map(), voxels: null, energyOnly: false,
+    };
+    if (queue?.length) {
+      if (queue.length >= MAX_PENDING_SETTLES) {
+        // The world has refused writes for a long time: stop simulating unpaid work.
+        if (bubble.status === 'active') hibernateBubble(bubble.bubble_id).catch(() => {});
+        events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'settle_backlog' });
+        return refuseReceipt('settle_backlog', [`${queue.length} receipts already waiting to settle`]);
+      }
+      queue.push(item);
+      return drainPendingSettles(msg.bubble_id, item);
+    }
+    const res = settleReceipt(item);
+    if (res.retry) {
+      pendingSettles.set(msg.bubble_id, [item]);
+      scheduleSettleRetry(msg.bubble_id);
+      return { ok: false, error: res.error, deferred: true };
+    }
+    return res;
+  }
+
+  function scheduleSettleRetry(bubbleId) {
+    if (closed || settleRetryTimers.has(bubbleId)) return;
+    const timer = setTimeout(() => {
+      settleRetryTimers.delete(bubbleId);
+      drainPendingSettles(bubbleId);
+    }, SETTLE_RETRY_MS);
+    timer.unref?.();
+    settleRetryTimers.set(bubbleId, timer);
+  }
+
+  /** Settle queued receipts in order; stop at the first that must wait again. */
+  function drainPendingSettles(bubbleId, want = null) {
+    const queue = pendingSettles.get(bubbleId);
+    if (!queue) return null;
+    let wantResult = null;
+    while (queue.length > 0) {
+      const item = queue[0];
+      const res = settleReceipt(item);
+      if (res.retry) {
+        scheduleSettleRetry(bubbleId);
+        if (!wantResult && want) wantResult = { ok: false, error: res.error, deferred: true };
+        break;
+      }
+      queue.shift();
+      if (item === want) wantResult = res;
+      if (!res.ok) break; // settle_failed already cleared the queue and the chain
+    }
+    if (queue.length === 0 && pendingSettles.get(bubbleId) === queue) pendingSettles.delete(bubbleId);
+    return wantResult;
+  }
+
+  function settleFailed(item, err) {
+    const { msg, bubble } = item;
+    const message = String(err?.message ?? err);
+    events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'settle_failed', message });
+    // The worker's state no longer matches the world: drop the chain and rebuild on wake.
+    lastCheckpoints.delete(msg.bubble_id);
+    pendingSettles.delete(msg.bubble_id);
+    bubble.resync = true;
+    if (bubble.status === 'active') hibernateBubble(msg.bubble_id).catch(() => {});
+    return { ok: false, error: 'settle_failed', message };
+  }
+
+  /**
+   * Write one receipt to the world. With `settleBubbleCheckpoint` every machine and voxel edit
+   * commits or rolls back together. Returns `{ retry: true }` on a 503 (nothing written), and
+   * falls back to energy-only settlement when the world refuses a pose or voxel write (409), so
+   * the electricity used is still charged.
+   */
+  function settleReceipt(item) {
+    const { msg, bubble } = item;
     const ms = Math.max(0, msg.t_end_ms - msg.t_start_ms);
+    const rawEdits = Array.isArray(msg.voxel_edits) ? msg.voxel_edits : [];
+    const entries = msg.machines.map((m) => {
+      const launchedAt = item.launchedAt?.get(m.id);
+      return {
+        thingId: m.id,
+        kind: 'actuate',
+        // CRITICAL INVARIANT (H3): ONLY `elec_draw_mJ` settles into `econ_meter` (kind='actuate').
+        // `waste_heat_mJ` NEVER enters `econ_meter`; it goes to the Orch 3 thermal hook alone.
+        mJ: m.elec_draw_mJ,
+        ms,
+        tStartMs: msg.t_start_ms,
+        tEndMs: msg.t_end_ms,
+        ...(item.energyOnly ? {} : {
+          pos: [m.root_pos[0], m.root_pos[2]],
+          heading: headingDegFromAdfQuat(m.root_quat),
+        }),
+        payload: m.payload,
+        ...(launchedAt !== undefined ? { allowInFlightBeforeMs: launchedAt } : {}),
+      };
+    });
+    const voxelEdits = item.energyOnly ? [] : rawEdits.map((ed) => ({
+      op: ed?.op,
+      spec: ed?.spec,
+      actorId: typeof ed?.machine_id === 'string' && bubble.machines.includes(ed.machine_id)
+        ? ed.machine_id
+        : msg.machines[0]?.id,
+    }));
+
+    const v3 = stage?.v3;
+    try {
+      if (v3 && typeof v3.settleBubbleCheckpoint === 'function') {
+        const out = v3.settleBubbleCheckpoint({ entries, voxelEdits });
+        for (const r of out?.results ?? []) item.results.set(r.thingId, r);
+        item.voxels = out?.voxels ?? null;
+      } else if (v3 && typeof v3.settleMachineDraw === 'function') {
+        // Minimal stages (unit-test mocks) only: one write per machine, so a retry skips the
+        // machines already settled instead of charging them twice.
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          if (item.settledIds.has(e.thingId)) continue;
+          const withVoxels = !item.voxelsSettled && voxelEdits.length > 0;
+          const settled = v3.settleMachineDraw({ ...e, voxelEdits: withVoxels ? voxelEdits : undefined });
+          item.settledIds.add(e.thingId);
+          item.results.set(e.thingId, settled);
+          if (withVoxels) {
+            item.voxelsSettled = true;
+            item.voxels = settled?.voxels ?? null;
+          }
+        }
+      }
+    } catch (err) {
+      if (err?.status === 503) {
+        return { ok: false, retry: true, error: String(err?.message || 'overloaded') };
+      }
+      const code = String(err?.message ?? '');
+      const status = Number(err?.status);
+      if (status >= 400 && status < 500 && status !== 404 && !item.energyOnly && item.settledIds.size === 0) {
+        // The world refused a pose or voxel write (blocked, forbidden, voxel limits) and wrote
+        // nothing: charge the energy alone, then rebuild the bubble from the world.
+        events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'pose_refused', message: code });
+        item.energyOnly = true;
+        bubble.resync = true;
+        const res = settleReceipt(item);
+        if ((res.ok || res.retry) && bubble.status === 'active') hibernateBubble(msg.bubble_id).catch(() => {});
+        return res.ok ? { ...res, energy_only: true, refused: code } : res;
+      }
+      return settleFailed(item, err);
+    }
+
+    return commitReceipt(item, ms);
+  }
+
+  /** Bookkeeping after the world transaction committed: states, thermal, replay, cursor. */
+  function commitReceipt(item, ms) {
+    const { msg, bubble } = item;
     const settlements = [];
     const thermalSamples = [];
     const site = bubble?.site || msg.ext?.site || null;
-    const voxelEdits = Array.isArray(msg.voxel_edits) && msg.voxel_edits.length > 0
-      ? msg.voxel_edits
-      : undefined;
+    const worker = workers.get(bubble.worker_id);
+    const voxelCount = Array.isArray(item.voxels) ? item.voxels.length : 0;
 
     for (let i = 0; i < msg.machines.length; i++) {
       const m = msg.machines[i];
-      const heading = headingDegFromAdfQuat(m.root_quat);
-      const pos2d = [m.root_pos[0], m.root_pos[2]];
-
-      // CRITICAL INVARIANT (H3): ONLY `elec_draw_mJ` settles into `econ_meter` (kind='actuate').
-      // `waste_heat_mJ` NEVER enters `econ_meter` — it is routed solely to Orch 3 thermal hook.
-      let settled = null;
-      if (stage?.v3 && typeof stage.v3.settleMachineDraw === 'function') {
-        try {
-          settled = stage.v3.settleMachineDraw({
-            thingId: m.id,
-            kind: 'actuate',
-            mJ: m.elec_draw_mJ,
-            ms,
-            tStartMs: msg.t_start_ms,
-            tEndMs: msg.t_end_ms,
-            pos: pos2d,
-            heading,
-            payload: m.payload,
-            voxelEdits: i === 0 ? voxelEdits : undefined,
-          });
-        } catch (err) {
-          events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'settle_failed', message: String(err?.message ?? err) });
-          if (bubble && bubble.status === 'active') {
-            lastCheckpoints.delete(msg.bubble_id);
-            hibernateBubble(msg.bubble_id).catch(() => {});
-          }
-          return { ok: false, error: 'settle_failed', message: String(err?.message ?? err) };
-        }
-      }
+      const settled = item.results.get(m.id) ?? null;
 
       const thermalSample = {
         bubble_id: msg.bubble_id,
@@ -647,36 +955,29 @@ export function createPhysicsBridge({
       };
       thermalSamples.push(thermalSample);
       if (typeof onThermalSample === 'function') {
-        onThermalSample(thermalSample);
+        try { onThermalSample(thermalSample); } catch { /* hook error isolated */ }
       }
       events.emit('thermal', thermalSample);
 
-      if (bubble) {
-        bubble.machine_states.set(m.id, {
-          status: m.status,
-          root_pos: m.root_pos,
-          root_quat: m.root_quat,
-          joint_q: m.joint_q,
-          payload: m.payload,
-          battery_mJ: settled ? settled.battery_mJ : m.ext?.battery_mJ,
-          t_ms: msg.t_end_ms,
-        });
-        bubble.last_t_ms = msg.t_end_ms;
-      }
+      bubble.machine_states.set(m.id, {
+        status: m.status,
+        root_pos: m.root_pos,
+        root_quat: m.root_quat,
+        joint_q: m.joint_q,
+        payload: m.payload,
+        battery_mJ: settled ? settled.battery_mJ : m.ext?.battery_mJ,
+        t_ms: msg.t_end_ms,
+      });
 
       // Sync authoritative server battery back to worker if a recharge diverged it
-      if (settled && bubble && typeof m.ext?.battery_mJ === 'number') {
-        if (Math.abs(settled.battery_mJ - m.ext.battery_mJ) > 10_000) {
-          const worker = workers.get(bubble.worker_id);
-          if (worker) {
-            sendRpc(worker, {
-              type: 'bubble_machine_update',
-              bubble_id: msg.bubble_id,
-              machine_id: m.id,
-              battery_mJ: settled.battery_mJ,
-            }).catch(() => {});
-          }
-        }
+      if (settled && worker && bubble.status === 'active' && typeof m.ext?.battery_mJ === 'number'
+        && Math.abs(settled.battery_mJ - m.ext.battery_mJ) > 10_000) {
+        sendRpc(worker, {
+          type: 'bubble_machine_update',
+          bubble_id: msg.bubble_id,
+          machine_id: m.id,
+          battery_mJ: settled.battery_mJ,
+        }).catch(() => {});
       }
 
       settlements.push({
@@ -685,9 +986,10 @@ export function createPhysicsBridge({
         waste_heat_mJ: m.waste_heat_mJ,
         spent_mJ: settled?.spent_mJ ?? m.elec_draw_mJ,
         battery_mJ: settled?.battery_mJ ?? m.ext?.battery_mJ ?? null,
-        voxels: settled?.voxels?.length ?? 0,
+        voxels: i === 0 ? voxelCount : 0,
       });
     }
+    bubble.last_t_ms = msg.t_end_ms;
 
     // Record deterministic replay envelope for Stage 2 spot-audit readiness
     const envelope = makeReplayEnvelope({
@@ -729,8 +1031,14 @@ export function createPhysicsBridge({
     if (!CONTROL_MODES.includes(mode)) {
       throw new RangeError(`Unsupported control mode "${mode}" (expected ${CONTROL_MODES.join(', ')})`);
     }
+    if (opts.arch !== undefined && opts.arch !== null && !SUPPORTED_ARCHS.includes(opts.arch)) {
+      throw new RangeError(`Unsupported arch "${opts.arch}" (expected ${SUPPORTED_ARCHS.join(' or ')})`);
+    }
     machineModes.set(machineId, mode);
     const bubble = await wakeMachine(machineId, opts);
+    if (opts.arch && bubble.arch !== opts.arch) {
+      throw new Error(`arch_mismatch: bubble ${bubble.bubble_id} is pinned to ${bubble.arch}, cannot run on ${opts.arch}`);
+    }
     bubble.last_activity_ms = now();
     const worker = workers.get(bubble.worker_id);
     if (worker) {
@@ -756,22 +1064,53 @@ export function createPhysicsBridge({
     };
   }
 
+  function addCtrlHandle(machineId, handle) {
+    if (!activeCtrlHandles.has(machineId)) activeCtrlHandles.set(machineId, new Set());
+    activeCtrlHandles.get(machineId).add(handle);
+  }
+
+  function dropCtrlHandle(machineId, handle) {
+    const set = activeCtrlHandles.get(machineId);
+    if (!set) return;
+    set.delete(handle);
+    if (set.size === 0) activeCtrlHandles.delete(machineId);
+  }
+
   /**
    * Attach a 50 Hz external ML control client for `machineId` over the worker's
    * dedicated `/ctrl/:machineId` socket (completely isolated from `/pose`).
+   * `opts.onClose(reason)` runs once if the worker side goes away (so the caller can
+   * close its own client socket); it does not run when the caller closes the handle.
    */
-  async function attachControlClient(machineId, onObsBytes) {
+  async function attachControlClient(machineId, onObsBytes, { onClose = null } = {}) {
     const bubble = await wakeMachine(machineId);
     bubble.last_activity_ms = now();
     const worker = workers.get(bubble.worker_id);
     if (!worker) throw new Error(`worker ${bubble.worker_id} unavailable`);
 
     let handle;
+    let finished = false;
+    // Idempotent: the handle leaves activeCtrlHandles exactly once, however it ends.
+    const finish = (reason, byClient) => {
+      if (finished) return;
+      finished = true;
+      if (handle) {
+        handle.closed = true;
+        dropCtrlHandle(machineId, handle);
+      }
+      if (!byClient && typeof onClose === 'function') {
+        try { onClose(reason); } catch { /* caller error isolated */ }
+      }
+    };
+
     if (worker.adapter) {
-      const adapterCtrl = worker.adapter.attachControl(machineId, onObsBytes);
+      const adapterCtrl = worker.adapter.attachControl(machineId, onObsBytes, {
+        onClose: (reason) => finish(reason || 'worker_closed', false),
+      });
       handle = {
         bubble_id: bubble.bubble_id,
         arch: bubble.arch,
+        closed: false,
         sendControlFrame(bytes) {
           const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
           decodeControlFrame(buf); // Validate 88 B versioned frame
@@ -783,7 +1122,8 @@ export function createPhysicsBridge({
           adapterCtrl.sendJson?.(obj);
         },
         close() {
-          activeCtrlHandles.get(machineId)?.delete(handle);
+          if (finished) return;
+          finish('client_closed', true);
           adapterCtrl.close?.();
         },
       };
@@ -791,9 +1131,35 @@ export function createPhysicsBridge({
       const ctrlUrl = `${worker.endpoints.ctrl}/${encodeURIComponent(machineId)}`;
       const ws = new WebSocket(ctrlUrl, { headers: authHeaders(), perMessageDeflate: false });
       await new Promise((resolve, reject) => {
-        ws.once('open', resolve);
-        ws.once('error', reject);
+        const timer = setTimeout(() => fail(new Error('worker_ctrl_connect_timeout')), CTRL_CONNECT_TIMEOUT_MS);
+        timer.unref?.();
+        function fail(err) {
+          clearTimeout(timer);
+          ws.off('open', opened);
+          ws.off('error', fail);
+          ws.off('close', closedEarly);
+          try { ws.terminate(); } catch { /* ignore */ }
+          reject(err);
+        }
+        function closedEarly() { fail(new Error('worker_ctrl_closed')); }
+        function opened() {
+          clearTimeout(timer);
+          ws.off('error', fail);
+          ws.off('close', closedEarly);
+          resolve();
+        }
+        ws.once('open', opened);
+        ws.on('error', fail);
+        ws.once('close', closedEarly);
+      }).catch((err) => {
+        // Keep one error listener so a late socket error cannot crash the process.
+        ws.on('error', () => {});
+        throw err;
       });
+      // Persistent listeners: a worker that drops or errors tears the handle down once,
+      // and an 'error' without a listener would otherwise throw from the EventEmitter.
+      ws.on('error', () => finish('worker_error', false));
+      ws.on('close', () => finish('worker_closed', false));
       ws.on('message', (data, isBinary) => {
         if (isBinary && typeof onObsBytes === 'function') {
           onObsBytes(data instanceof Uint8Array ? data : new Uint8Array(data));
@@ -802,12 +1168,13 @@ export function createPhysicsBridge({
       handle = {
         bubble_id: bubble.bubble_id,
         arch: bubble.arch,
+        closed: false,
         sendControlFrame(bytes) {
           const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
           if (buf.byteLength !== CTRL_FRAME_BYTES) {
             throw new RangeError(`Control frame must be ${CTRL_FRAME_BYTES} bytes`);
           }
-          decodeControlFrame(buf); // Strict version & framing validation before forwarding
+          decodeControlFrame(buf); // Strict version, framing & finite-value validation before forwarding
           bubble.last_activity_ms = now();
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(buf, { binary: true });
@@ -820,7 +1187,8 @@ export function createPhysicsBridge({
           }
         },
         close() {
-          activeCtrlHandles.get(machineId)?.delete(handle);
+          if (finished) return;
+          finish('client_closed', true);
           // Immediately transmit emergency_stop frame on disconnect so robot enters brake_hold
           if (ws.readyState === WebSocket.OPEN) {
             try {
@@ -835,13 +1203,16 @@ export function createPhysicsBridge({
               ws.send(stopFrame, { binary: true });
             } catch { /* ignore */ }
             ws.close();
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            try { ws.terminate(); } catch { /* ignore */ }
           }
         },
       };
+      if (ws.readyState !== WebSocket.OPEN) finish('worker_closed', false);
     }
 
-    if (!activeCtrlHandles.has(machineId)) activeCtrlHandles.set(machineId, new Set());
-    activeCtrlHandles.get(machineId).add(handle);
+    if (!finished) addCtrlHandle(machineId, handle);
+    else handle.closed = true;
     return handle;
   }
 
@@ -921,12 +1292,16 @@ export function createPhysicsBridge({
       clearInterval(sweepTimer);
       sweepTimer = null;
     }
-    for (const handles of activeCtrlHandles.values()) {
-      for (const h of handles) {
+    for (const handles of [...activeCtrlHandles.values()]) {
+      for (const h of [...handles]) {
         try { h.close(); } catch { /* ignore */ }
       }
     }
     activeCtrlHandles.clear();
+    for (const timer of settleRetryTimers.values()) clearTimeout(timer);
+    settleRetryTimers.clear();
+    pendingSettles.clear();
+    openingBubbles.clear();
     for (const pending of pendingRpc.values()) {
       clearTimeout(pending.timer);
       pending.reject(new Error('bridge_closed'));
@@ -956,6 +1331,9 @@ export function createPhysicsBridge({
     wakeMachine,
     sweepIdleBubbles,
     handleCheckpoint,
+    retryPendingSettles: (bubbleId) => drainPendingSettles(bubbleId),
+    pendingSettleCount: (bubbleId) => pendingSettles.get(bubbleId)?.length ?? 0,
+    activeControlHandles: (machineId) => activeCtrlHandles.get(machineId)?.size ?? 0,
     setControlMode,
     attachControlClient,
     subscribeSitePoses,

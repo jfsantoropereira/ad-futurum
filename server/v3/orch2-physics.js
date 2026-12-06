@@ -14,13 +14,14 @@
 
 import { z } from 'zod';
 import { WebSocketServer } from 'ws';
-import { ApiError, SITES } from '../input.js';
+import { ApiError, SITES, refusal } from '../input.js';
 import { sha256 } from '../auth.js';
 import { actuatedJoints } from '../../shared/v3/contract.js';
 import {
   CONTROL_MODES,
   CTRL_FRAME_BYTES,
   PHYSICS_DEFAULTS,
+  SUPPORTED_ARCHS,
   WORKER_PROTOCOL_VERSION,
   decodeControlFrame,
 } from '../../shared/v3/worker-protocol.js';
@@ -56,6 +57,13 @@ function ensureBridge({ stage, store, env, bridge }) {
   if (stage) bridgesByStage.set(stage, created);
   activeBridges.add(created);
   return created;
+}
+
+// Driving machines live is an open-world action; in founder mode the world belongs to the founder's plan.
+function requireOpenWorld(stage) {
+  if (stage?.mode !== 'open') {
+    throw refusal(409, 'founder_mode', { reason: 'live machine control opens with the open world' });
+  }
 }
 
 function lookupMachineAndVerifyOwner(stage, machineId, caller) {
@@ -180,21 +188,17 @@ export function mountRoutes(app, ctx) {
   app.post('/api/v3/machines/:id/control-mode', ...writeMiddlewares, async (req, res) => {
     const caller = player ? player(res) : res.locals?.auth?.player;
     if (!caller) throw new ApiError(401, 'auth_required');
+    requireOpenWorld(stage);
     const machineId = req.params.id;
     const body = req.body ?? {};
-    const mode = body.mode;
+    const mode = body?.mode;
     if (typeof mode !== 'string' || !CONTROL_MODES.includes(mode)) {
       throw new ApiError(400, 'invalid_control_mode');
     }
+    const opts = sanitizeControlModeBody(body);
     const snap = lookupMachineAndVerifyOwner(stage, machineId, caller);
     try {
-      const updated = await bridge.setControlMode(machineId, mode, {
-        site: snap.siteId,
-        waypoint: body.waypoint,
-        dig: body.dig,
-        manual: body.manual,
-        arch: body.arch,
-      });
+      const updated = await bridge.setControlMode(machineId, mode, { site: snap.siteId, ...opts });
       res.set('Cache-Control', 'no-store').json(updated);
     } catch (err) {
       if (err instanceof ApiError) throw err;
@@ -228,7 +232,7 @@ export function registerMcpTools(ctx) {
 
   tool(
     'bubble_status',
-    'Inspect active V3 MuJoCo physics bubbles and connected Linux x86_64 / Mac Mini arm64 worker fleet status.',
+    'Inspect active V3 MuJoCo physics bubbles and the connected x86_64 / arm64 physics worker fleet.',
     {
       site: arg(z.enum(SITES), 'Optional Mars site filter: jezero or korolev', { check: z.string() }),
     },
@@ -248,13 +252,11 @@ export function registerMcpTools(ctx) {
       },
       async ({ id, mode, waypoint, dig }) => {
         if (!player) throw new ApiError(401, 'auth_required');
+        requireOpenWorld(stage);
         rate?.('worldWrite', req, player);
+        const opts = sanitizeControlModeBody({ mode, waypoint, dig });
         const snap = lookupMachineAndVerifyOwner(stage, id, player);
-        const updated = await bridge.setControlMode(id, mode, {
-          site: snap.siteId,
-          waypoint,
-          dig,
-        });
+        const updated = await bridge.setControlMode(id, mode, { site: snap.siteId, ...opts });
         return result(updated);
       },
       false,
@@ -275,28 +277,38 @@ export function registerMcpTools(ctx) {
 const MAX_CTRL_SOCKETS_PER_MACHINE = 4;
 const MAX_POSE_SOCKETS_PER_SITE = 128;
 
-function sanitizeControlJson(msg) {
+// Same keys as MANUAL_COMMAND_KEYS in physics-worker/bubble.py. `scoop_curl` is an alias of
+// `scoop_pitch`; `dig` and `brake` are on/off (booleans become 1 / 0).
+export const MANUAL_KEYS = ['throttle', 'steer', 'arm_pitch', 'scoop_pitch', 'scoop_curl', 'dig', 'brake'];
+
+function sanitizeManual(manual) {
+  if (!manual || typeof manual !== 'object' || Array.isArray(manual)) {
+    throw new Error('bad_manual_command');
+  }
+  const safeManual = {};
+  for (const k of MANUAL_KEYS) {
+    if (manual[k] !== undefined) {
+      const raw = manual[k];
+      if (typeof raw !== 'number' && typeof raw !== 'boolean') throw new Error(`bad_manual_${k}`);
+      const v = Number(raw);
+      if (!Number.isFinite(v)) throw new Error(`non_finite_manual_${k}`);
+      safeManual[k] = v;
+    }
+  }
+  return safeManual;
+}
+
+export function sanitizeControlJson(msg) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     throw new Error('control_json_must_be_object');
   }
   // SECURITY (C2): Never forward `machine_id` or arbitrary keys from client JSON.
   if (msg.manual !== undefined) {
-    if (!msg.manual || typeof msg.manual !== 'object' || Array.isArray(msg.manual)) {
-      throw new Error('bad_manual_command');
-    }
-    const safeManual = {};
-    for (const k of ['throttle', 'steer', 'arm_pitch', 'scoop_curl', 'brake']) {
-      if (msg.manual[k] !== undefined) {
-        const v = Number(msg.manual[k]);
-        if (!Number.isFinite(v)) throw new Error(`non_finite_manual_${k}`);
-        safeManual[k] = v;
-      }
-    }
-    return { manual: safeManual };
+    return { manual: sanitizeManual(msg.manual) };
   }
   if (msg.waypoint !== undefined) {
-    if (!Array.isArray(msg.waypoint) || msg.waypoint.length < 2
-      || !Number.isFinite(Number(msg.waypoint[0])) || !Number.isFinite(Number(msg.waypoint[1]))) {
+    if (!Array.isArray(msg.waypoint) || msg.waypoint.length !== 2
+      || !msg.waypoint.every((v) => typeof v === 'number' && Number.isFinite(v))) {
       throw new Error('bad_waypoint');
     }
     const out = { waypoint: [Number(msg.waypoint[0]), Number(msg.waypoint[1])] };
@@ -304,6 +316,45 @@ function sanitizeControlJson(msg) {
     return out;
   }
   throw new Error('unsupported_control_json');
+}
+
+const CONTROL_MODE_BODY_KEYS = new Set(['mode', 'waypoint', 'dig', 'manual', 'arch']);
+
+/**
+ * Allowlist a control-mode request (HTTP body or MCP args) into setControlMode options,
+ * with the same rules as WS control JSON. Throws a 400 refusal naming the field at fault.
+ */
+export function sanitizeControlModeBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw refusal(400, 'bad_input', { reason: 'expected a JSON object' });
+  }
+  for (const k of Object.keys(body)) {
+    if (!CONTROL_MODE_BODY_KEYS.has(k)) throw refusal(400, 'bad_input', { field: k, reason: 'unknown field' });
+  }
+  const out = {};
+  const wrap = (field, fn) => {
+    try { return fn(); } catch (err) {
+      throw refusal(400, 'bad_input', { field, reason: String(err?.message ?? err) });
+    }
+  };
+  if (body.dig !== undefined && typeof body.dig !== 'boolean') {
+    throw refusal(400, 'bad_input', { field: 'dig', reason: 'expected true or false' });
+  }
+  if (body.waypoint !== undefined) {
+    Object.assign(out, wrap('waypoint', () => sanitizeControlJson({ waypoint: body.waypoint, dig: body.dig })));
+  } else if (body.dig !== undefined) {
+    out.dig = body.dig;
+  }
+  if (body.manual !== undefined) {
+    out.manual = wrap('manual', () => sanitizeManual(body.manual));
+  }
+  if (body.arch !== undefined) {
+    if (!SUPPORTED_ARCHS.includes(body.arch)) {
+      throw refusal(400, 'bad_input', { field: 'arch', reason: `expected ${SUPPORTED_ARCHS.join(' or ')}` });
+    }
+    out.arch = body.arch;
+  }
+  return out;
 }
 
 /**
@@ -360,6 +411,14 @@ export function attachUpgrade(server, ctx) {
         if (ws.readyState === ws.OPEN && ws.bufferedAmount < POSE_BACKPRESSURE_BYTES) {
           ws.send(obsBytes, { binary: true });
         }
+      }, {
+        // The worker's control socket went away: end the client's socket too.
+        onClose: (reason) => {
+          workerHandle = null;
+          if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+            ws.close(1011, String(reason || 'worker_closed').slice(0, 120));
+          }
+        },
       });
       if (closed || ws.readyState !== ws.OPEN) {
         handle.close();
@@ -429,6 +488,10 @@ export function attachUpgrade(server, ctx) {
 
       const ctrlMatch = CONTROL_PATH_RE.exec(urlObj.pathname);
       if (ctrlMatch) {
+        if (stage?.mode !== 'open') {
+          rejectUpgrade(socket, 409, 'Founder Mode');
+          return;
+        }
         let machineId;
         try {
           machineId = decodeURIComponent(ctrlMatch[1]);
@@ -506,9 +569,22 @@ export function attachUpgrade(server, ctx) {
   };
 }
 
-export async function close() {
-  const list = [...activeBridges];
-  activeBridges.clear();
+/**
+ * Close physics bridges. With a stage, only that stage's bridge (so one test harness or
+ * server never closes another's); with none, every bridge this module knows (server shutdown).
+ */
+export async function close(stage) {
+  let list;
+  if (stage) {
+    const bridge = bridgesByStage.get(stage);
+    if (!bridge) return;
+    bridgesByStage.delete(stage);
+    activeBridges.delete(bridge);
+    list = [bridge];
+  } else {
+    list = [...activeBridges];
+    activeBridges.clear();
+  }
   for (const bridge of list) {
     try { await bridge.close(); } catch { /* ignore */ }
   }

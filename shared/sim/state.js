@@ -316,7 +316,16 @@ function driveState(segment, t) {
     battery_Wh: battery + f * (endBattery - battery), soil: start.soil,
     ...(start.stock && { stock: start.stock }),
     ...(start.ore && { ore: start.ore }),
+    ...(start.v3_payload !== undefined && { v3_payload: start.v3_payload }),
   };
+}
+
+// Plans only know the legacy keys. The v3 payload (flyer tanks, cargo, a flight)
+// rides along unchanged so a legacy plan never wipes it.
+function withPayload(state, ...sources) {
+  if (!state || state.v3_payload !== undefined) return state;
+  for (const source of sources) if (source?.v3_payload !== undefined) return { ...state, v3_payload: source.v3_payload };
+  return state;
 }
 
 export function afterPause(segment, checkpoint, to, state) {
@@ -332,14 +341,14 @@ export function afterPause(segment, checkpoint, to, state) {
 function interpolate(thing, plan, i, active, t) {
   if (!active || t < active.t0) {
     const previous = plan[i - 1], idle = thing.idle;
-    const state = previous?.end ?? thing.state;
+    const state = withPayload(previous?.end ?? thing.state, previous?.start, thing.state);
     return thing.status === 'paused' ? state
       : idleAt(state, idle, Math.max(previous?.t1 ?? -Infinity, idle?.from ?? t), t, idle?.pauses);
   }
-  if (active.legs) return driveState(active, t);
+  if (active.legs) return withPayload(driveState(active, t), thing.state);
   const { start, end, t0, t1 } = active;
   const f = (t - t0) / (t1 - t0);
-  return {
+  return withPayload({
     pos: start.pos === end.pos ? start.pos : start.pos.map((x, k) => x + f * (end.pos[k] - x)),
     heading: end.heading,
     battery_Wh: active.power?.efficiency ? chargeFlow(active, t).battery
@@ -348,7 +357,7 @@ function interpolate(thing, plan, i, active, t) {
     soil: start.soil,
     ...(start.stock && { stock: start.stock }),
     ...(start.ore && { ore: start.ore }),
-  };
+  }, start, thing.state);
 }
 
 export function checkpointAt(thing, t) {

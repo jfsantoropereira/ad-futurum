@@ -9,6 +9,7 @@ import { makeMarketRuntime } from '../econ/market.js';
 import { openStore } from '../storage.js';
 import { makeWorld } from '../world.js';
 import { makeWorldThermal } from '../world-thermal.js';
+import { computeProximityHeat } from '../../shared/sim/thermal.js';
 import { mountRoutes, registerMcpTools, getWorldThermal, close as closeOrch3 } from '../v3/orch3-thermal.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
 
@@ -213,4 +214,76 @@ test('orch3-thermal mounts HTTP routes (/api/v3/sites/:site/thermal, /api/v3/mac
 
   const mcpMac = JSON.parse(registered.get('machine_thermal').handler({ id: 'api-rover-1' }).content[0].text);
   assert.equal(mcpMac.id, 'api-rover-1');
+});
+
+test('thermal ticks skip bank placements, keep the books clean through a cold night, and conserve shared waste heat', async (t) => {
+  const nightMs = findSiteNightMs('korolev', EPOCH);
+  const h = await harness(t, { start: nightMs });
+  const dir = h.dir;
+  const buggy = h.design('starter-buggy.json');
+  const bank = h.design('battery-bank.json');
+  const panels = h.design('solar-array.json');
+  const reactor = h.design('reactor-unit.json');
+  const alice = h.player('ALICE');
+  h.close();
+
+  const clock = { now: nightMs };
+  const store = openStore(dir, 7);
+  const runtime = makeMarketRuntime(store.econ);
+  const world = await makeWorld(store, new Map([['jezero', flat], ['korolev', flat]]), {
+    mode: 'open', auto: false, now: () => clock.now, devPlacement: true, areas: new Map(),
+    meter: runtime.meter, owed: runtime.bankFloor, timers: runtime.timers, socket: runtime.socket,
+    lessor: runtime.lessor, delivery: runtime.delivery, energyDelivery: runtime.energyDelivery,
+    ownerChanged: runtime.ownerChanged,
+  });
+  runtime.attach(world);
+  const books = makeBooks(store.econ, world);
+  t.after(() => { world.close(); store.close(); });
+
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 300 });
+  world.add([
+    make('cold-bank', alice, bank, { kind: 'placement', pos: [-40, 0], time: clock.now, site: 'korolev' }),
+    make('cold-panels', alice, panels, { kind: 'placement', pos: [-40, 30], time: clock.now, site: 'korolev' }),
+    make('cold-rover', alice, buggy, { pos: [60, 0], time: clock.now, site: 'korolev', battery_Wh: 1500 }),
+    make('warm-reactor', alice, reactor, { pos: [100, 100], time: clock.now, site: 'korolev', battery_Wh: 0 }),
+    make('warm-rover', alice, buggy, { pos: [104, 100], time: clock.now, site: 'korolev', battery_Wh: 1500 }),
+  ], clock.now);
+  const bankBefore = world.bankEnergy('korolev', clock.now).get(alice.id);
+  assert.ok(bankBefore > 0);
+  const first = books.check();
+  assert.deepEqual(first.violations, []);
+
+  const thermal = makeWorldThermal(world, { store, now: () => clock.now });
+  thermal.tick(clock.now);
+  for (let i = 0; i < 24; i++) {
+    clock.now += 300_000;
+    const out = thermal.tickSite('korolev', clock.now);
+    for (const { thingId } of out.settled) assert.ok(!['cold-bank', 'cold-panels', 'warm-reactor'].includes(thingId), `${thingId} is not a machine`);
+  }
+
+  // Heat is paid by machines only, and the bank's energy stays the power roster's.
+  const heat = [...store.econ.meterRows('korolev')].filter((row) => row.kind === 'heat');
+  assert.ok(heat.length > 0, 'the rover paid for survival heat');
+  assert.ok(heat.every((row) => row.thing_id === 'cold-rover' || row.thing_id === 'warm-rover'), JSON.stringify(heat));
+  assert.equal(thermal.machineThermal('cold-bank', clock.now).thermal.cum_settled_mJ, 0);
+  assert.equal(thermal.machineThermal('cold-bank', clock.now).thermal.heater_W, 0);
+
+  // What the rover by the reactor captures is what the reactor gives away.
+  const warm = thermal.machineThermal('warm-rover', clock.now).thermal;
+  const source = thermal.machineThermal('warm-reactor', clock.now).thermal;
+  assert.ok(warm.prox_in_W > 0, `warm rover captures reactor heat, got ${warm.prox_in_W}`);
+  assert.ok(source.prox_out_W > 0, `reactor gives heat away, got ${source.prox_out_W}`);
+  const shared = computeProximityHeat([
+    { id: 'src', pos: [0, 0], temp_K: 400, waste_out_W: 5000, hull_area_m2: 6 },
+    { id: 'a', pos: [3, 0], temp_K: 200, waste_out_W: 0, hull_area_m2: 4 },
+    { id: 'b', pos: [0, 5], temp_K: 210, waste_out_W: 0, hull_area_m2: 4 },
+  ]);
+  const captured = [...shared.values()].reduce((sum, w) => sum + w, 0);
+  const emitted = [...shared.emitted.values()].reduce((sum, w) => sum + w, 0);
+  assert.ok(captured > 0);
+  assert.ok(Math.abs(captured - emitted) < 1e-9, `captured ${captured} W vs emitted ${emitted} W`);
+
+  const audit = books.check();
+  assert.deepEqual(audit.violations, [], JSON.stringify(audit.violations));
+  assert.equal(audit.sites.korolev.verdict, 'clean');
 });

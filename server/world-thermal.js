@@ -38,6 +38,17 @@ function round3(n) {
   return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
 }
 
+// Radiation a hot hull gives off, which a neighbour can capture.
+function hotRejectionW(entry, ambient) {
+  return entry.rejection_W > 50 && entry.temp_K > ambient.temp_amb_K + 40 ? entry.rejection_W : 0;
+}
+
+// A thing with a plan (running, or ended but not yet closed by its turn) belongs to that
+// plan: settling would close it out of turn. An empty plan is no plan.
+function hasPlan(thing) {
+  return Array.isArray(thing?.plan) && thing.plan.length > 0;
+}
+
 /**
  * Create an authoritative per-world thermal manager attached to a `world` (`stage`).
  *
@@ -243,7 +254,7 @@ export function makeWorldThermal(stage, options = {}) {
       pos: Array.isArray(snap.state?.pos) ? snap.state.pos : [0, 0],
       temp_K: entry.temp_K,
       // Hot emitters share both active waste heat and thermal radiation from hot hulls
-      waste_out_W: Math.max(totalWasteW, entry.rejection_W > 50 && entry.temp_K > ambient.temp_amb_K + 40 ? entry.rejection_W : 0),
+      waste_out_W: Math.max(totalWasteW, hotRejectionW(entry, ambient)),
       hull_area_m2: entry.model.hull_area_m2,
       has_heat_exchanger: entry.model.has_heat_exchanger,
       heat_exchanger_effectiveness: entry.model.heat_exchanger_effectiveness,
@@ -256,19 +267,40 @@ export function makeWorldThermal(stage, options = {}) {
     for (const item of prepared) {
       const { snap, entry, dt_ms, dt_s, totalWasteW } = item;
       const proxW = proxMap.get(snap.thing.id) ?? 0;
+      // What a receiver captures leaves its source. Waste heat given away is taken off the
+      // source's own input; radiation from a hot hull is already in its rejection.
+      const emittedW = proxMap.emitted?.get(snap.thing.id) ?? 0;
+      const fromWaste = totalWasteW > 0 && totalWasteW >= hotRejectionW(entry, ambient);
+      const prox_out_W = fromWaste ? Math.min(emittedW, totalWasteW) : 0;
+      const netWasteW = totalWasteW - prox_out_W;
 
       if (dt_ms <= 0) {
         entry.prox_in_W = proxW;
-        entry.waste_in_W = totalWasteW;
+        entry.prox_out_W = prox_out_W;
+        entry.waste_in_W = netWasteW;
         continue;
       }
 
       const tStart = entry.last_ms;
       // Consume buffered MuJoCo waste heat over this tick
       entry.pending_waste_J = 0;
+      entry.deferred_heat_mJ = entry.deferred_heat_mJ ?? 0;
+      entry.deferred_heat_ms = entry.deferred_heat_ms ?? 0;
 
-      // Available battery energy in Joules (heater never draws more than battery holds)
-      const availElecJ = Math.max(0, (snap.battery_mJ ?? 0) / 1000);
+      // Only a machine on the ground, in good standing, pays for heat from its own battery.
+      // A bank placement's energy belongs to the power roster; a held or airborne thing
+      // cannot be written. Those get no heater: the node never warms on unpaid energy.
+      const thing = snap.thing ?? {};
+      const settleable = thing.kind === 'machine' && !thing.booksHold && !thing.designHold && !thing.inFlight;
+      // H5: Never interrupt a running v2 plan/delivery/charge lease; its heat is owed until it ends.
+      const busy = settleable && (hasPlan(thing) || Boolean(thing.link || thing.fabrication || thing.refining));
+      const battery_mJ = Math.max(0, snap.battery_mJ ?? 0);
+      const capacity_mJ = Math.max(battery_mJ, Math.round((snap.spec?.battery_Wh ?? 0) * 3_600_000));
+      const owed_mJ = entry.deferred_heat_mJ;
+      let budget_mJ = settleable ? Math.max(0, battery_mJ - owed_mJ) : 0;
+      // What may be owed is bounded by the battery: deferral cannot grow without end.
+      if (busy) budget_mJ = Math.min(budget_mJ, Math.max(0, capacity_mJ - owed_mJ));
+      const availElecJ = budget_mJ / 1000;
 
       // Step in chunks if dt_s is very large so diurnal ambient tracks accurately
       let remainingS = dt_s;
@@ -286,7 +318,7 @@ export function makeWorldThermal(stage, options = {}) {
           model: entry.model,
           ambient: ambChunk,
           dt_s: chunkS,
-          waste_in_W: totalWasteW,
+          waste_in_W: netWasteW,
           prox_in_W: proxW,
           available_elec_J: remElecJ,
           heater_enabled: remElecJ > 0,
@@ -307,6 +339,7 @@ export function makeWorldThermal(stage, options = {}) {
       entry.solar_in_W = lastStep.solar_in_W;
       entry.waste_in_W = lastStep.waste_in_W;
       entry.prox_in_W = proxW;
+      entry.prox_out_W = prox_out_W;
       entry.throttle_factor = lastStep.throttle_factor;
       entry.battery_efficiency = lastStep.battery_efficiency;
       entry.status = classifyThermalStatus({
@@ -318,48 +351,67 @@ export function makeWorldThermal(stage, options = {}) {
       entry.last_ms = tEnd;
 
       // Authoritative telescoping settlement via world.v3.settleMachineDraw({ kind: 'heat' })
-      // H5: Never interrupt an active v2 plan/delivery/charge lease mid-flight; defer heater draw until plan finishes.
       const startCumJ = entry.cum_heater_elec_J;
       const endCumJ = startCumJ + totalHeaterJ;
       const draw_mJ = telescopingDelta_mJ(startCumJ, endCumJ);
-      entry.deferred_heat_mJ = entry.deferred_heat_mJ ?? 0;
-      entry.deferred_heat_ms = entry.deferred_heat_ms ?? 0;
 
-      if (snap.thing?.plan) {
-        if (draw_mJ > 0) {
-          entry.deferred_heat_mJ += draw_mJ;
+      const defer = () => {
+        if (draw_mJ > 0 || entry.deferred_heat_mJ > 0) {
+          entry.deferred_start_ms ??= tStart;
+          entry.deferred_heat_mJ = Math.min(capacity_mJ, entry.deferred_heat_mJ + draw_mJ);
           entry.deferred_heat_ms += dt_ms;
-          entry.cum_heater_elec_J = endCumJ;
-        } else if (totalHeaterJ > 0) {
-          entry.cum_heater_elec_J = endCumJ;
+          entry.heater_deferred = true;
         }
+        entry.cum_heater_elec_J = endCumJ;
+      };
+
+      if (!settleable) {
+        // No heater ran (budget 0); keep the accumulator exact all the same.
+        entry.cum_heater_elec_J = endCumJ;
+        continue;
+      }
+      if (busy) {
+        defer();
         continue;
       }
 
       const pending_mJ = draw_mJ + entry.deferred_heat_mJ;
       const pending_ms = dt_ms + entry.deferred_heat_ms;
 
-      if (pending_mJ > 0 && snap.battery_mJ > 0) {
-        const capped_mJ = Math.min(pending_mJ, snap.battery_mJ);
-        const res = stage.v3.settleMachineDraw({
-          thingId: snap.thing.id,
-          kind: 'heat',
-          mJ: capped_mJ,
-          ms: pending_ms,
-          tStartMs: tStart,
-          tEndMs: tEnd,
-        });
+      if (pending_mJ > 0 && battery_mJ > 0) {
+        const capped_mJ = Math.min(pending_mJ, battery_mJ);
+        let res;
+        try {
+          res = stage.v3.settleMachineDraw({
+            thingId: snap.thing.id,
+            kind: 'heat',
+            mJ: capped_mJ,
+            ms: pending_ms,
+            tStartMs: entry.deferred_start_ms ?? tStart,
+            tEndMs: tEnd,
+          });
+        } catch (error) {
+          // A frozen turn (503) or a thing that changed under us (409): owe it and retry next tick.
+          if (error?.status === 503 || error?.status === 409) {
+            defer();
+            continue;
+          }
+          throw error;
+        }
+        const deferredPart = entry.deferred_heat_mJ;
         entry.deferred_heat_mJ = 0;
         entry.deferred_heat_ms = 0;
+        entry.deferred_start_ms = undefined;
+        entry.heater_deferred = false;
         if (res.spent_mJ < pending_mJ) {
           // Clamped due to battery depletion: advance float64 accumulator by exact settled amount
-          entry.cum_heater_elec_J = startCumJ + Math.max(0, res.spent_mJ - (pending_mJ - draw_mJ)) / 1000;
+          entry.cum_heater_elec_J = startCumJ + Math.max(0, res.spent_mJ - deferredPart) / 1000;
         } else {
           entry.cum_heater_elec_J = endCumJ;
         }
         entry.cum_settled_mJ += res.spent_mJ;
         settled.push({ thingId: snap.thing.id, spent_mJ: res.spent_mJ, battery_mJ: res.battery_mJ });
-      } else if (totalHeaterJ > 0 && draw_mJ === 0) {
+      } else {
         // Sub-millijoule accumulation carried losslessly to the next tick (telescoping invariant)
         entry.cum_heater_elec_J = endCumJ;
       }
@@ -391,6 +443,8 @@ export function makeWorldThermal(stage, options = {}) {
       solar_in_W: round2(entry.solar_in_W),
       waste_in_W: round2(entry.waste_in_W),
       prox_in_W: round2(entry.prox_in_W),
+      prox_out_W: round2(entry.prox_out_W ?? 0),
+      heater_deferred: Boolean(entry.heater_deferred),
       throttle_factor: round3(entry.throttle_factor),
       battery_efficiency: round3(entry.battery_efficiency),
       status: entry.status,

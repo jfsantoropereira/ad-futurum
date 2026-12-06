@@ -21,7 +21,7 @@ import {
   evaluateAdf1WithCad,
   contentHashForDesign,
 } from '../../shared/cad/evaluate.js';
-import { closeCadPool } from '../../shared/cad/pool.js';
+import { CAD_BUSY_MESSAGE, closeCadPool } from '../../shared/cad/pool.js';
 import {
   EXPORT_FORMATS,
   SUPPORTED_EXPORT_FORMATS,
@@ -54,6 +54,34 @@ function memCacheSet(key, val) {
     exportMemoryCache.delete(oldest);
   }
   exportMemoryCache.set(key, val);
+}
+
+/** A full CAD queue, whether it was thrown or folded into a pipeline error string. */
+function isCadBusy(errOrResult) {
+  if (!errOrResult) return false;
+  if (errOrResult.code === 'cad_busy') return true;
+  const errors = Array.isArray(errOrResult.errors) ? errOrResult.errors : [];
+  return errors.some((e) => typeof e === 'string' && e.includes(CAD_BUSY_MESSAGE));
+}
+
+function cadBusyRefusal() {
+  return refusal(503, 'cad_busy', { reason: 'CAD workers are all busy, try again shortly', retryAfter: 1 });
+}
+
+/**
+ * Await CAD work and charge the caller its wall time. reads.run() only charges the synchronous
+ * part of a call, and CAD evaluation runs on worker threads after it returns.
+ */
+async function chargedCad(reads, req, kind, fn) {
+  const t0 = Date.now();
+  try {
+    return await reads.run(req, fn, kind);
+  } catch (err) {
+    if (isCadBusy(err)) throw cadBusyRefusal();
+    throw err;
+  } finally {
+    reads.spend(req, Math.max(1, Date.now() - t0));
+  }
 }
 
 function safeSlug(name, fallback = 'design') {
@@ -123,6 +151,7 @@ async function generateExportCached(rawDesign, fmt, { cacheDir = null } = {}) {
     includeMeshes: fmt !== 'urdf' && fmt !== 'step',
   });
   if (!evaluated.ok) {
+    if (isCadBusy(evaluated)) throw cadBusyRefusal();
     throw refusal(400, 'invalid_design', {
       field: 'design',
       reason: evaluated.errors[0] || 'CAD evaluation failed',
@@ -220,6 +249,8 @@ function buildSiteTerrainPatch(stage, site, { x = 0, z = 0, radius_m = 16, spaci
 export function mountRoutes(app, ctx) {
   const { stage, game, reads, optional, visitor, player, limit, parseDesign, env } = ctx;
   const cacheDir = resolveCacheDir(env);
+  // CAD evaluation and export cost worker-thread seconds: rate-limit them like world reads.
+  const readLimit = limit ? [limit('worldRead')] : [];
 
   const bodyGate = (req, res, next) => {
     reads.admit(req);
@@ -232,14 +263,15 @@ export function mountRoutes(app, ctx) {
   };
 
   // POST /api/v3/designs/evaluate — full B-Rep CAD + V3 staged pipeline evaluation
-  app.post('/api/v3/designs/evaluate', noStore, optional, bodyGate, parseDesign, optional, async (req, res, next) => {
+  app.post('/api/v3/designs/evaluate', noStore, optional, ...readLimit, bodyGate, parseDesign, optional, async (req, res, next) => {
     try {
       const rawDesign = req.body?.design ?? (req.body?.format === 'adf/1' ? req.body : null);
       if (!rawDesign || typeof rawDesign !== 'object') {
         throw refusal(400, 'bad_input', { field: 'design', reason: 'adf/1 design object required' });
       }
-      const out = await reads.run(req, () => evaluateAdf1WithCad(rawDesign), 'validate');
+      const out = await chargedCad(reads, req, 'validate', () => evaluateAdf1WithCad(rawDesign));
       if (!out.ok) {
+        if (isCadBusy(out)) throw cadBusyRefusal();
         return res.status(400).json({
           ok: false,
           errors: out.errors,
@@ -258,7 +290,7 @@ export function mountRoutes(app, ctx) {
   });
 
   // GET /api/designs/:id/export/:fmt — multi-format CAD / Isaac Sim / MuJoCo / URDF / GLB export
-  app.get('/api/designs/:id/export/:fmt', noStore, optional, async (req, res, next) => {
+  app.get('/api/designs/:id/export/:fmt', noStore, optional, ...readLimit, async (req, res, next) => {
     try {
       const fmt = String(req.params.fmt || '').toLowerCase();
       if (!EXPORT_FORMATS[fmt]) {
@@ -269,11 +301,7 @@ export function mountRoutes(app, ctx) {
       }
 
       const record = await game.get(req.params.id, player(res), (fn) => reads.run(req, fn, 'design'));
-      const exported = await reads.run(
-        req,
-        () => generateExportCached(record.design, fmt, { cacheDir }),
-        'validate',
-      );
+      const exported = await chargedCad(reads, req, 'validate', () => generateExportCached(record.design, fmt, { cacheDir }));
 
       const etag = `"${exported.content_hash.slice(0, 24)}-${fmt}"`;
       res.set('ETag', etag);
@@ -358,7 +386,8 @@ export function registerMcpTools(ctx) {
       design: arg(z.looseObject({ format: z.literal('adf/1') }), 'An adf/1 design JSON object', { required: true }),
     },
     async ({ design }) => {
-      const out = await read('validate')(() => evaluateAdf1WithCad(design));
+      const out = await chargedCad(reads, req, 'validate', () => evaluateAdf1WithCad(design));
+      if (!out.ok && isCadBusy(out)) throw cadBusyRefusal();
       return result({
         ok: out.ok,
         content_hash: out.content_hash,
@@ -387,7 +416,7 @@ export function registerMcpTools(ctx) {
         const rec = await game.get(id, player, read('design'));
         targetDesign = rec.design;
       }
-      const exported = await read('validate')(() => generateExportCached(targetDesign, format));
+      const exported = await chargedCad(reads, req, 'validate', () => generateExportCached(targetDesign, format));
       return result({
         format,
         content_hash: exported.content_hash,

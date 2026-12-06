@@ -1,5 +1,15 @@
 import { PUBLIC_MODEL } from './world-power.js';
 
+// Fields are stored in name order. The order an object happened to get its keys
+// in depends on its history in memory, which a restart resets: stored rows must
+// not differ by it.
+function rowData(thing) {
+  const { program: _program, plan: _plan, ...fields } = thing;
+  const data = {};
+  for (const key of Object.keys(fields).sort()) if (fields[key] !== undefined) data[key] = fields[key];
+  return data;
+}
+
 export function makeWorldStore(db, sql) {
   // Only Mars v2 makes site_voxels, and Mars v2 brought the PUBLIC rules: a store that has the
   // table before this runs has settled its sites under them, whether or not it recorded so.
@@ -244,12 +254,7 @@ export function makeWorldStore(db, sql) {
         .run(from, to);
     },
     writeThing(thing, saveProgram, changeOwner = false) {
-      const { program, plan, ...fields } = thing;
-      // Fields are stored in name order. The order an object happened to get
-      // its keys in depends on its history in memory, which a restart resets:
-      // stored rows must not differ by it.
-      const data = {};
-      for (const key of Object.keys(fields).sort()) if (fields[key] !== undefined) data[key] = fields[key];
+      const { program } = thing, data = rowData(thing);
       sql('INSERT OR IGNORE INTO world_designs VALUES (?)').run(thing.design_id);
       sql(`INSERT INTO things VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
         owner_id = excluded.owner_id, design_id = excluded.design_id, due = excluded.due, json = excluded.json
@@ -260,6 +265,16 @@ export function makeWorldStore(db, sql) {
           .run(thing.id, JSON.stringify(program));
         else sql('DELETE FROM thing_programs WHERE id = ?').run(thing.id);
       }
+    },
+    /**
+     * Move a thing's row to another site in place. Deleting and inserting the row
+     * would cascade to thing_programs and drop the saved program.
+     */
+    moveThingSite(thing) {
+      sql('INSERT OR IGNORE INTO world_designs VALUES (?)').run(thing.design_id);
+      const { changes } = sql('UPDATE things SET site = ?, owner_id = ?, design_id = ?, due = ?, json = ? WHERE id = ?')
+        .run(thing.site, thing.owner.id, thing.design_id, thing.due, JSON.stringify(rowData(thing)), thing.id);
+      if (changes !== 1) throw new Error('moveThingSite: no row for ' + thing.id);
     },
     removeThing(id) {
       sql('DELETE FROM things WHERE id = ?').run(id);

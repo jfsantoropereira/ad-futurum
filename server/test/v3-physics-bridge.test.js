@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import WebSocket from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import * as THREE from 'three';
 
 import { makeKey } from '../auth.js';
@@ -13,18 +13,23 @@ import { makeBooks } from '../econ/books.js';
 import { makeMarketRuntime } from '../econ/market.js';
 import { openStore } from '../storage.js';
 import { makeWorld } from '../world.js';
-import { createPhysicsBridge } from '../physics-bridge.js';
+import { createPhysicsBridge, parseWorkerEnv, terrainPatchToWorkerCfg } from '../physics-bridge.js';
 import {
   MCP_WRITES,
   attachPhysicsBridge,
   attachUpgrade,
+  close as closeOrch2,
+  getPhysicsBridge,
   mountRoutes,
   registerMcpTools,
+  sanitizeControlJson,
 } from '../v3/orch2-physics.js';
 import {
   CTRL_FRAME_BYTES,
+  decodeControlFrame,
   encodeControlFrame,
 } from '../../shared/v3/worker-protocol.js';
+import { CadWorkerPool } from '../../shared/cad/pool.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -538,4 +543,402 @@ test('live Python MuJoCo 4.1 worker -> Node PhysicsBridge -> world.v3.settleMach
   const check = books.check();
   assert.deepEqual(check.violations, []);
   assert.equal(check.sites.jezero.verdict, 'clean');
+});
+
+// ---------------------------------------------------------------------------
+// Council round 1 regressions
+// ---------------------------------------------------------------------------
+
+const MOCK_TOKEN = 'a'.repeat(64);
+const MOCK_PLAYER = { id: 'p-mock', name: 'MOCK' };
+
+/** A minimal stage: one machine owned by MOCK_PLAYER, settling into an in-memory ledger. */
+function makeMockStage({ mode = 'open', settle } = {}) {
+  const ledger = [];
+  const stage = {
+    mode,
+    enabled: true,
+    v3: {
+      getMachineSnapshot(id) {
+        if (!id.startsWith('m')) throw new Error('not_found');
+        return {
+          thing: { id, kind: 'machine', owner: { id: MOCK_PLAYER.id } },
+          state: { pos: [1, 2], heading: 0 },
+          siteId: 'jezero',
+          spec: {},
+          battery_mJ: 1_000_000_000,
+        };
+      },
+      settleBubbleCheckpoint(args) {
+        if (settle) return settle(args, ledger);
+        ledger.push(args);
+        return {
+          results: args.entries.map((e) => ({ thingId: e.thingId, thing: { site: 'jezero' }, spent_mJ: e.mJ, battery_mJ: 1_000_000_000 - e.mJ })),
+          voxels: [],
+        };
+      },
+    },
+  };
+  return { stage, ledger };
+}
+
+const mockStore = {
+  credential: (token) => (token === MOCK_TOKEN ? { player: MOCK_PLAYER } : null),
+};
+
+function receipt(bubbleId, n, machines, extra = {}) {
+  return {
+    type: 'bubble_checkpoint',
+    bubble_id: bubbleId,
+    arch: 'x86_64',
+    model_hash: 'sha256:model-x86_64',
+    tick_start: n * 50,
+    tick_end: (n + 1) * 50,
+    t_start_ms: EPOCH + n * 1000,
+    t_end_ms: EPOCH + (n + 1) * 1000,
+    initial_state_hash: `sha256:s${n}`,
+    final_state_hash: `sha256:s${n + 1}`,
+    voxel_edits: [],
+    machines: machines.map((id) => ({
+      id,
+      elec_draw_mJ: 1000 * (n + 1),
+      waste_heat_mJ: 100,
+      root_pos: [1, 0.5, 2],
+      root_quat: [1, 0, 0, 0],
+      joint_q: [0, 0],
+      status: 'ok',
+      payload: { soil_kg: 0 },
+    })),
+    ...extra,
+  };
+}
+
+async function listen(server) {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return server.address().port;
+}
+
+function upgradeStatus(url, headers = {}) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(url, { headers });
+    ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+    ws.on('open', () => { ws.close(); resolve(101); });
+    ws.on('error', () => {});
+  });
+}
+
+test('concurrent wakeMachine calls share one bubble_open', async (t) => {
+  const { stage } = makeMockStage();
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-slow', 'x86_64');
+  const rpc = mock.adapter.rpc;
+  // A slow worker widens the window in which a second wake used to open a second bubble.
+  mock.adapter.rpc = (msg) => new Promise((resolve) => setTimeout(() => resolve(rpc(msg)), 25));
+  bridge.registerWorker({ worker_id: 'w-slow', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  const [a, b, c] = await Promise.all([
+    bridge.wakeMachine('m-dup'),
+    bridge.wakeMachine('m-dup'),
+    bridge.setControlMode('m-dup', 'brake_hold'),
+  ]);
+  assert.equal(a.bubble_id, b.bubble_id);
+  assert.equal(c.bubble_id, a.bubble_id);
+  assert.equal(mock.rpcs.filter((m) => m.type === 'bubble_open').length, 1);
+  assert.equal(bridge.status().bubbles.length, 1);
+
+  // Hibernated bubble: two machines waking together reopen it once.
+  await bridge.hibernateBubble(a.bubble_id);
+  await Promise.all([bridge.wakeMachine('m-dup'), bridge.wakeMachine('m-dup')]);
+  assert.equal(mock.rpcs.filter((m) => m.type === 'bubble_open').length, 2);
+});
+
+test('checkpoints: membership, stale worker, unknown bubble, atomic settle, 503 retry, refused pose', async (t) => {
+  let failNext = 0;
+  let refuseNext = null;
+  const { stage, ledger } = makeMockStage({
+    settle(args, out) {
+      if (failNext > 0) {
+        failNext -= 1;
+        throw Object.assign(new Error('overloaded'), { status: 503 });
+      }
+      if (refuseNext && args.entries.some((e) => e.pos)) {
+        const code = refuseNext;
+        refuseNext = null;
+        throw Object.assign(new Error(code), { status: 409 });
+      }
+      out.push(args);
+      return {
+        results: args.entries.map((e) => ({ thingId: e.thingId, thing: { site: 'jezero' }, spent_mJ: e.mJ, battery_mJ: 5 })),
+        voxels: args.voxelEdits.map(() => ({ key: 'k' })),
+      };
+    },
+  });
+  const thermal = [];
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0, onThermalSample: (s) => thermal.push(s) });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-a', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-a', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+  const b = await bridge.openBubble({ bubbleId: 'bb', site: 'jezero', machines: ['m-1', 'm-2'] });
+  assert.deepEqual(b.machines, ['m-1', 'm-2']);
+
+  // A rogue receipt naming a machine outside the bubble settles nothing.
+  const rogue = bridge.handleCheckpoint(receipt('bb', 0, ['m-1', 'm-victim']));
+  assert.equal(rogue.ok, false);
+  assert.equal(rogue.error, 'machine_not_in_bubble');
+  // A receipt from a worker that does not run the bubble is refused.
+  const stale = bridge.handleCheckpoint(receipt('bb', 0, ['m-1']), { worker: { worker_id: 'w-old' } });
+  assert.equal(stale.error, 'stale_worker');
+  assert.equal(bridge.handleCheckpoint(receipt('nope', 0, ['m-1'])).error, 'unknown_bubble');
+  assert.equal(ledger.length, 0);
+
+  // Both machines and the voxel edit settle in ONE settleBubbleCheckpoint call.
+  const ck0 = receipt('bb', 0, ['m-1', 'm-2'], {
+    voxel_edits: [{ op: 'dig', spec: { shape: 'box', min: [0, 0, 0], max: [0.5, 0.2, 0.5] }, machine_id: 'm-2' }],
+  });
+  const r0 = bridge.handleCheckpoint(ck0, { worker: { worker_id: 'w-a' } });
+  assert.equal(r0.ok, true);
+  assert.equal(ledger.length, 1);
+  assert.deepEqual(ledger[0].entries.map((e) => e.thingId), ['m-1', 'm-2']);
+  assert.equal(ledger[0].voxelEdits[0].actorId, 'm-2');
+  assert.equal(r0.settlements[0].voxels, 1);
+  assert.equal(thermal.length, 2);
+
+  // 503: nothing settles, no thermal, the cursor does not move; the next receipt drains both in order.
+  failNext = 1;
+  const r1 = bridge.handleCheckpoint(receipt('bb', 1, ['m-1', 'm-2']));
+  assert.equal(r1.ok, false);
+  assert.equal(r1.deferred, true);
+  assert.equal(bridge.pendingSettleCount('bb'), 1);
+  assert.equal(thermal.length, 2);
+  assert.equal(ledger.length, 1);
+  // A replay of the settled receipt is still a sequence violation, not a double charge.
+  assert.equal(bridge.handleCheckpoint(ck0).error, 'sequence_violation');
+  const r2 = bridge.handleCheckpoint(receipt('bb', 2, ['m-1', 'm-2']));
+  assert.equal(r2.ok, true);
+  assert.equal(bridge.pendingSettleCount('bb'), 0);
+  assert.deepEqual(ledger.map((l) => l.entries[0].mJ), [1000, 2000, 3000]);
+  assert.equal(thermal.length, 6);
+
+  // 409 blocked: the energy is still charged, without the pose; the bubble hibernates to resync.
+  refuseNext = 'blocked';
+  const r3 = bridge.handleCheckpoint(receipt('bb', 3, ['m-1', 'm-2']));
+  assert.equal(r3.ok, true);
+  assert.equal(r3.energy_only, true);
+  const last = ledger[ledger.length - 1];
+  assert.equal(last.entries[0].mJ, 4000);
+  assert.equal(last.entries[0].pos, undefined);
+  assert.equal(ledger.length, 4);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(bridge.getBubbleForMachine('m-1').status, 'hibernated');
+});
+
+test('parseWorkerEnv survives malformed JSON and terrain patches seed bubble_open', async (t) => {
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (msg) => warned.push(msg);
+  try {
+    assert.deepEqual(parseWorkerEnv('[{"url": "ws://x/worker"'), []);
+    const bridge = createPhysicsBridge({ stage: null, env: { ADF_PHYSICS_WORKERS: '[not json' }, idleTimeoutMs: 0 });
+    await bridge.close();
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(warned.length, 2);
+
+  // Rows come in along +Z; the worker wants them along -Z. Chunk descriptors are not colliders.
+  const cfg = terrainPatchToWorkerCfg({
+    origin: [5, 6], half_extent_m: 1, grid: 2, heights: [1, 2, 3, 4],
+    voxel_boxes: [{ cx: 0, cy: 0, cz: 0, min: [0, 0, 0], max: [4, 4, 4] }, { pos: [5, 0.5, 6], size: [1, 1, 1] }],
+  });
+  assert.deepEqual(cfg.heights, [[3, 4], [1, 2]]);
+  assert.equal(cfg.size_m, 2);
+  assert.deepEqual(cfg.voxels, [{ pos: [5, 0.5, 6], size: [1, 1, 1] }]);
+  assert.equal(terrainPatchToWorkerCfg({ half_extent_m: 1, grid: 2, heights: [1, NaN, 3, 4] }), null);
+
+  const { stage } = makeMockStage();
+  const asked = [];
+  stage.v3.getTerrainPatch = (site, x, z) => {
+    asked.push([site, x, z]);
+    return { origin: [x, z], half_extent_m: 16, grid: 3, heights: new Array(9).fill(0.25), voxel_boxes: [] };
+  };
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-t', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-t', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+  await bridge.wakeMachine('m-terrain');
+  assert.deepEqual(asked, [['jezero', 1, 2]]);
+  const open = mock.rpcs.find((m) => m.type === 'bubble_open');
+  assert.equal(open.terrain.grid, 3);
+  assert.equal(open.terrain.size_m, 32);
+  assert.deepEqual(open.center, [1, 2]);
+});
+
+test('founder mode refuses control-mode and control sockets; bodies and frames are allowlisted', async (t) => {
+  const servers = [];
+  t.after(async () => {
+    for (const { cleanup, server, bridge } of servers) {
+      await cleanup();
+      await bridge.close();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+  async function serve(mode) {
+    const { stage } = makeMockStage({ mode });
+    const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+    const mock = makeMockWorkerAdapter(`w-${mode}`, 'x86_64');
+    bridge.registerWorker({ worker_id: `w-${mode}`, arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+    const app = express();
+    mountRoutes(app, {
+      stage, store: mockStore, env: {}, bridge, parse: express.json(),
+      auth: (req, res, next) => {
+        if (req.get('Authorization') !== `Bearer ${MOCK_TOKEN}`) return res.status(401).json({ error: 'auth_required' });
+        res.locals.auth = { player: MOCK_PLAYER };
+        return next();
+      },
+      player: (res) => res.locals.auth?.player,
+    });
+    app.use((err, _req, res, _next) => res.status(err?.status || 500).json({ error: err?.message, field: err?.field }));
+    const server = http.createServer(app);
+    const cleanup = attachUpgrade(server, { store: mockStore, stage, env: {}, bridge });
+    const port = await listen(server);
+    servers.push({ cleanup, server, bridge });
+    return { port, mock, bridge };
+  }
+  const post = (port, body) => fetch(`http://127.0.0.1:${port}/api/v3/machines/m-1/control-mode`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${MOCK_TOKEN}` },
+    body: JSON.stringify(body),
+  });
+
+  const founder = await serve('founder');
+  const fRes = await post(founder.port, { mode: 'external_ws' });
+  assert.equal(fRes.status, 409);
+  assert.equal((await fRes.json()).error, 'founder_mode');
+  assert.equal(founder.mock.rpcs.length, 0);
+  assert.equal(await upgradeStatus(`ws://127.0.0.1:${founder.port}/ws/v3/control/m-1`, { Authorization: `Bearer ${MOCK_TOKEN}` }), 409);
+
+  const open = await serve('open');
+  for (const [body, field] of [
+    [{ mode: 'manual_drive', arch: 'riscv' }, 'arch'],
+    [{ mode: 'manual_drive', machine_id: 'm-2' }, 'machine_id'],
+    [{ mode: 'manual_drive', manual: { throttle: 'fast' } }, 'manual'],
+    [{ mode: 'stock_firmware', waypoint: [1, 'x'] }, 'waypoint'],
+    [{ mode: 'stock_firmware', dig: 'yes' }, 'dig'],
+  ]) {
+    const res = await post(open.port, body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+    assert.equal((await res.json()).field, field);
+  }
+  const ok = await post(open.port, { mode: 'manual_drive', manual: { throttle: 0.5, scoop_pitch: 0.2, scoop_curl: 0.1, dig: true, brake: false } });
+  assert.equal(ok.status, 200);
+  const cm = open.mock.rpcs.find((m) => m.type === 'machine_control_mode');
+  assert.deepEqual(cm.manual, { throttle: 0.5, scoop_pitch: 0.2, scoop_curl: 0.1, dig: 1, brake: 0 });
+  assert.deepEqual(sanitizeControlJson({ manual: { steer: -1, arm_pitch: 0.3, machine_id: 'x' } }), { manual: { steer: -1, arm_pitch: 0.3 } });
+
+  // Non-finite control values never reach the worker.
+  const good = encodeControlFrame({ seq: 1, robot_slot: 0, ttl_ms: 100, ctrl: [1, 2, 3] });
+  decodeControlFrame(good);
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    const f = new Uint8Array(good);
+    new DataView(f.buffer).setFloat32(28, bad, true);
+    assert.throws(() => decodeControlFrame(f), /not finite/);
+    const ts = new Uint8Array(good);
+    new DataView(ts.buffer).setFloat64(4, bad, true);
+    assert.throws(() => decodeControlFrame(ts), /not finite/);
+  }
+  const wsCtrl = new WebSocket(`ws://127.0.0.1:${open.port}/ws/v3/control/m-1`, { headers: { Authorization: `Bearer ${MOCK_TOKEN}` } });
+  await new Promise((resolve, reject) => { wsCtrl.once('open', resolve); wsCtrl.once('error', reject); });
+  // attachControlClient resolves after open; wait until the handle is registered.
+  for (let i = 0; i < 50 && open.bridge.activeControlHandles('m-1') === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  const nanFrame = new Uint8Array(good);
+  new DataView(nanFrame.buffer).setFloat32(24, NaN, true);
+  const errReply = new Promise((resolve) => wsCtrl.once('message', (d) => resolve(JSON.parse(d.toString()))));
+  wsCtrl.send(nanFrame, { binary: true });
+  assert.match((await errReply).error, /not finite/);
+  assert.equal(open.mock.receivedFrames.length, 0);
+  wsCtrl.close();
+});
+
+test('upstream worker control socket error or close tears down the handle and the client socket', async (t) => {
+  // A fake worker: /worker answers RPCs, /ctrl/:id is accepted and later dropped by the test.
+  const fake = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise((resolve) => fake.once('listening', resolve));
+  const ctrlSockets = [];
+  fake.on('connection', (ws, req) => {
+    if (req.url.startsWith('/worker')) {
+      ws.send(JSON.stringify({ type: 'worker_hello', worker_id: 'fake-w', arch: 'x86_64', capacity: 4, active_bubbles: 0 }));
+      ws.on('message', (data) => {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'bubble_open') {
+          ws.send(JSON.stringify({ type: 'bubble_opened', req_id: m.req_id, bubble_id: m.bubble_id, arch: 'x86_64', model_hash: 'sha256:m', machines: m.machines.map((x) => x.id) }));
+        } else {
+          ws.send(JSON.stringify({ type: `${m.type}_ack`, req_id: m.req_id, ok: true }));
+        }
+      });
+    } else if (req.url.startsWith('/ctrl/')) {
+      ctrlSockets.push({ ws, url: req.url });
+    }
+  });
+
+  const { stage } = makeMockStage();
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  attachPhysicsBridge(stage, bridge);
+  const worker = bridge.registerWorker({ url: `ws://127.0.0.1:${fake.address().port}/worker` });
+  await worker.readyPromise;
+
+  const server = http.createServer(express());
+  const cleanup = attachUpgrade(server, { store: mockStore, stage, env: {}, bridge });
+  const port = await listen(server);
+  t.after(async () => {
+    await cleanup();
+    await closeOrch2(stage);
+    assert.equal(getPhysicsBridge(stage), null);
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => fake.close(resolve));
+  });
+
+  async function session(machineId) {
+    const client = new WebSocket(`ws://127.0.0.1:${port}/ws/v3/control/${machineId}`, { headers: { Authorization: `Bearer ${MOCK_TOKEN}` } });
+    const closed = new Promise((resolve) => client.once('close', (code) => resolve(code)));
+    client.on('error', () => {});
+    await new Promise((resolve, reject) => { client.once('open', resolve); client.once('error', reject); });
+    for (let i = 0; i < 100 && bridge.activeControlHandles(machineId) === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(bridge.activeControlHandles(machineId), 1);
+    const upstream = ctrlSockets.find((c) => c.url === `/ctrl/${machineId}`);
+    assert.ok(upstream);
+    return { closed, upstream };
+  }
+
+  // 1. Worker closes the control socket.
+  const a = await session('m-close');
+  a.upstream.ws.close();
+  assert.equal(await a.closed, 1011);
+  assert.equal(bridge.activeControlHandles('m-close'), 0);
+
+  // 2. Worker sends garbage (a reserved opcode): the bridge's socket errors, nothing crashes.
+  const b = await session('m-error');
+  b.upstream.ws._socket.write(Buffer.from([0x83, 0x00]));
+  assert.equal(await b.closed, 1011);
+  assert.equal(bridge.activeControlHandles('m-error'), 0);
+});
+
+test('CadWorkerPool caps its queue with 503 cad_busy and times queued jobs from enqueue', async (t) => {
+  const pool = new CadWorkerPool({ maxWorkers: 1, maxQueue: 1 });
+  t.after(() => pool.close());
+  // A never-answering stand-in worker keeps the single slot busy without loading the CAD kernel.
+  const slot = { worker: { ref() {}, unref() {}, postMessage() {}, terminate: async () => {} }, busy: false, currentJob: null, rssBytes: 0, dead: false };
+  pool.workers.push(slot);
+
+  const running = pool.evaluate({}, { timeoutMs: 10_000 });
+  running.catch(() => {});
+  const started = Date.now();
+  const queued = pool.evaluate({}, { timeoutMs: 40 });
+  await assert.rejects(pool.evaluate({}), (err) => err.status === 503 && err.code === 'cad_busy');
+  assert.equal(pool.stats().queued, 1);
+  // The queued job expires on its own clock, while the first still holds the worker.
+  await assert.rejects(queued, /timed out after 40 ms/);
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(pool.stats().queued, 0);
+  assert.equal(slot.currentJob !== null, true);
 });

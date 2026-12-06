@@ -9,7 +9,14 @@
 
 import { randomUUID } from 'node:crypto';
 import { SITES } from '../shared/constants.js';
-import { isFeedstock, isFluid, isRawOre } from '../shared/resources.js';
+import {
+  isFeedstock,
+  isFluid,
+  isRawOre,
+  resourceDensity,
+  stockMass_kg,
+  stockVolume_m3,
+} from '../shared/resources.js';
 import {
   G_MARS,
   METHALOX,
@@ -27,6 +34,7 @@ import { refusal } from './input.js';
 
 const EPS = 1e-9;
 const MAX_HISTORY = 100;
+export const TRANSFER_REACH_M = 25;
 
 function ownerIdOf(owner) {
   if (!owner) return null;
@@ -121,12 +129,164 @@ function parseJsonSafe(raw) {
   try { return JSON.parse(raw); } catch { return null; }
 }
 
+function cloneFlyerEntry(entry) {
+  return {
+    id: entry.id,
+    design: entry.design ?? null,
+    baseStats: entry.baseStats ?? null,
+    tanks: {
+      lox_kg: entry.tanks.lox_kg,
+      ch4_kg: entry.tanks.ch4_kg,
+    },
+    tanks_mJ: {
+      oxygen: entry.tanks_mJ.oxygen,
+      methane: entry.tanks_mJ.methane,
+    },
+    cargo: cloneCargo(entry.cargo),
+    cargo_mJ: { ...(entry.cargo_mJ ?? {}) },
+    last_boiloff_ms: entry.last_boiloff_ms,
+  };
+}
+
+function buildEntryFromSnapshot(snap, nowMs) {
+  const id = snap.thing.id;
+  // H4: Read raw thing.state.v3_payload because record() view strips v3_payload from snap.state.
+  const saved = (snap.thing?.state?.v3_payload ?? snap.state?.v3_payload)?.flight_state;
+  return {
+    entry: {
+      id,
+      design: saved?.design ?? null,
+      baseStats: saved?.baseStats ?? null,
+      tanks: {
+        lox_kg: Number.isFinite(saved?.tanks?.lox_kg) ? Math.max(0, saved.tanks.lox_kg) : 0,
+        ch4_kg: Number.isFinite(saved?.tanks?.ch4_kg) ? Math.max(0, saved.tanks.ch4_kg) : 0,
+      },
+      tanks_mJ: {
+        oxygen: Number.isSafeInteger(saved?.tanks_mJ?.oxygen) ? saved.tanks_mJ.oxygen : 0,
+        methane: Number.isSafeInteger(saved?.tanks_mJ?.methane) ? saved.tanks_mJ.methane : 0,
+      },
+      cargo: cloneCargo(saved?.cargo),
+      cargo_mJ: { ...(saved?.cargo_mJ ?? {}) },
+      last_boiloff_ms: Number.isFinite(saved?.last_boiloff_ms) ? saved.last_boiloff_ms : nowMs,
+    },
+    saved,
+  };
+}
+
+function radiusOfSnap(snap) {
+  const thing = snap?.thing;
+  const spec = snap?.spec;
+  if (!spec) return 0;
+  if (thing?.kind === 'placement') return Number.isFinite(spec.structure_radius_m) ? spec.structure_radius_m : 0;
+  if (thing?.deployed) return Number.isFinite(spec.radius_m) ? spec.radius_m : 0;
+  return Number.isFinite(spec.stowed_radius_m) ? Math.min(3, spec.stowed_radius_m) : 0;
+}
+
+function assertWithinTransferReach(flyerSnap, peerSnap, field) {
+  const p1 = flyerSnap.state?.pos;
+  const p2 = peerSnap.state?.pos;
+  if (!Array.isArray(p1) || !Array.isArray(p2)) return;
+  const distM = Math.hypot((p2[0] ?? 0) - (p1[0] ?? 0), (p2[1] ?? 0) - (p1[1] ?? 0));
+  const maxDistM = TRANSFER_REACH_M + radiusOfSnap(flyerSnap) + radiusOfSnap(peerSnap);
+  if (distM > maxDistM + EPS) {
+    throw refusal(409, 'too_far', {
+      field,
+      reason: `peer "${peerSnap.thing.id}" is ${distM.toFixed(1)} m away (max transfer reach ${maxDistM.toFixed(1)} m)`,
+      detail: { distance_m: Math.round(distM * 100) / 100, reach_m: Math.round(maxDistM * 100) / 100 },
+    });
+  }
+}
+
+function assertTargetCapacity(targetSnap, items) {
+  const spec = targetSnap?.spec ?? {};
+  const state = targetSnap?.state ?? {};
+
+  let addFluidM3 = 0;
+  let addSolidM3 = 0;
+  let addSolidKg = 0;
+  let addTotalKg = 0;
+  for (const [bucket, k, kg] of items) {
+    const density = resourceDensity(k) ?? 1500;
+    addTotalKg += kg;
+    if (bucket === 'fluids') {
+      addFluidM3 += kg / density;
+    } else {
+      addSolidM3 += kg / density;
+      addSolidKg += kg;
+    }
+  }
+
+  const tankCapM3 = Number.isFinite(spec.tank_m3) && spec.tank_m3 > 0
+    ? spec.tank_m3
+    : (Number.isFinite(spec.capacity?.tank_m3) && spec.capacity.tank_m3 > 0 ? spec.capacity.tank_m3 : null);
+  if (addFluidM3 > EPS && tankCapM3 !== null) {
+    const usedFluidM3 = Number.isFinite(state.fluid_m3)
+      ? state.fluid_m3
+      : stockVolume_m3(state.stock, { phase: 'fluid' });
+    if (usedFluidM3 + addFluidM3 > tankCapM3 + EPS) {
+      throw refusal(409, 'capacity_exceeded', {
+        field: 'target_id',
+        reason: 'unloaded fluids exceed target tank_m3 capacity',
+        detail: { used_m3: usedFluidM3, adding_m3: addFluidM3, tank_m3: tankCapM3 },
+      });
+    }
+  }
+
+  const hopperCapM3 = Number.isFinite(spec.hopper_m3) && spec.hopper_m3 > 0
+    ? spec.hopper_m3
+    : (Number.isFinite(spec.capacity?.hopper_m3) && spec.capacity.hopper_m3 > 0 ? spec.capacity.hopper_m3 : null);
+  if (addSolidM3 > EPS && hopperCapM3 !== null) {
+    const usedSolidM3 = Number.isFinite(state.load_m3)
+      ? state.load_m3
+      : (stockVolume_m3(state.ore, { phase: 'solid' }) + stockVolume_m3(state.stock, { phase: 'solid' }));
+    if (usedSolidM3 + addSolidM3 > hopperCapM3 + EPS) {
+      throw refusal(409, 'capacity_exceeded', {
+        field: 'target_id',
+        reason: 'unloaded solids exceed target hopper_m3 capacity',
+        detail: { used_m3: usedSolidM3, adding_m3: addSolidM3, hopper_m3: hopperCapM3 },
+      });
+    }
+  }
+
+  const hopperCapKg = Number.isFinite(spec.hopper_kg) && spec.hopper_kg > 0
+    ? spec.hopper_kg
+    : (Number.isFinite(spec.capacity?.hopper_kg) && spec.capacity.hopper_kg > 0 ? spec.capacity.hopper_kg : null);
+  if (addSolidKg > EPS && hopperCapKg !== null) {
+    const fluidKg = stockMass_kg(state.stock, { phase: 'fluid' });
+    const usedSolidKg = Number.isFinite(state.load_kg)
+      ? Math.max(0, state.load_kg - fluidKg)
+      : (stockMass_kg(state.ore) + stockMass_kg(state.stock, { phase: 'solid' }));
+    if (usedSolidKg + addSolidKg > hopperCapKg + EPS) {
+      throw refusal(409, 'capacity_exceeded', {
+        field: 'target_id',
+        reason: 'unloaded solids exceed target hopper_kg capacity',
+        detail: { used_kg: usedSolidKg, adding_kg: addSolidKg, hopper_kg: hopperCapKg },
+      });
+    }
+  }
+
+  const flatCapKg = Number.isFinite(spec.capacity) && spec.capacity > 0 ? spec.capacity : null;
+  if (addTotalKg > EPS && flatCapKg !== null) {
+    const usedKg = Number.isFinite(state.load_kg)
+      ? state.load_kg
+      : (stockMass_kg(state.ore) + stockMass_kg(state.stock));
+    if (usedKg + addTotalKg > flatCapKg + EPS) {
+      throw refusal(409, 'capacity_exceeded', {
+        field: 'target_id',
+        reason: 'unloaded cargo exceeds target capacity',
+        detail: { used_kg: usedKg, adding_kg: addTotalKg, capacity_kg: flatCapKg },
+      });
+    }
+  }
+}
+
 /**
  * Create the authoritative closed-form flight & refuel manager for a Mars world `stage`.
  */
 export function makeFlightManager({
   stage,
   store = null,
+  onBeforeLaunch = null,
   onBubbleDetach = null,
   onBubbleAttach = null,
   autoBoiloff = false,
@@ -135,8 +295,11 @@ export function makeFlightManager({
     throw new TypeError('makeFlightManager requires a world stage exposing stage.v3');
   }
 
+  let storeRef = store ?? null;
+  let preLaunchHook = typeof onBeforeLaunch === 'function' ? onBeforeLaunch : null;
   let bubbleDetachCb = typeof onBubbleDetach === 'function' ? onBubbleDetach : null;
   let bubbleAttachCb = typeof onBubbleAttach === 'function' ? onBubbleAttach : null;
+  const landListeners = new Set();
 
   // Per-flyer authoritative runtime state keyed by thingId.
   const flyers = new Map();
@@ -146,6 +309,10 @@ export function makeFlightManager({
   const completedFlights = [];
 
   const nowMsOf = (explicitNow) => (Number.isFinite(explicitNow) ? explicitNow : stage.time());
+
+  function setStore(nextStore) {
+    if (nextStore) storeRef = nextStore;
+  }
 
   function getSnapshotOrThrow(thingId, nowMs) {
     if (typeof thingId !== 'string' || thingId.length === 0) {
@@ -159,6 +326,50 @@ export function makeFlightManager({
     }
   }
 
+  function assertMachineReady(snap, field, nowMs, { role = 'machine', inFlightCode = 'in_flight' } = {}) {
+    const thing = snap.thing;
+    if (activeFlights.has(thing.id) || thing.inFlight) {
+      throw refusal(409, inFlightCode, { field, reason: `${role} "${thing.id}" is in flight` });
+    }
+    if (thing.booksHold || thing.designHold) {
+      throw refusal(409, 'held', { field, reason: `${role} "${thing.id}" is held (design or books hold)` });
+    }
+    if (thing.refining || thing.fabrication || thing.link) {
+      throw refusal(409, 'busy', { field, reason: `${role} "${thing.id}" is busy with active work` });
+    }
+    if (Array.isArray(thing.plan) && thing.plan.some((s) => s && Number.isFinite(s.t1) && s.t1 > nowMs)) {
+      throw refusal(409, 'busy', { field, reason: `${role} "${thing.id}" has an active unfinished plan` });
+    }
+  }
+
+  function findClearLandingSpot(siteId, ownerId, desiredPos, flyerId) {
+    if (typeof stage.v3.checkLandingSpot !== 'function') {
+      return { ok: true, pos: [desiredPos[0], desiredPos[1]], diverted: false };
+    }
+    const siteRadius = SITES[siteId]?.radius_m ?? Infinity;
+    const inBounds = (p) => Math.hypot(p[0], p[1]) <= siteRadius;
+
+    if (inBounds(desiredPos) && stage.v3.checkLandingSpot(siteId, ownerId, desiredPos, flyerId).ok) {
+      return { ok: true, pos: [desiredPos[0], desiredPos[1]], diverted: false };
+    }
+
+    const radii = [5, 10, 20, 40, 80];
+    for (const r of radii) {
+      for (let i = 0; i < 8; i++) {
+        const angle = (i * Math.PI) / 4;
+        const candidate = [
+          Math.round((desiredPos[0] + Math.cos(angle) * r) * 1000) / 1000,
+          Math.round((desiredPos[1] + Math.sin(angle) * r) * 1000) / 1000,
+        ];
+        if (!inBounds(candidate)) continue;
+        if (stage.v3.checkLandingSpot(siteId, ownerId, candidate, flyerId).ok) {
+          return { ok: true, pos: candidate, diverted: true };
+        }
+      }
+    }
+    return { ok: false, pos: null, diverted: false };
+  }
+
   function resolveDesignForThing(thing) {
     const existing = flyers.get(thing.id);
     if (existing?.design) return { design: existing.design, baseStats: existing.baseStats ?? null };
@@ -168,8 +379,8 @@ export function makeFlightManager({
       return { design: persistedDesign, baseStats: thing.state?.v3_payload?.flight_state?.baseStats ?? null };
     }
 
-    if (store?.design && thing.design_id) {
-      const row = store.design(thing.design_id, thing.owner?.id);
+    if (storeRef?.design && thing.design_id) {
+      const row = storeRef.design(thing.design_id, thing.owner?.id);
       if (row) {
         const design = parseJsonSafe(row.json);
         const stats = parseJsonSafe(row.stats_json);
@@ -194,38 +405,37 @@ export function makeFlightManager({
     const id = snap.thing.id;
     let entry = flyers.get(id);
     if (!entry) {
-      // H4: Read raw thing.state.v3_payload because record() view strips v3_payload from snap.state.
-      const saved = (snap.thing?.state?.v3_payload ?? snap.state?.v3_payload)?.flight_state;
-      entry = {
-        id,
-        design: saved?.design ?? null,
-        baseStats: saved?.baseStats ?? null,
-        tanks: {
-          lox_kg: Number.isFinite(saved?.tanks?.lox_kg) ? Math.max(0, saved.tanks.lox_kg) : 0,
-          ch4_kg: Number.isFinite(saved?.tanks?.ch4_kg) ? Math.max(0, saved.tanks.ch4_kg) : 0,
-        },
-        tanks_mJ: {
-          oxygen: Number.isSafeInteger(saved?.tanks_mJ?.oxygen) ? saved.tanks_mJ.oxygen : 0,
-          methane: Number.isSafeInteger(saved?.tanks_mJ?.methane) ? saved.tanks_mJ.methane : 0,
-        },
-        cargo: cloneCargo(saved?.cargo),
-        cargo_mJ: { ...(saved?.cargo_mJ ?? {}) },
-        last_boiloff_ms: Number.isFinite(saved?.last_boiloff_ms) ? saved.last_boiloff_ms : nowMs,
-      };
+      const built = buildEntryFromSnapshot(snap, nowMs);
+      entry = built.entry;
       flyers.set(id, entry);
-      if (saved?.active_flight && !activeFlights.has(id)) {
-        activeFlights.set(id, saved.active_flight);
+      if (built.saved?.active_flight && !activeFlights.has(id)) {
+        activeFlights.set(id, built.saved.active_flight);
       }
     }
     return entry;
   }
 
+  function readFlyerStateIfPresent(snap, nowMs) {
+    const id = snap.thing.id;
+    const existing = flyers.get(id);
+    if (existing) return existing;
+    const saved = (snap.thing?.state?.v3_payload ?? snap.state?.v3_payload)?.flight_state;
+    if (saved && typeof saved === 'object') {
+      return buildEntryFromSnapshot(snap, nowMs).entry;
+    }
+    return null;
+  }
+
   function buildPayload(snap, entry, activeFlight = null) {
     const rawPrev = snap.thing?.state?.v3_payload ?? snap.state?.v3_payload;
     const prev = rawPrev && typeof rawPrev === 'object' ? rawPrev : {};
+    const prevFs = prev.flight_state && typeof prev.flight_state === 'object' ? prev.flight_state : {};
     return {
       ...prev,
       flight_state: {
+        ...(prevFs.design ? { design: prevFs.design } : {}),
+        ...(prevFs.baseStats ? { baseStats: prevFs.baseStats } : {}),
+        ...(prevFs.propulsion ? { propulsion: prevFs.propulsion } : {}),
         tanks: { lox_kg: entry.tanks.lox_kg, ch4_kg: entry.tanks.ch4_kg },
         tanks_mJ: { oxygen: entry.tanks_mJ.oxygen, methane: entry.tanks_mJ.methane },
         cargo: cloneCargo(entry.cargo),
@@ -362,9 +572,32 @@ export function makeFlightManager({
     return computePropulsionForThing(snap.thing);
   }
 
-  function setBubbleCallbacks({ onBubbleDetach: detach, onBubbleAttach: attach } = {}) {
+  function setBubbleCallbacks({ onBeforeLaunch: beforeLaunch, onBubbleDetach: detach, onBubbleAttach: attach } = {}) {
+    if (beforeLaunch !== undefined) preLaunchHook = typeof beforeLaunch === 'function' ? beforeLaunch : null;
     if (detach !== undefined) bubbleDetachCb = typeof detach === 'function' ? detach : null;
     if (attach !== undefined) bubbleAttachCb = typeof attach === 'function' ? attach : null;
+  }
+
+  function onLand(listener) {
+    if (typeof listener !== 'function') return () => {};
+    landListeners.add(listener);
+    return () => { landListeners.delete(listener); };
+  }
+
+  async function prepareLaunch(flyerOrOpts) {
+    const opts = typeof flyerOrOpts === 'string' ? { flyerId: flyerOrOpts } : (flyerOrOpts ?? {});
+    const { flyerId, owner, nowMs } = opts;
+    if (!preLaunchHook || typeof flyerId !== 'string' || flyerId.length === 0) {
+      return { ok: true, detached: false };
+    }
+    const snap = getSnapshotOrThrow(flyerId, nowMsOf(nowMs));
+    if (owner !== undefined) {
+      requireOwner(owner, snap.thing, 'flyer_id');
+    }
+    if (activeFlights.has(flyerId) || snap.thing.inFlight) {
+      return { ok: true, detached: false };
+    }
+    return await preLaunchHook({ flyerId, siteId: snap.siteId });
   }
 
   function getFlyerSpec(flyerId, nowMs) {
@@ -426,10 +659,8 @@ export function makeFlightManager({
     const t = nowMsOf(nowMs);
     const flyerSnap = getSnapshotOrThrow(flyerId, t);
     requireOwner(owner, flyerSnap.thing, 'flyer_id');
+    assertMachineReady(flyerSnap, 'flyer_id', t, { role: 'flyer' });
 
-    if (activeFlights.has(flyerId) || flyerSnap.thing.inFlight) {
-      throw refusal(409, 'in_flight', { field: 'flyer_id', reason: 'cannot refuel while in flight' });
-    }
     if (!Number.isFinite(lox_kg) || lox_kg < 0) {
       throw refusal(400, 'bad_input', { field: 'lox_kg', reason: 'must be a non-negative finite number' });
     }
@@ -466,13 +697,16 @@ export function makeFlightManager({
 
     let movedLox_mJ = 0;
     let movedCh4_mJ = 0;
+    let sourceSnap = null;
     let sourcePatch = null;
+    let nextSourceEntry = null;
+    let commitFuelStock = null;
 
     if (sourceId) {
       if (sourceId === flyerId) {
-        throw refusal(400, 'bad_input', { field: 'source_id', reason: 'cannot refuel flyer from itself' });
+        throw refusal(400, 'same_thing', { field: 'source_id', reason: 'cannot refuel flyer from itself' });
       }
-      const sourceSnap = getSnapshotOrThrow(sourceId, t);
+      sourceSnap = getSnapshotOrThrow(sourceId, t);
       requireOwner(owner, sourceSnap.thing, 'source_id');
       if (sourceSnap.siteId !== flyerSnap.siteId) {
         throw refusal(409, 'wrong_site', {
@@ -480,15 +714,11 @@ export function makeFlightManager({
           reason: `source is at ${sourceSnap.siteId}, flyer is at ${flyerSnap.siteId}`,
         });
       }
-      if (activeFlights.has(sourceId) || sourceSnap.thing.inFlight) {
-        throw refusal(409, 'source_in_flight', { field: 'source_id', reason: 'source flyer is in flight' });
-      }
-      if (sourceSnap.thing.refining) {
-        throw refusal(409, 'source_busy', { field: 'source_id', reason: 'refinery is actively running a batch' });
-      }
+      assertMachineReady(sourceSnap, 'source_id', t, { role: 'source' });
+      assertWithinTransferReach(flyerSnap, sourceSnap, 'source_id');
 
-      // Check whether source is another tracked flyer with tanks, or a refinery/tank structure with `state.stock`.
-      const sourceFlyer = flyers.get(sourceId);
+      // Hydrate source flyer from snapshot even if not yet in the in-memory `flyers` Map (post-restart).
+      const sourceFlyer = readFlyerStateIfPresent(sourceSnap, t);
       const sourceHasFlyerTanks = Boolean(sourceFlyer && (sourceFlyer.tanks.lox_kg > EPS || sourceFlyer.tanks.ch4_kg > EPS));
       if (sourceHasFlyerTanks) {
         const availLox = sourceFlyer.tanks.lox_kg;
@@ -502,11 +732,18 @@ export function makeFlightManager({
         }
         movedLox_mJ = proportionInt(sourceFlyer.tanks_mJ.oxygen, lox_kg, availLox);
         movedCh4_mJ = proportionInt(sourceFlyer.tanks_mJ.methane, ch4_kg, availCh4);
-        sourceFlyer.tanks.lox_kg = Math.max(0, availLox - lox_kg);
-        sourceFlyer.tanks.ch4_kg = Math.max(0, availCh4 - ch4_kg);
-        sourceFlyer.tanks_mJ.oxygen -= movedLox_mJ;
-        sourceFlyer.tanks_mJ.methane -= movedCh4_mJ;
-        persistFlyer(sourceSnap, sourceFlyer, { inFlight: false });
+        nextSourceEntry = cloneFlyerEntry(sourceFlyer);
+        nextSourceEntry.tanks.lox_kg = Math.max(0, availLox - lox_kg);
+        nextSourceEntry.tanks.ch4_kg = Math.max(0, availCh4 - ch4_kg);
+        if (nextSourceEntry.tanks.lox_kg <= EPS) nextSourceEntry.tanks.lox_kg = 0;
+        if (nextSourceEntry.tanks.ch4_kg <= EPS) nextSourceEntry.tanks.ch4_kg = 0;
+        nextSourceEntry.tanks_mJ.oxygen -= movedLox_mJ;
+        nextSourceEntry.tanks_mJ.methane -= movedCh4_mJ;
+        nextSourceEntry.last_boiloff_ms = t;
+        // Commit source and destination flyer updates in ONE SINGLE transferStock transaction.
+        sourcePatch = {
+          v3_payload: buildPayload(sourceSnap, nextSourceEntry, null),
+        };
       } else {
         const stock = { ...(sourceSnap.state.stock ?? {}) };
         const availLox = Number.isFinite(stock.oxygen) ? stock.oxygen : 0;
@@ -562,17 +799,21 @@ export function makeFlightManager({
           detail: { available_lox_kg: availLox, available_ch4_kg: availCh4, requested_lox_kg: lox_kg, requested_ch4_kg: ch4_kg },
         });
       }
-      if (lox_kg > EPS) fuelStock[loxKey] = Math.max(0, availLox - lox_kg);
-      if (ch4_kg > EPS) fuelStock[ch4Key] = Math.max(0, availCh4 - ch4_kg);
+      commitFuelStock = () => {
+        if (lox_kg > EPS) fuelStock[loxKey] = Math.max(0, availLox - lox_kg);
+        if (ch4_kg > EPS) fuelStock[ch4Key] = Math.max(0, availCh4 - ch4_kg);
+      };
     }
 
-    entry.tanks.lox_kg += lox_kg;
-    entry.tanks.ch4_kg += ch4_kg;
-    entry.tanks_mJ.oxygen += movedLox_mJ;
-    entry.tanks_mJ.methane += movedCh4_mJ;
-    entry.last_boiloff_ms = t;
+    // Copy-then-commit: compute next flyer state on a clone and mutate in-memory state ONLY after DB commit succeeds.
+    const nextEntry = cloneFlyerEntry(entry);
+    nextEntry.tanks.lox_kg += lox_kg;
+    nextEntry.tanks.ch4_kg += ch4_kg;
+    nextEntry.tanks_mJ.oxygen += movedLox_mJ;
+    nextEntry.tanks_mJ.methane += movedCh4_mJ;
+    nextEntry.last_boiloff_ms = t;
 
-    const flyerPayload = buildPayload(flyerSnap, entry, null);
+    const flyerPayload = buildPayload(flyerSnap, nextEntry, null);
     if (sourcePatch && typeof stage.v3.transferStock === 'function') {
       stage.v3.transferStock({
         fromId: sourceId,
@@ -581,17 +822,25 @@ export function makeFlightManager({
         toPatch: { v3_payload: flyerPayload },
       });
     } else {
-      persistFlyer(flyerSnap, entry, { inFlight: false });
+      if (nextSourceEntry && sourceSnap) {
+        persistFlyer(sourceSnap, nextSourceEntry, { inFlight: false });
+      }
+      persistFlyer(flyerSnap, nextEntry, { inFlight: false });
     }
-    const live = computeLiveMetrics(entry, prop);
+
+    if (nextSourceEntry) flyers.set(sourceId, nextSourceEntry);
+    if (commitFuelStock) commitFuelStock();
+    flyers.set(flyerId, nextEntry);
+
+    const live = computeLiveMetrics(nextEntry, prop);
 
     return {
       flyer_id: flyerId,
       source_id: sourceId ?? null,
       transferred: { lox_kg, ch4_kg },
       tanks: {
-        lox_kg: entry.tanks.lox_kg,
-        ch4_kg: entry.tanks.ch4_kg,
+        lox_kg: nextEntry.tanks.lox_kg,
+        ch4_kg: nextEntry.tanks.ch4_kg,
         lox_capacity_kg: prop.lox_capacity_kg,
         ch4_capacity_kg: prop.ch4_capacity_kg,
         usable_lox_kg: live.usable_lox_kg,
@@ -621,14 +870,15 @@ export function makeFlightManager({
     const t = nowMsOf(nowMs);
     const flyerSnap = getSnapshotOrThrow(flyerId, t);
     requireOwner(owner, flyerSnap.thing, 'flyer_id');
-    if (activeFlights.has(flyerId) || flyerSnap.thing.inFlight) {
-      throw refusal(409, 'in_flight', { field: 'flyer_id', reason: 'cannot load cargo while in flight' });
-    }
+    assertMachineReady(flyerSnap, 'flyer_id', t, { role: 'flyer' });
     if (!sourceId && !sourceStock) {
       throw refusal(400, 'missing_cargo_source', {
         field: 'source_id',
         reason: 'cargo must be transferred from an owned source_id or explicit sourceStock',
       });
+    }
+    if (sourceId && sourceId === flyerId) {
+      throw refusal(400, 'same_thing', { field: 'source_id', reason: 'cannot load cargo from flyer onto itself' });
     }
 
     const req = normalizeCargoSpec(cargo);
@@ -657,7 +907,10 @@ export function makeFlightManager({
       for (const [k, kg] of Object.entries(req[bucket])) items.push([bucket, k, kg]);
     }
 
+    const nextEntry = cloneFlyerEntry(entry);
     let loadSourcePatch = null;
+    let commitSourceStock = null;
+
     if (sourceId) {
       const sourceSnap = getSnapshotOrThrow(sourceId, t);
       requireOwner(owner, sourceSnap.thing, 'source_id');
@@ -667,9 +920,9 @@ export function makeFlightManager({
           reason: `source is at ${sourceSnap.siteId}, flyer is at ${flyerSnap.siteId}`,
         });
       }
-      if (sourceSnap.thing.refining) {
-        throw refusal(409, 'source_busy', { field: 'source_id', reason: 'source refinery is busy' });
-      }
+      assertMachineReady(sourceSnap, 'source_id', t, { role: 'source' });
+      assertWithinTransferReach(flyerSnap, sourceSnap, 'source_id');
+
       const nextOre = { ...(sourceSnap.state.ore ?? {}) };
       const nextStock = { ...(sourceSnap.state.stock ?? {}) };
       const nextStock_mJ = { ...(sourceSnap.thing.stock_mJ ?? {}) };
@@ -704,7 +957,7 @@ export function makeFlightManager({
           const remMj = (nextStock_mJ[d.k] ?? 0) - movedMj;
           if (remMj > 0) nextStock_mJ[d.k] = remMj;
           else delete nextStock_mJ[d.k];
-          entry.cargo_mJ[d.k] = (entry.cargo_mJ[d.k] ?? 0) + movedMj;
+          nextEntry.cargo_mJ[d.k] = (nextEntry.cargo_mJ[d.k] ?? 0) + movedMj;
         }
       }
 
@@ -729,19 +982,21 @@ export function makeFlightManager({
           });
         }
       }
-      for (const [bucket, k, kg] of items) {
-        const container = structured ? sourceStock[bucket] : sourceStock;
-        const rem = container[k] - kg;
-        if (rem > EPS) container[k] = rem;
-        else delete container[k];
-      }
+      commitSourceStock = () => {
+        for (const [bucket, k, kg] of items) {
+          const container = structured ? sourceStock[bucket] : sourceStock;
+          const rem = container[k] - kg;
+          if (rem > EPS) container[k] = rem;
+          else delete container[k];
+        }
+      };
     }
 
     for (const [bucket, k, kg] of items) {
-      entry.cargo[bucket][k] = (entry.cargo[bucket][k] ?? 0) + kg;
+      nextEntry.cargo[bucket][k] = (nextEntry.cargo[bucket][k] ?? 0) + kg;
     }
 
-    const flyerPayload = buildPayload(flyerSnap, entry, null);
+    const flyerPayload = buildPayload(flyerSnap, nextEntry, null);
     if (loadSourcePatch && typeof stage.v3.transferStock === 'function') {
       stage.v3.transferStock({
         fromId: sourceId,
@@ -750,14 +1005,18 @@ export function makeFlightManager({
         toPatch: { v3_payload: flyerPayload },
       });
     } else {
-      persistFlyer(flyerSnap, entry, { inFlight: false });
+      persistFlyer(flyerSnap, nextEntry, { inFlight: false });
     }
-    const live = computeLiveMetrics(entry, prop);
+
+    if (commitSourceStock) commitSourceStock();
+    flyers.set(flyerId, nextEntry);
+
+    const live = computeLiveMetrics(nextEntry, prop);
 
     return {
       flyer_id: flyerId,
       loaded: req,
-      cargo: cloneCargo(entry.cargo),
+      cargo: cloneCargo(nextEntry.cargo),
       cargo_mass_kg: live.cargo_mass_kg,
       cargo_capacity_kg: prop.cargo_capacity_kg,
       current_wet_mass_kg: live.wet_mass_kg,
@@ -781,8 +1040,10 @@ export function makeFlightManager({
     const t = nowMsOf(nowMs);
     const flyerSnap = getSnapshotOrThrow(flyerId, t);
     requireOwner(owner, flyerSnap.thing, 'flyer_id');
-    if (activeFlights.has(flyerId) || flyerSnap.thing.inFlight) {
-      throw refusal(409, 'in_flight', { field: 'flyer_id', reason: 'cannot unload cargo while in flight' });
+    assertMachineReady(flyerSnap, 'flyer_id', t, { role: 'flyer' });
+
+    if (targetId && targetId === flyerId) {
+      throw refusal(400, 'same_thing', { field: 'target_id', reason: 'cannot unload cargo from flyer onto itself' });
     }
 
     const entry = ensureFlyerState(flyerSnap, t);
@@ -825,26 +1086,29 @@ export function makeFlightManager({
           reason: `target is at ${targetSnap.siteId}, flyer is at ${flyerSnap.siteId}`,
         });
       }
-      if (targetSnap.thing.refining) {
-        throw refusal(409, 'target_busy', { field: 'target_id', reason: 'target refinery is busy' });
-      }
+      assertMachineReady(targetSnap, 'target_id', t, { role: 'target' });
+      assertWithinTransferReach(flyerSnap, targetSnap, 'target_id');
+      assertTargetCapacity(targetSnap, items);
     }
 
+    const nextEntry = cloneFlyerEntry(entry);
     const movedMjByKey = {};
     for (const [bucket, k, kg, avail] of items) {
       const rem = avail - kg;
-      if (rem > EPS) entry.cargo[bucket][k] = rem;
-      else delete entry.cargo[bucket][k];
-      const movedMj = proportionInt(entry.cargo_mJ[k] ?? 0, kg, avail);
+      if (rem > EPS) nextEntry.cargo[bucket][k] = rem;
+      else delete nextEntry.cargo[bucket][k];
+      const movedMj = proportionInt(nextEntry.cargo_mJ[k] ?? 0, kg, avail);
       if (movedMj > 0) {
-        const remMj = (entry.cargo_mJ[k] ?? 0) - movedMj;
-        if (remMj > 0) entry.cargo_mJ[k] = remMj;
-        else delete entry.cargo_mJ[k];
+        const remMj = (nextEntry.cargo_mJ[k] ?? 0) - movedMj;
+        if (remMj > 0) nextEntry.cargo_mJ[k] = remMj;
+        else delete nextEntry.cargo_mJ[k];
         movedMjByKey[k] = movedMj;
       }
     }
 
-    const flyerPayload = buildPayload(flyerSnap, entry, null);
+    const flyerPayload = buildPayload(flyerSnap, nextEntry, null);
+    let commitTargetStock = null;
+
     if (targetSnap) {
       const nextOre = { ...(targetSnap.state.ore ?? {}) };
       const nextStock = { ...(targetSnap.state.stock ?? {}) };
@@ -870,28 +1134,34 @@ export function makeFlightManager({
           toPatch: targetPatch,
         });
       } else {
-        persistFlyer(flyerSnap, entry, { inFlight: false });
+        persistFlyer(flyerSnap, nextEntry, { inFlight: false });
       }
     } else if (targetStock && typeof targetStock === 'object' && !Array.isArray(targetStock)) {
       const structured = 'ore' in targetStock || 'feedstocks' in targetStock || 'fluids' in targetStock;
-      for (const [bucket, k, kg] of items) {
-        if (structured) {
-          targetStock[bucket] ??= {};
-          targetStock[bucket][k] = (targetStock[bucket][k] ?? 0) + kg;
-        } else {
-          targetStock[k] = (targetStock[k] ?? 0) + kg;
+      commitTargetStock = () => {
+        for (const [bucket, k, kg] of items) {
+          if (structured) {
+            targetStock[bucket] ??= {};
+            targetStock[bucket][k] = (targetStock[bucket][k] ?? 0) + kg;
+          } else {
+            targetStock[k] = (targetStock[k] ?? 0) + kg;
+          }
         }
-      }
-      persistFlyer(flyerSnap, entry, { inFlight: false });
+      };
+      persistFlyer(flyerSnap, nextEntry, { inFlight: false });
     }
-    const live = computeLiveMetrics(entry, prop);
+
+    if (commitTargetStock) commitTargetStock();
+    flyers.set(flyerId, nextEntry);
+
+    const live = computeLiveMetrics(nextEntry, prop);
 
     return {
       flyer_id: flyerId,
       target_id: targetId ?? null,
       unloaded: req,
       unloaded_mass_kg: moveMass,
-      cargo: cloneCargo(entry.cargo),
+      cargo: cloneCargo(nextEntry.cargo),
       cargo_mass_kg: live.cargo_mass_kg,
       cargo_capacity_kg: prop.cargo_capacity_kg,
       current_wet_mass_kg: live.wet_mass_kg,
@@ -978,9 +1248,7 @@ export function makeFlightManager({
     const snap = getSnapshotOrThrow(flyerId, t);
     const ownerId = requireOwner(owner, snap.thing, 'flyer_id');
 
-    if (activeFlights.has(flyerId) || snap.thing.inFlight) {
-      throw refusal(409, 'already_in_flight', { field: 'flyer_id', reason: 'flyer is already in flight' });
-    }
+    assertMachineReady(snap, 'flyer_id', t, { role: 'flyer', inFlightCode: 'already_in_flight' });
 
     const fromSite = snap.siteId;
     const targetSite = toSite ?? fromSite;
@@ -1011,9 +1279,10 @@ export function makeFlightManager({
 
     const entry = ensureFlyerState(snap, t);
     const prop = computePropulsionForThing(snap.thing);
+    const nextEntry = cloneFlyerEntry(entry);
 
     if (autoBoiloff) {
-      applyBoiloffToEntry(entry, prop, t);
+      applyBoiloffToEntry(nextEntry, prop, t);
     }
 
     if (prop.thruster_count <= 0 || !(prop.thrust_n > 0)) {
@@ -1023,7 +1292,7 @@ export function makeFlightManager({
       throw refusal(409, 'no_landing_legs', { field: 'flyer_id', reason: 'flyer must have landing_leg components to launch' });
     }
 
-    const cargoKg = cargoMassKg(entry.cargo);
+    const cargoKg = cargoMassKg(nextEntry.cargo);
     if (cargoKg > prop.cargo_capacity_kg + EPS) {
       throw refusal(409, 'overweight_cargo', {
         field: 'cargo',
@@ -1039,8 +1308,8 @@ export function makeFlightManager({
       toPos: [toPos[0], toPos[1]],
       dryMassKg: prop.dry_mass_kg,
       cargoKg,
-      loxKg: entry.tanks.lox_kg,
-      ch4Kg: entry.tanks.ch4_kg,
+      loxKg: nextEntry.tanks.lox_kg,
+      ch4Kg: nextEntry.tanks.ch4_kg,
       thrustN: prop.thrust_n,
       ispS: prop.isp_s,
       landingMaxMassKg: prop.landing_max_mass_kg,
@@ -1057,24 +1326,24 @@ export function makeFlightManager({
           takeoff_twr: plan.takeoff_twr,
           burn_lox_kg: plan.burn_lox_kg,
           burn_ch4_kg: plan.burn_ch4_kg,
-          available_lox_kg: entry.tanks.lox_kg,
-          available_ch4_kg: entry.tanks.ch4_kg,
+          available_lox_kg: nextEntry.tanks.lox_kg,
+          available_ch4_kg: nextEntry.tanks.ch4_kg,
           landing_mass_kg: plan.landing_mass_kg,
           landing_max_mass_kg: prop.landing_max_mass_kg,
         },
       });
     }
 
-    // Atomically deduct burned LOX and CH4 propellant (and proportional embodied mJ).
-    const prevLox = entry.tanks.lox_kg;
-    const prevCh4 = entry.tanks.ch4_kg;
-    entry.tanks_mJ.oxygen -= proportionInt(entry.tanks_mJ.oxygen, plan.burn_lox_kg, prevLox);
-    entry.tanks_mJ.methane -= proportionInt(entry.tanks_mJ.methane, plan.burn_ch4_kg, prevCh4);
-    entry.tanks.lox_kg = Math.max(0, prevLox - plan.burn_lox_kg);
-    entry.tanks.ch4_kg = Math.max(0, prevCh4 - plan.burn_ch4_kg);
-    if (entry.tanks.lox_kg <= EPS) entry.tanks.lox_kg = 0;
-    if (entry.tanks.ch4_kg <= EPS) entry.tanks.ch4_kg = 0;
-    entry.last_boiloff_ms = t;
+    // Copy-then-commit: deduct burned LOX and CH4 propellant on clone before persisting.
+    const prevLox = nextEntry.tanks.lox_kg;
+    const prevCh4 = nextEntry.tanks.ch4_kg;
+    nextEntry.tanks_mJ.oxygen -= proportionInt(nextEntry.tanks_mJ.oxygen, plan.burn_lox_kg, prevLox);
+    nextEntry.tanks_mJ.methane -= proportionInt(nextEntry.tanks_mJ.methane, plan.burn_ch4_kg, prevCh4);
+    nextEntry.tanks.lox_kg = Math.max(0, prevLox - plan.burn_lox_kg);
+    nextEntry.tanks.ch4_kg = Math.max(0, prevCh4 - plan.burn_ch4_kg);
+    if (nextEntry.tanks.lox_kg <= EPS) nextEntry.tanks.lox_kg = 0;
+    if (nextEntry.tanks.ch4_kg <= EPS) nextEntry.tanks.ch4_kg = 0;
+    nextEntry.last_boiloff_ms = t;
 
     const flight = {
       flight_id: 'flt-' + randomUUID(),
@@ -1091,8 +1360,8 @@ export function makeFlightManager({
       burn_lox_kg: plan.burn_lox_kg,
       burn_ch4_kg: plan.burn_ch4_kg,
       burn_total_kg: plan.burn_total_kg,
-      remaining_lox_kg: entry.tanks.lox_kg,
-      remaining_ch4_kg: entry.tanks.ch4_kg,
+      remaining_lox_kg: nextEntry.tanks.lox_kg,
+      remaining_ch4_kg: nextEntry.tanks.ch4_kg,
       cargo_mass_kg: cargoKg,
       takeoff_mass_kg: plan.takeoff_mass_kg,
       landing_mass_kg: plan.landing_mass_kg,
@@ -1108,16 +1377,8 @@ export function makeFlightManager({
       status: 'in_flight',
     };
 
-    activeFlights.set(flyerId, flight);
-
-    // M6 boundary: detach flyer from active MuJoCo bubble and persist inFlight=true.
-    bubbleDetachCb?.({
-      flyerId,
-      siteId: fromSite,
-      flightId: flight.flight_id,
-      launchedAt: t,
-    });
-    persistFlyer(snap, entry, {
+    // Commit DB relocation (inFlight=true) BEFORE mutating in-memory flyers / activeFlights.
+    persistFlyer(snap, nextEntry, {
       toSite: fromSite,
       pos: snap.state.pos,
       heading: plan.heading_deg,
@@ -1125,67 +1386,124 @@ export function makeFlightManager({
       activeFlight: flight,
     });
 
+    flyers.set(flyerId, nextEntry);
+    activeFlights.set(flyerId, flight);
+
+    // M6 boundary safety net: detach flyer from any active MuJoCo bubble if not already detached by prepareLaunch.
+    try {
+      bubbleDetachCb?.({
+        flyerId,
+        siteId: fromSite,
+        flightId: flight.flight_id,
+        launchedAt: t,
+      });
+    } catch (cbErr) {
+      console.error('flight onBubbleDetach error:', cbErr?.message ?? cbErr);
+    }
+
     return formatActiveFlight(flight, t);
   }
 
   /**
-   * Advance all active flights to `nowMs`. Completed flights land cleanly at
-   * `toSite` / `toPos` via `stage.v3.relocateMachine` with intact cargo and
-   * remaining propellant, then notify `onBubbleAttach`.
+   * Advance all active flights to `nowMs`. Completed flights re-check landing spot
+   * clearance (diverting to the nearest clear local offset if occupied mid-flight),
+   * relocate cleanly via `stage.v3.relocateMachine`, and notify `onBubbleAttach`/`onLand`.
    */
   function tickFlights(nowMs) {
     const t = nowMsOf(nowMs);
     const completed = [];
+    const errors = [];
     for (const [flyerId, flight] of [...activeFlights.entries()]) {
       if (t < flight.arrives_at) continue;
-      activeFlights.delete(flyerId);
-      const snap = getSnapshotOrThrow(flyerId, t);
-      const entry = ensureFlyerState(snap, t);
-      entry.last_boiloff_ms = t;
+      try {
+        const snap = getSnapshotOrThrow(flyerId, t);
+        const entry = ensureFlyerState(snap, t);
 
-      const landedRecord = {
-        ...flight,
-        status: 'landed',
-        landed_at: t,
-      };
-      completedFlights.push(landedRecord);
-      if (completedFlights.length > MAX_HISTORY) completedFlights.shift();
+        const landing = findClearLandingSpot(flight.to_site, flight.owner_id, flight.to_pos, flyerId);
+        if (!landing.ok) {
+          flight.status = 'holding';
+          errors.push({ flyer_id: flyerId, error: 'landing_blocked' });
+          continue;
+        }
 
-      persistFlyer(snap, entry, {
-        toSite: flight.to_site,
-        pos: flight.to_pos,
-        heading: flight.heading_deg,
-        inFlight: false,
-        activeFlight: null,
-      });
+        const nextEntry = cloneFlyerEntry(entry);
+        nextEntry.last_boiloff_ms = t;
 
-      bubbleAttachCb?.({
-        flyerId,
-        siteId: flight.to_site,
-        pos: [...flight.to_pos],
-        heading: flight.heading_deg,
-        flightId: flight.flight_id,
-        landedAt: t,
-      });
+        // Commit relocation & flight completion BEFORE mutating activeFlights / flyers.
+        persistFlyer(snap, nextEntry, {
+          toSite: flight.to_site,
+          pos: landing.pos,
+          heading: flight.heading_deg,
+          inFlight: false,
+          activeFlight: null,
+        });
 
-      completed.push(landedRecord);
+        flyers.set(flyerId, nextEntry);
+        activeFlights.delete(flyerId);
+
+        const landedRecord = {
+          ...flight,
+          to_pos: [...landing.pos],
+          ...(landing.diverted ? { requested_to_pos: [...flight.to_pos], diverted: true } : {}),
+          status: 'landed',
+          landed_at: t,
+        };
+        completedFlights.push(landedRecord);
+        if (completedFlights.length > MAX_HISTORY) completedFlights.shift();
+
+        const landEvent = {
+          flyerId,
+          fromSite: flight.from_site,
+          siteId: flight.to_site,
+          pos: [...landing.pos],
+          heading: flight.heading_deg,
+          flightId: flight.flight_id,
+          landedAt: t,
+          diverted: landing.diverted,
+        };
+        try {
+          bubbleAttachCb?.(landEvent);
+        } catch (cbErr) {
+          console.error('flight onBubbleAttach error:', cbErr?.message ?? cbErr);
+        }
+        for (const listener of landListeners) {
+          try {
+            listener(landEvent);
+          } catch (cbErr) {
+            console.error('flight onLand error:', cbErr?.message ?? cbErr);
+          }
+        }
+
+        completed.push(landedRecord);
+      } catch (err) {
+        // Isolate per-flight failures so transient errors never abort other landings or reads.
+        errors.push({ flyer_id: flyerId, error: String(err?.message ?? err) });
+      }
     }
-    return { now_ms: t, completed, active_count: activeFlights.size };
+    return { now_ms: t, completed, active_count: activeFlights.size, ...(errors.length ? { errors } : {}) };
   }
 
   /** Apply cryogenic boil-off across all grounded tracked flyers up to `nowMs`. */
   function tickBoiloff(nowMs, { ambientTempK = METHALOX.ambient_ref_k } = {}) {
     const t = nowMsOf(nowMs);
     const report = [];
-    for (const [flyerId, entry] of flyers.entries()) {
+    for (const [flyerId, entry] of [...flyers.entries()]) {
       if (activeFlights.has(flyerId)) continue;
       let snap;
       try { snap = stage.v3.getMachineSnapshot(flyerId, t); } catch { continue; }
       const prop = computePropulsionForThing(snap.thing);
-      const res = applyBoiloffToEntry(entry, prop, t, ambientTempK);
+      const nextEntry = cloneFlyerEntry(entry);
+      const res = applyBoiloffToEntry(nextEntry, prop, t, ambientTempK);
       if (res.lox_lost_kg > 0 || res.ch4_lost_kg > 0) {
-        persistFlyer(snap, entry, { inFlight: false });
-        report.push({ flyer_id: flyerId, ...res });
+        try {
+          persistFlyer(snap, nextEntry, { inFlight: false });
+          flyers.set(flyerId, nextEntry);
+          report.push({ flyer_id: flyerId, ...res });
+        } catch {
+          // Defer boil-off commit on transient error without mutating in-memory tanks.
+        }
+      } else {
+        entry.last_boiloff_ms = nextEntry.last_boiloff_ms;
       }
     }
     return report;
@@ -1241,7 +1559,10 @@ export function makeFlightManager({
 
   return {
     registerFlyer,
+    setStore,
     setBubbleCallbacks,
+    onLand,
+    prepareLaunch,
     getFlyerSpec,
     getFlyerSummary,
     refuel,

@@ -15,7 +15,9 @@ export const WORK_KINDS = ['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer'
 export const USE_KINDS = [...WORK_KINDS, 'idle', 'build', 'refine'];
 export const METER_KINDS = [...USE_KINDS, 'charge_in', 'charge_loss', 'generated', 'stored', 'store_loss',
   'curtailed', 'direct', 'discharged', 'discharge', 'deposit', 'deposit_loss', 'groundwork', 'energy_delivery',
-  'grid_in', 'grid_loss', 'grid_sent', 'grid_surplus'];
+  'grid_in', 'grid_loss', 'grid_sent', 'grid_surplus',
+  // A battery carried between sites (a v3 flight): out of one site's books, into the other's.
+  'relocate_out', 'relocate_in'];
 
 export const MIN_PAY_J = 1_000_000;
 export const GIFT_LIMIT = 16;

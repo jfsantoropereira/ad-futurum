@@ -6,7 +6,7 @@ shares a socket with 20 Hz WebGL pose fan-out):
   - `/ctrl`   : 50 Hz 88 B binary control uplink + 380 B binary observation downlink
   - `/pose`   : 20 Hz WebGL pose stream (`design.links[]` order in ADF Y-up)
 
-Supports both Operator Linux (`x86_64`) and Apple Silicon (`arm64`) with
+Supports both x86_64 Linux and arm64 Apple Silicon with
 platform-aware pacing (`pace_deadline`) and optional multi-process bubble shards.
 """
 
@@ -14,18 +14,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import multiprocessing
 import os
 import queue
-import socket
+import secrets
 import sys
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import mujoco
 
@@ -84,7 +85,9 @@ class PhysicsWorkerServer:
         self.host = host
         self.port = int(port)
         self.arch = detect_arch()
-        self.worker_id = worker_id or f"worker-{self.arch}-{socket.gethostname()}-{os.getpid()}"
+        # Opaque id: it is shown on the unauthenticated /api/v3/bubbles, so it must not
+        # carry the host name or pid.
+        self.worker_id = worker_id or f"worker-{self.arch}-{secrets.token_hex(4)}"
         self.token = token if token is not None else os.environ.get("ADF_PHYSICS_TOKEN", "")
         self.capacity = max(1, int(capacity))
         self.pool_size = max(0, int(pool_size))
@@ -112,12 +115,15 @@ class PhysicsWorkerServer:
         req = getattr(ws, "request", None)
         if req is None:
             return False
-        auth_header = req.headers.get("Authorization", "")
-        if auth_header == f"Bearer {self.token}":
+        expected = self.token.encode("utf-8")
+        auth_header = req.headers.get("Authorization", "") or ""
+        if auth_header.startswith("Bearer ") and hmac.compare_digest(
+            auth_header[len("Bearer ") :].encode("utf-8"), expected
+        ):
             return True
         parsed = urlparse(req.path)
         qs = parse_qs(parsed.query)
-        if qs.get("token", [""])[0] == self.token:
+        if hmac.compare_digest(qs.get("token", [""])[0].encode("utf-8"), expected):
             return True
         return False
 
@@ -333,13 +339,31 @@ class PhysicsWorkerServer:
             "machines": [m.spec.machine_id for m in bubble.machines],
         }
 
-    def hibernate_bubble(self, bubble_id: str) -> dict[str, Any]:
+    def _begin_hibernate(self, bubble_id: str) -> BubbleRecord | None:
         rec = self._bubbles.pop(bubble_id, None)
+        if rec is not None:
+            rec.stop_event.set()
+        return rec
+
+    def hibernate_bubble(self, bubble_id: str) -> dict[str, Any]:
+        """Blocking hibernate; for callers outside the asyncio loop."""
+        rec = self._begin_hibernate(bubble_id)
         if rec is None:
             return {"type": "bubble_hibernate", "bubble_id": bubble_id, "ok": False, "reason": "not_found"}
-        rec.stop_event.set()
         if rec.thread and rec.thread.is_alive():
             rec.thread.join(timeout=2.0)
+        return self._finish_hibernate(bubble_id, rec)
+
+    async def hibernate_bubble_async(self, bubble_id: str) -> dict[str, Any]:
+        """Hibernate without blocking the event loop while the step thread winds down."""
+        rec = self._begin_hibernate(bubble_id)
+        if rec is None:
+            return {"type": "bubble_hibernate", "bubble_id": bubble_id, "ok": False, "reason": "not_found"}
+        if rec.thread and rec.thread.is_alive():
+            await asyncio.to_thread(rec.thread.join, 2.0)
+        return self._finish_hibernate(bubble_id, rec)
+
+    def _finish_hibernate(self, bubble_id: str, rec: BubbleRecord) -> dict[str, Any]:
         with rec.lock:
             receipt, envelope = rec.bubble.emit_checkpoint()
             snapshot = rec.bubble.capture_snapshot()
@@ -398,7 +422,7 @@ class PhysicsWorkerServer:
                             changed = rec.bubble.apply_voxel_edit(msg.get("edit", msg))
                         reply = {"type": "bubble_voxel_edit_ack", "bubble_id": bid, "changed": changed}
                     elif mtype == "bubble_hibernate":
-                        reply = self.hibernate_bubble(str(msg["bubble_id"]))
+                        reply = await self.hibernate_bubble_async(str(msg["bubble_id"]))
                     elif mtype == "machine_control_mode":
                         mid = str(msg["machine_id"])
                         bid = msg.get("bubble_id") or self._machine_to_bubble.get(mid)
@@ -447,7 +471,11 @@ class PhysicsWorkerServer:
         try:
             async for raw in ws:
                 if isinstance(raw, (bytes, bytearray)) and len(raw) == CTRL_FRAME_BYTES:
-                    frame = decode_control_frame(raw)
+                    try:
+                        frame = decode_control_frame(raw)
+                    except ValueError:
+                        # Bad version or non-finite values: drop the frame, keep the socket.
+                        continue
                     target_mid = machine_id
                     if not target_mid:
                         continue
@@ -508,11 +536,12 @@ class PhysicsWorkerServer:
             await self._handle_worker_ws(ws)
         elif path == "/ctrl" or path.startswith("/ctrl/"):
             parts = [p for p in path.split("/") if p]
-            machine_id = parts[-1] if len(parts) >= 2 else None
+            # The bridge sends encodeURIComponent(machine_id); match the raw id.
+            machine_id = unquote(parts[-1]) if len(parts) >= 2 else None
             await self._handle_ctrl_ws(ws, machine_id)
         elif path == "/pose" or path.startswith("/pose/"):
             parts = [p for p in path.split("/") if p]
-            site = parts[1] if len(parts) >= 2 else "*"
+            site = unquote(parts[1]) if len(parts) >= 2 else "*"
             await self._handle_pose_ws(ws, site)
         else:
             await ws.close(code=4404, reason="unknown_endpoint")
@@ -552,7 +581,7 @@ class PhysicsWorkerServer:
             except asyncio.CancelledError:
                 pass
         for bid in list(self._bubbles.keys()):
-            self.hibernate_bubble(bid)
+            await self.hibernate_bubble_async(bid)
         if self._ws_server is not None:
             self._ws_server.close()
             await self._ws_server.wait_closed()

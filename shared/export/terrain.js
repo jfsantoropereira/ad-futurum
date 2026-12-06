@@ -30,6 +30,16 @@ function escXml(s) {
     .replace(/"/g, '&quot;');
 }
 
+// USDA string literal body: backslash, quotes and line breaks escaped so a site name can
+// never close the string or start a new statement.
+function escUsdString(s) {
+  return String(s)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
 function usdIdent(s, fallback = 'MarsTerrain') {
   const clean = String(s || fallback).replace(/[^A-Za-z0-9_]/g, '_');
   if (!clean) return fallback;
@@ -191,7 +201,7 @@ export function exportTerrainPatchToUsda(patch, options = {}) {
     '#usda 1.0',
     '(',
     `    defaultPrim = "${rootName}"`,
-    `    doc = "Ad Futurum V3 Mars Terrain Patch (${site})"`,
+    `    doc = "Ad Futurum V3 Mars Terrain Patch (${escUsdString(site)})"`,
     '    metersPerUnit = 1.0',
     '    upAxis = "Z"',
     ')',
@@ -297,7 +307,7 @@ export function exportTerrainPatchToMjcf(patch, options = {}) {
 
   const centerZ = adfVecToZUp([center[0], minH, center[1]]);
   const lines = [
-    `<!-- Exported by Ad Futurum V3 (Mars Terrain Patch: ${escXml(site)}) -->`,
+    `<!-- Exported by Ad Futurum V3 (Mars Terrain Patch: ${escXml(site).replace(/-{2,}/g, '-')}) -->`,
     `<mujoco model="mars_terrain_${escXml(site)}">`,
     '  <compiler angle="radian" autolimits="true"/>',
     `  <option integrator="implicitfast" timestep="${fmt(timestep, 6)}" gravity="${gravity.map((g) => fmt(g, 4)).join(' ')}"/>`,

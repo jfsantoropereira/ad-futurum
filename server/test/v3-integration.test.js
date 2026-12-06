@@ -362,7 +362,13 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
     korTele.thermal.cum_settled_mJ,
   );
 
-  // --- Cross-Link 3: Orch 4 (Methalox launch Jezero -> Korolev) <-> Orch 2 (bubble detach + flyer_landed) ---
+  // --- Pre-Flight Conservation Audit: books.check() MUST be clean before Jezero -> Korolev launch ---
+  const preFlightAudit = books.check({ time: clock.now });
+  assert.deepEqual(preFlightAudit.violations, [], `pre-flight books.check() violations: ${JSON.stringify(preFlightAudit.violations)}`);
+  assert.equal(preFlightAudit.sites.jezero.verdict, 'clean');
+  assert.equal(preFlightAudit.sites.korolev.verdict, 'clean');
+
+  // --- Cross-Link 3: Orch 4 (Methalox launch Jezero -> Korolev) <-> Orch 2 (bubble detach + flyer_landed) & Orch 3 (thermal) ---
   flights.registerFlyer('jez-flyer-1', makeInterSiteFlyerAdf1());
   const flyerBubble = await bridge.openBubble({
     site: 'jezero',
@@ -391,6 +397,23 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
   const landedEvents = [];
   bridge.events.on('flyer_landed', (ev) => landedEvents.push(ev));
 
+  // Async pre-launch detach (used by HTTP/MCP launch routes) settles bubble before inFlight flips to true
+  await flights.prepareLaunch({ owner: alice, flyerId: 'jez-flyer-1' });
+  assert.ok(
+    mockWorker.rpcs.some((r) => r.type === 'bubble_hibernate' && r.bubble_id === flyerBubble.bubble_id),
+    'expected pre-launch prepareLaunch to trigger Orch 2 bubble_hibernate via wireV3CrossLinks',
+  );
+  assert.equal(
+    bridge.getBubbleForMachine('jez-flyer-1'),
+    null,
+    'expected flyer to be completely unbound from origin bubble BEFORE launch flips inFlight=true',
+  );
+  assert.equal(
+    Boolean(world.v3.getMachineSnapshot('jez-flyer-1', clock.now).thing.inFlight),
+    false,
+    'inFlight must still be false until bubble detach settles and launch commits',
+  );
+
   // Launch Jezero -> Korolev [40, -30]
   const launch = flights.launch({
     owner: alice,
@@ -401,25 +424,15 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
   });
   assert.equal(launch.from_site, 'jezero');
   assert.equal(launch.to_site, 'korolev');
-
-  // Allow microtask for detachMachine promise to dispatch hibernate RPC and unbind flyer (H7)
-  await new Promise((r) => setImmediate(r));
-  assert.ok(
-    mockWorker.rpcs.some((r) => r.type === 'bubble_hibernate' && r.bubble_id === flyerBubble.bubble_id),
-    'expected Orch 4 launch to trigger Orch 2 bubble_hibernate via wireV3CrossLinks',
-  );
-  assert.equal(
-    bridge.getBubbleForMachine('jez-flyer-1'),
-    null,
-    'expected flyer to be completely unbound from origin bubble on launch (H7)',
-  );
+  assert.equal(world.v3.getMachineSnapshot('jez-flyer-1', clock.now).thing.inFlight, true);
 
   // Advance clock past arrival and tick flights
   clock.now = launch.arrives_at + 1000;
   const arrival = flights.tickFlights(clock.now);
   assert.equal(arrival.completed.length, 1);
 
-  // Verify flyer landed cleanly at Korolev with 100% conserved cargo and emitted `flyer_landed` on bridge.events
+  // Verify flyer landed cleanly at Korolev with 100% conserved cargo, emitted `flyer_landed`,
+  // and had its thermal entry re-evaluated at Korolev by mount.js onLand wiring
   const landedSnap = world.v3.getMachineSnapshot('jez-flyer-1', clock.now);
   assert.equal(landedSnap.siteId, 'korolev');
   assert.deepEqual(landedSnap.state.pos, [40, -30]);
@@ -432,10 +445,15 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
     site: 'korolev',
     pos: [40, -30],
   });
+  assert.equal(
+    thermal.getEntry('jez-flyer-1')?.site,
+    'korolev',
+    'expected mount.js onLand hook to re-evaluate landed flyer at Korolev in worldThermal',
+  );
 
-  // --- Final Conservation Audit: books.check() MUST be clean on BOTH Jezero & Korolev! ---
-  const audit = books.check();
-  assert.deepEqual(audit.violations, [], `books.check() violations: ${JSON.stringify(audit.violations)}`);
+  // --- Post-Flight Conservation Audit: books.check() MUST be clean on BOTH Jezero & Korolev (with cross-site battery relocation)! ---
+  const audit = books.check({ time: clock.now });
+  assert.deepEqual(audit.violations, [], `post-flight books.check() violations: ${JSON.stringify(audit.violations)}`);
   assert.equal(audit.sites.jezero.verdict, 'clean');
   assert.equal(audit.sites.korolev.verdict, 'clean');
 });

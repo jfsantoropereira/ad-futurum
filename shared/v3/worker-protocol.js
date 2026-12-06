@@ -218,12 +218,19 @@ export function decodeControlFrame(bytes) {
   }
   const count = Math.min(MAX_ACTUATORS_PER_PACKET, view.getUint8(18));
   const ctrl = new Array(count);
-  for (let i = 0; i < count; i++) ctrl[i] = view.getFloat32(24 + i * 4, true);
+  for (let i = 0; i < count; i++) {
+    const v = view.getFloat32(24 + i * 4, true);
+    // NaN or Infinity would poison MuJoCo's ctrl vector (and every state after it).
+    if (!Number.isFinite(v)) throw new RangeError(`Control frame ctrl[${i}] is not finite`);
+    ctrl[i] = v;
+  }
+  const client_ts_ms = view.getFloat64(4, true);
+  if (!Number.isFinite(client_ts_ms)) throw new RangeError('Control frame client_ts_ms is not finite');
   const ttl_ms = view.getUint16(16, true);
   return {
     version,
     seq: view.getUint32(0, true),
-    client_ts_ms: view.getFloat64(4, true),
+    client_ts_ms,
     robot_slot: view.getUint32(12, true),
     ttl_ms,
     effective_ttl_ms: Math.min(ttl_ms, PHYSICS_DEFAULTS.deadman_ms),

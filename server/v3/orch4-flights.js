@@ -23,12 +23,17 @@ const managers = new WeakMap();
 const activeTimers = new Set();
 
 /** Return (or lazily create) the authoritative FlightManager bound to `stage`. */
-export function getFlightManager(stage, store = null) {
+export function getFlightManager(stage, storeOrOpts = null) {
   if (!stage?.enabled || !stage?.v3) return null;
+  const store = storeOrOpts && typeof storeOrOpts === 'object' && 'store' in storeOrOpts
+    ? (storeOrOpts.store ?? null)
+    : storeOrOpts;
   let mgr = managers.get(stage);
   if (!mgr) {
     mgr = makeFlightManager({ stage, store });
     managers.set(stage, mgr);
+  } else if (store && typeof mgr.setStore === 'function') {
+    mgr.setStore(store);
   }
   return mgr;
 }
@@ -50,7 +55,7 @@ function normalizePlanBody(body = {}) {
 }
 
 export function mountRoutes(app, { stage, store, reads, auth, visitor, player, limit, parse }) {
-  const manager = getFlightManager(stage, store);
+  const manager = getFlightManager(stage, { store });
 
   const read = (kind, fn) => [
     visitor,
@@ -84,16 +89,18 @@ export function mountRoutes(app, { stage, store, reads, auth, visitor, player, l
     }, 'things');
   });
 
-  app.post('/api/v3/flights/launch', ...write, (req, res) => {
+  app.post('/api/v3/flights/launch', ...write, async (req, res) => {
     if (!manager) throw new ApiError(404, 'world_off');
     if (stage.mode !== 'open') throw new ApiError(403, 'founder_only');
     const body = req.body ?? {};
     const flyerId = body.flyer_id ?? body.flyerId;
     const toSite = body.to_site ?? body.toSite;
     const toPos = body.to_pos ?? body.toPos;
+    const caller = player(res);
     manager.tickFlights();
+    await manager.prepareLaunch?.({ owner: caller, flyerId });
     const flight = manager.launch({
-      owner: player(res),
+      owner: caller,
       flyerId,
       toSite,
       toPos,
@@ -152,8 +159,8 @@ export function mountRoutes(app, { stage, store, reads, auth, visitor, player, l
   });
 }
 
-export function registerMcpTools({ tool, arg, stage, reads, rate, req, player }) {
-  const manager = getFlightManager(stage);
+export function registerMcpTools({ tool, arg, stage, store = null, reads, rate, req, player }) {
+  const manager = getFlightManager(stage, { store });
   if (!manager) return;
 
   const result = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
@@ -161,11 +168,11 @@ export function registerMcpTools({ tool, arg, stage, reads, rate, req, player })
     rate('worldRead', req, player);
     return reads ? reads.run(req, () => result(fn(args)), kind) : result(fn(args));
   };
-  const write = (fn) => (args) => {
+  const write = (fn) => async (args) => {
     if (!player) throw new ApiError(401, 'auth_required');
     if (stage.mode !== 'open') throw new ApiError(403, 'founder_only');
     rate('worldWrite', req, player);
-    return result(fn(player, args));
+    return result(await fn(player, args));
   };
 
   const siteOpt = (desc) => arg(z.enum(SITES), desc, { check: z.string() });
@@ -244,8 +251,9 @@ export function registerMcpTools({ tool, arg, stage, reads, rate, req, player })
         to_site: siteOpt('Destination Mars site (jezero or korolev); defaults to current site'),
         to_pos: posArg('Destination [x, z] in metres within destination site bounds', true),
       },
-      write((owner, { flyer_id, to_site, to_pos }) => {
+      write(async (owner, { flyer_id, to_site, to_pos }) => {
         manager.tickFlights();
+        await manager.prepareLaunch?.({ owner, flyerId: flyer_id });
         return manager.launch({
           owner,
           flyerId: flyer_id,
@@ -259,20 +267,27 @@ export function registerMcpTools({ tool, arg, stage, reads, rate, req, player })
 }
 
 export function attachUpgrade(_server, { stage, store } = {}) {
-  const manager = getFlightManager(stage, store);
+  const manager = getFlightManager(stage, { store });
   if (!manager) return () => {};
   const timer = setInterval(() => {
     try { manager.tickFlights(); } catch (err) { console.error('orch4 flight tick:', err); }
   }, 1000);
   timer.unref?.();
-  activeTimers.add(timer);
+  const handle = { timer, stage };
+  activeTimers.add(handle);
   return () => {
     clearInterval(timer);
-    activeTimers.delete(timer);
+    activeTimers.delete(handle);
   };
 }
 
-export async function close() {
-  for (const timer of activeTimers) clearInterval(timer);
-  activeTimers.clear();
+export async function close(targetStage = null) {
+  for (const handle of [...activeTimers]) {
+    if (targetStage && handle.stage !== targetStage) continue;
+    clearInterval(handle.timer);
+    activeTimers.delete(handle);
+  }
+  if (targetStage) {
+    managers.delete(targetStage);
+  }
 }

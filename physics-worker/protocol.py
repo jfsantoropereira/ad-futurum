@@ -255,6 +255,12 @@ def decode_control_frame(data: bytes | bytearray | memoryview) -> ControlFrame:
         )
     count = min(MAX_ACTUATORS_PER_PACKET, raw_count)
     ctrl_vals = tuple(float(x) for x in unpacked[10 : 10 + count])
+    # NaN or Infinity would poison MuJoCo's ctrl vector (and every state after it).
+    for i, v in enumerate(ctrl_vals):
+        if not math.isfinite(v):
+            raise ValueError(f"Control frame ctrl[{i}] is not finite")
+    if not math.isfinite(client_ts_ms):
+        raise ValueError("Control frame client_ts_ms is not finite")
     return ControlFrame(
         version=version,
         seq=seq,

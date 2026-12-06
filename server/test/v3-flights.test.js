@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ADF1_FORMAT } from '../../shared/v3/contract.js';
-import { JEZERO_KOROLEV_DISTANCE_KM } from '../../shared/sim/propulsion.js';
+import { JEZERO_KOROLEV_DISTANCE_KM, planFlightTrajectory, sampleFlightAt } from '../../shared/sim/propulsion.js';
 import { makeBooks } from '../econ/books.js';
 import { makeMarketRuntime } from '../econ/market.js';
 import { startServer } from '../index.js';
 import { openStore } from '../storage.js';
 import { makeWorld } from '../world.js';
-import { makeFlightManager } from '../world-flights.js';
+import { TRANSFER_REACH_M, makeFlightManager } from '../world-flights.js';
 import { v3McpWriteNames } from '../v3/mount.js';
 import { MCP_WRITES, getFlightManager } from '../v3/orch4-flights.js';
 import { makeTestReadBudget, PASSWORD, root } from './fixture.js';
@@ -519,4 +519,313 @@ test('Orch 4 HTTP routes and MCP tools mount cleanly on ephemeral server', async
   const mcpLaunchOut = JSON.parse(mcpLaunch.result.content[0].text);
   assert.equal(mcpLaunchOut.status, 'in_flight');
   assert.equal(mcpLaunchOut.flyer_id, 'mcp-flyer-1');
+});
+
+test('sampleFlightAt north (+90 deg) velocity and inter-site displacement point along -Z', () => {
+  const localNorth = planFlightTrajectory({
+    fromSite: 'jezero',
+    fromPos: [0, 0],
+    toSite: 'jezero',
+    toPos: [0, -2000],
+    dryMassKg: 2500,
+    cargoKg: 200,
+    loxKg: 1750,
+    ch4Kg: 500,
+    thrustN: 110_000,
+    ispS: 355,
+  });
+  assert.equal(localNorth.ok, true);
+  assert.ok(Math.abs(localNorth.heading_deg - 90) < 1e-9);
+  const midLocal = sampleFlightAt(localNorth, localNorth.flight_time_s * 0.5);
+  assert.ok(Math.abs(midLocal.vel[0]) < 1e-6);
+  assert.ok(midLocal.vel[2] < 0, `expected negative vz for north (-Z) heading, got ${midLocal.vel[2]}`);
+
+  const inter = planFlightTrajectory({
+    fromSite: 'jezero',
+    fromPos: [0, 0],
+    toSite: 'korolev',
+    toPos: [0, 0],
+    dryMassKg: 2500,
+    cargoKg: 200,
+    loxKg: 8750,
+    ch4Kg: 2500,
+    thrustN: 110_000,
+    ispS: 355,
+  });
+  assert.equal(inter.ok, true);
+  assert.ok(inter.heading_deg > 0 && inter.heading_deg < 90);
+  const early = sampleFlightAt(inter, inter.flight_time_s * 0.1);
+  assert.ok(early.pos[1] < 0, `expected northeast Jezero->Korolev departure to move north (-Z), got z=${early.pos[1]}`);
+  assert.ok(early.vel[2] < 0, `expected negative vz for northeast heading, got ${early.vel[2]}`);
+});
+
+test('refuses self-transfers, out-of-reach peers, inFlight/busy/held peers, and target capacity overflow', async (t) => {
+  const { clock, store, world, alice, buggy } = await setupWorld(t);
+
+  world.land.grant(alice, 'jezero', { pos: [0, 0], side_m: 300 });
+  const nearRef = make('ref-near', alice, buggy, { pos: [5, 0], time: clock.now, battery_Wh: 0 });
+  nearRef.state.stock = { oxygen: 5000, methane: 2000, water: 1000 };
+  nearRef.state.ore = { iron_oxide: 500 };
+
+  const farRef = make('ref-far', alice, buggy, { pos: [TRANSFER_REACH_M + 40, 0], time: clock.now, battery_Wh: 0 });
+  farRef.state.stock = { oxygen: 5000, methane: 2000, water: 1000 };
+  farRef.state.ore = { iron_oxide: 500 };
+
+  const busyPeer = make('peer-busy', alice, buggy, { pos: [6, 0], time: clock.now, battery_Wh: 0 });
+  busyPeer.state.stock = { oxygen: 5000, methane: 2000, water: 1000 };
+
+  const flyer = make('flyer-hardened', alice, buggy, { pos: [0, 0], time: clock.now, battery_Wh: 0 });
+  const flyerPeer = make('flyer-peer', alice, buggy, { pos: [4, 0], time: clock.now, battery_Wh: 0 });
+  world.add([nearRef, farRef, busyPeer, flyer, flyerPeer], clock.now);
+
+  // Add a small finite-tank/hopper target design to verify capacity_exceeded enforcement
+  const smallTankDesign = addDesign(store, alice, 'starter-buggy.json', (raw) => {
+    raw.name = 'Tiny Tanker';
+    raw.parts.push(
+      { type: 'tank', radius: 0.25, height: 0.5, pos: [0, 0.9, 0], material: 'aluminum', contents: 'water' },
+      { type: 'hopper', size: [0.4, 0.4, 0.4], pos: [0.4, 0.9, 0], material: 'aluminum' },
+    );
+  });
+  const tinyTarget = make('tiny-target', alice, smallTankDesign, { pos: [3, 0], time: clock.now, battery_Wh: 0 });
+  world.add([tinyTarget], clock.now);
+
+  const flights = makeFlightManager({ stage: world, store });
+  flights.registerFlyer('flyer-hardened', makeFlyerDesign());
+  flights.registerFlyer('flyer-peer', makeFlyerDesign());
+
+  // Seed initial fuel & cargo on flyer-hardened from nearRef
+  flights.refuel({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'ref-near', lox_kg: 1750, ch4_kg: 500, nowMs: clock.now });
+  flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'ref-near', cargo: { fluids: { water: 400 }, ore: { iron_oxide: 200 } }, nowMs: clock.now });
+
+  // 1. Self-transfer refused on refuel, loadCargo, and unloadCargo (no duplication!)
+  assert.throws(
+    () => flights.refuel({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'flyer-hardened', lox_kg: 100, nowMs: clock.now }),
+    (err) => err.status === 400 && err.message === 'same_thing',
+  );
+  assert.throws(
+    () => flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'flyer-hardened', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 400 && err.message === 'same_thing',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'flyer-hardened', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 400 && err.message === 'same_thing',
+  );
+  assert.equal(flights.getFlyerSummary('flyer-hardened', clock.now).cargo.fluids.water, 400);
+
+  // 2. Peer beyond physical transfer reach refused with 409 too_far
+  assert.throws(
+    () => flights.refuel({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'ref-far', lox_kg: 100, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'too_far',
+  );
+  assert.throws(
+    () => flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'ref-far', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'too_far',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'ref-far', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'too_far',
+  );
+
+  // 3. Peer with active unfinished plan, refining/fabrication/link, or booksHold/designHold refused
+  const liveBusySnap = world.v3.getMachineSnapshot('peer-busy', clock.now);
+  liveBusySnap.thing.plan = [{
+    kind: 'wait',
+    t0: clock.now,
+    t1: clock.now + 60_000,
+    start: { ...liveBusySnap.thing.state },
+    end: { ...liveBusySnap.thing.state },
+  }];
+  assert.throws(
+    () => flights.refuel({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'peer-busy', lox_kg: 100, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'busy',
+  );
+  assert.throws(
+    () => flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'peer-busy', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'busy',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'peer-busy', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'busy',
+  );
+  liveBusySnap.thing.plan = null;
+
+  liveBusySnap.thing.booksHold = { reason: 'audit' };
+  assert.throws(
+    () => flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'peer-busy', cargo: { fluids: { water: 50 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'held',
+  );
+  liveBusySnap.thing.booksHold = null;
+
+  // 4. Unloading into a finite-capacity target that would overflow tank_m3 or hopper_m3 is refused with 409 capacity_exceeded
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'tiny-target', cargo: { fluids: { water: 400 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'capacity_exceeded',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'tiny-target', cargo: { ore: { iron_oxide: 200 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'capacity_exceeded',
+  );
+  // Flyer cargo untouched after refused unload
+  assert.equal(flights.getFlyerSummary('flyer-hardened', clock.now).cargo.fluids.water, 400);
+  assert.equal(flights.getFlyerSummary('flyer-hardened', clock.now).cargo.ore.iron_oxide, 200);
+
+  // 5. Peer in flight is refused for refuel, loadCargo, and unloadCargo
+  flights.refuel({ owner: alice, flyerId: 'flyer-peer', sourceId: 'ref-near', lox_kg: 1750, ch4_kg: 500, nowMs: clock.now });
+  flights.launch({ owner: alice, flyerId: 'flyer-peer', toSite: 'jezero', toPos: [1000, 0], nowMs: clock.now });
+  assert.throws(
+    () => flights.refuel({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'flyer-peer', lox_kg: 100, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'in_flight',
+  );
+  assert.throws(
+    () => flights.loadCargo({ owner: alice, flyerId: 'flyer-hardened', sourceId: 'flyer-peer', cargo: { fluids: { water: 10 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'in_flight',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'flyer-peer', cargo: { fluids: { water: 10 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'in_flight',
+  );
+});
+
+test('flyer-to-flyer refuel hydrates after restart and commits in one atomic transferStock transaction', async (t) => {
+  const { clock, store, world, alice, buggy } = await setupWorld(t);
+
+  world.land.grant(alice, 'jezero', { pos: [0, 0], side_m: 100 });
+  const refinery = make('ref-f2f', alice, buggy, { pos: [5, 0], time: clock.now, battery_Wh: 0 });
+  refinery.state.stock = { oxygen: 10_000, methane: 3_000 };
+  refinery.stock_mJ = { oxygen: 15_000_000_000, methane: 165_000_000_000 };
+
+  const tanker = make('flyer-tanker', alice, buggy, { pos: [0, 0], time: clock.now, battery_Wh: 0 });
+  const receiver = make('flyer-receiver', alice, buggy, { pos: [8, 0], time: clock.now, battery_Wh: 0 });
+  world.add([refinery, tanker, receiver], clock.now);
+
+  // Initial manager refuels tanker and persists flight_state to world DB
+  const mgr1 = makeFlightManager({ stage: world, store });
+  mgr1.registerFlyer('flyer-tanker', makeFlyerDesign());
+  mgr1.refuel({ owner: alice, flyerId: 'flyer-tanker', sourceId: 'ref-f2f', lox_kg: 3500, ch4_kg: 1000, nowMs: clock.now });
+
+  // Simulate post-restart manager where startup siteThings hydration did NOT preload `flyer-tanker` into memory
+  let transferStockCalls = 0;
+  let relocateCalls = 0;
+  let failNextTransfer = false;
+  const wrappedStage = {
+    ...world,
+    v3: {
+      ...world.v3,
+      siteThings: () => [], // force lazy hydration via getMachineSnapshot(sourceId)
+      transferStock(args) {
+        transferStockCalls += 1;
+        if (failNextTransfer) {
+          failNextTransfer = false;
+          throw new Error('simulated_db_503');
+        }
+        return world.v3.transferStock(args);
+      },
+      relocateMachine(args) {
+        relocateCalls += 1;
+        return world.v3.relocateMachine(args);
+      },
+    },
+  };
+
+  const mgr2 = makeFlightManager({ stage: wrappedStage, store });
+  mgr2.registerFlyer('flyer-receiver', makeFlyerDesign());
+
+  // Failed transaction must leave BOTH flyers untouched in memory (copy-then-commit)
+  failNextTransfer = true;
+  assert.throws(
+    () => mgr2.refuel({ owner: alice, flyerId: 'flyer-receiver', sourceId: 'flyer-tanker', lox_kg: 1400, ch4_kg: 400, nowMs: clock.now }),
+    /simulated_db_503/,
+  );
+  assert.equal(mgr2.getFlyerSummary('flyer-receiver', clock.now).tanks.lox_kg, 0);
+  assert.equal(mgr2.getFlyerSummary('flyer-tanker', clock.now).tanks.lox_kg, 3500);
+
+  // Successful flyer-to-flyer refuel executes in ONE single transferStock call (zero relocateMachine calls)
+  transferStockCalls = 0;
+  relocateCalls = 0;
+  const res = mgr2.refuel({
+    owner: alice,
+    flyerId: 'flyer-receiver',
+    sourceId: 'flyer-tanker',
+    lox_kg: 1400,
+    ch4_kg: 400,
+    nowMs: clock.now,
+  });
+  assert.equal(transferStockCalls, 1, 'expected exactly one atomic transferStock transaction');
+  assert.equal(relocateCalls, 0, 'flyer-to-flyer refuel must not issue separate persistFlyer calls');
+  assert.equal(res.tanks.lox_kg, 1400);
+  assert.equal(res.tanks.ch4_kg, 400);
+  assert.equal(mgr2.getFlyerSummary('flyer-tanker', clock.now).tanks.lox_kg, 2100);
+  assert.equal(mgr2.getFlyerSummary('flyer-tanker', clock.now).tanks.ch4_kg, 600);
+
+  // Verify persisted snapshots in world DB reflect exact conserved tanks on both flyers
+  const tankerSnap = world.v3.getMachineSnapshot('flyer-tanker', clock.now);
+  const receiverSnap = world.v3.getMachineSnapshot('flyer-receiver', clock.now);
+  assert.equal(tankerSnap.thing.state.v3_payload.flight_state.tanks.lox_kg, 2100);
+  assert.equal(receiverSnap.thing.state.v3_payload.flight_state.tanks.lox_kg, 1400);
+});
+
+test('arrival landing re-check diverts when pad becomes occupied mid-flight and isolates per-flight errors', async (t) => {
+  const { clock, store, world, alice, buggy } = await setupWorld(t);
+
+  world.land.grant(alice, 'jezero', { pos: [0, 0], side_m: 100 });
+  world.land.grant(alice, 'jezero', { pos: [2000, 0], side_m: 200 });
+  const refinery = make('ref-divert', alice, buggy, { pos: [5, 0], time: clock.now, battery_Wh: 0 });
+  refinery.state.stock = { oxygen: 10_000, methane: 3_000 };
+
+  const flyerA = make('flyer-divert-a', alice, buggy, { pos: [0, 0], time: clock.now, battery_Wh: 0 });
+  const flyerB = make('flyer-divert-b', alice, buggy, { pos: [-5, 0], time: clock.now, battery_Wh: 0 });
+  world.add([refinery, flyerA, flyerB], clock.now);
+
+  let failRelocateForB = false;
+  const wrappedStage = {
+    ...world,
+    v3: {
+      ...world.v3,
+      relocateMachine(args) {
+        if (failRelocateForB && args.thingId === 'flyer-divert-b' && args.inFlight === false) {
+          throw new Error('transient_503');
+        }
+        return world.v3.relocateMachine(args);
+      },
+    },
+  };
+
+  const flights = makeFlightManager({ stage: wrappedStage, store });
+  flights.registerFlyer('flyer-divert-a', makeFlyerDesign());
+  flights.registerFlyer('flyer-divert-b', makeFlyerDesign());
+
+  flights.refuel({ owner: alice, flyerId: 'flyer-divert-a', sourceId: 'ref-divert', lox_kg: 1750, ch4_kg: 500, nowMs: clock.now });
+  flights.refuel({ owner: alice, flyerId: 'flyer-divert-b', sourceId: 'ref-divert', lox_kg: 1750, ch4_kg: 500, nowMs: clock.now });
+
+  const launchA = flights.launch({ owner: alice, flyerId: 'flyer-divert-a', toSite: 'jezero', toPos: [2000, 0], nowMs: clock.now });
+  const launchB = flights.launch({ owner: alice, flyerId: 'flyer-divert-b', toSite: 'jezero', toPos: [2050, 0], nowMs: clock.now });
+
+  // While flyerA is in flight, a fixed structure occupies its exact destination pad [2000, 0]!
+  const blocker = make('pad-blocker', alice, buggy, { pos: [2000, 0], kind: 'placement', time: clock.now, battery_Wh: 0 });
+  world.add([blocker], clock.now);
+
+  // Fail flyerB landing transiently while flyerA arrives at a blocked pad
+  failRelocateForB = true;
+  clock.now = Math.max(launchA.arrives_at, launchB.arrives_at) + 100;
+  const tick1 = flights.tickFlights(clock.now);
+
+  // flyerA diverted cleanly to a nearby clear spot; flyerB remained active for retry (not stranded or lost!)
+  assert.equal(tick1.completed.length, 1);
+  assert.equal(tick1.completed[0].flyer_id, 'flyer-divert-a');
+  assert.equal(tick1.completed[0].diverted, true);
+  assert.notDeepEqual(tick1.completed[0].to_pos, [2000, 0]);
+  const distFromPad = Math.hypot(tick1.completed[0].to_pos[0] - 2000, tick1.completed[0].to_pos[1]);
+  assert.ok(distFromPad >= 4.9 && distFromPad <= 20.1, `expected nearby diversion within 5-20 m, got ${distFromPad} m`);
+  assert.equal(tick1.active_count, 1);
+  assert.equal(tick1.errors?.length, 1);
+  assert.equal(tick1.errors[0].flyer_id, 'flyer-divert-b');
+
+  // Once transient error clears, flyerB lands cleanly on the next tick!
+  failRelocateForB = false;
+  clock.now += 1000;
+  const tick2 = flights.tickFlights(clock.now);
+  assert.equal(tick2.completed.length, 1);
+  assert.equal(tick2.completed[0].flyer_id, 'flyer-divert-b');
+  assert.equal(tick2.active_count, 0);
+  assert.deepEqual(world.v3.getMachineSnapshot('flyer-divert-b', clock.now).state.pos, [2050, 0]);
 });

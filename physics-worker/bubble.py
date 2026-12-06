@@ -37,6 +37,11 @@ from protocol import (
 )
 
 
+# Manual-drive keys accepted from JSON control (same allowlist as Node's sanitizeControlJson).
+# `scoop_curl` is an alias of `scoop_pitch`; `dig` and `brake` are on/off (> 0.5 means on).
+MANUAL_COMMAND_KEYS = ("throttle", "steer", "arm_pitch", "scoop_pitch", "scoop_curl", "dig", "brake")
+
+
 def pace_deadline(deadline_s: float) -> None:
     """Sleep accurately until `deadline_s` (perf_counter seconds).
 
@@ -273,6 +278,7 @@ class PhysicsBubble:
                     "ext_deadline_sim_ms": float(m.ext_deadline_sim_ms),
                     "ext_emergency_stop": bool(m.ext_emergency_stop),
                     "manual_cmd": dict(m.manual_cmd),
+                    "last_power_w": float(m.last_power_w),
                 }
                 for m in self.machines
             ],
@@ -307,6 +313,8 @@ class PhysicsBubble:
             m.ext_deadline_sim_ms = float(ms.get("ext_deadline_sim_ms", -1.0))
             m.ext_emergency_stop = bool(ms.get("ext_emergency_stop", False))
             m.manual_cmd = dict(ms.get("manual_cmd", {}))
+            # Feeds the low-battery effort scale, so replays must start from the same value.
+            m.last_power_w = float(ms.get("last_power_w", 0.0))
         mujoco.mj_forward(self.model, self.data)
         self.ckpt_tick_start = self.tick
         self.ckpt_t_start_ms = self.t_world_ms
@@ -345,9 +353,19 @@ class PhysicsBubble:
                 {"tick": self.tick, "op": "waypoint", "machine_id": machine_id, "target_adf": m.waypoint_adf, "dig": m.stock_dig}
             )
 
-    def set_manual_command(self, machine_id: str, cmd: dict[str, float], *, _record: bool = True) -> None:
+    def set_manual_command(self, machine_id: str, cmd: dict[str, Any], *, _record: bool = True) -> None:
         m = self.machines_by_id[machine_id]
-        m.manual_cmd = {k: float(v) for k, v in cmd.items() if isinstance(v, (int, float))}
+        clean: dict[str, float] = {}
+        for k in MANUAL_COMMAND_KEYS:
+            v = cmd.get(k)
+            if isinstance(v, bool):
+                v = 1.0 if v else 0.0
+            if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                clean[k] = float(v)
+        if "scoop_curl" in clean:
+            clean.setdefault("scoop_pitch", clean["scoop_curl"])
+            del clean["scoop_curl"]
+        m.manual_cmd = clean
         if _record:
             self._window_control_log.append(
                 {"tick": self.tick, "op": "manual", "machine_id": machine_id, "cmd": dict(m.manual_cmd)}
@@ -505,11 +523,13 @@ class PhysicsBubble:
         throttle = max(-1.0, min(1.0, float(m.manual_cmd.get("throttle", 0.0))))
         steer = max(-1.0, min(1.0, float(m.manual_cmd.get("steer", 0.0))))
         arm_pitch = float(m.manual_cmd.get("arm_pitch", -0.30))
-        scoop_pitch = float(m.manual_cmd.get("scoop_pitch", -0.30))
+        scoop_pitch = float(m.manual_cmd.get("scoop_pitch", m.manual_cmd.get("scoop_curl", -0.30)))
         dig_active = bool(m.manual_cmd.get("dig", 0.0) > 0.5)
+        braking = bool(m.manual_cmd.get("brake", 0.0) > 0.5)
 
-        v_lin = throttle * 2.5
-        omega = steer * 1.4
+        # Brake holds the wheels at zero speed; the arm keeps following its command.
+        v_lin = 0.0 if braking else throttle * 2.5
+        omega = 0.0 if braking else steer * 1.4
         r = max(0.1, m.spec.wheel_radius_m)
         half_track = 0.5 * m.spec.track_width_m
         w_left = (v_lin - omega * half_track) / r
@@ -599,7 +619,8 @@ class PhysicsBubble:
         bmin = [round(scoop_adf[0] - half_w, 3), round(y_bot, 3), round(scoop_adf[2] - half_w, 3)]
         bmax = [round(scoop_adf[0] + half_w, 3), round(y_top, 3), round(scoop_adf[2] + half_w, 3)]
 
-        edit = {"op": "dig", "spec": {"shape": "box", "min": bmin, "max": bmax}}
+        # machine_id names the actor whose land rights the server checks the bite against.
+        edit = {"op": "dig", "spec": {"shape": "box", "min": bmin, "max": bmax}, "machine_id": m.spec.machine_id}
         if self.terrain.carve_box_adf(bmin, bmax):
             self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
             self.terrain_patch_hash = self.terrain.compute_hash()
@@ -644,6 +665,18 @@ class PhysicsBubble:
             )
             m.lidar_last_sim_ms = self.sim_time_ms
 
+    def _battery_effort_scale(self, m: MachineRuntimeState) -> float:
+        """Fraction of full effort the remaining battery can pay for this substep (1.0 when ample).
+
+        Uses the previous substep's actual draw as the estimate, so the last partial substep
+        spends what is left instead of decaying towards zero without ever emptying.
+        """
+        last_j = m.last_power_w * self.dt_s
+        battery_j = m.battery_mj / 1000.0
+        if last_j <= 0.0 or battery_j >= last_j:
+            return 1.0
+        return max(0.0, battery_j / last_j)
+
     def step_substep(self) -> None:
         """Advance physics by exactly one 250 Hz substep (dt = 0.004 s) with exact energy accounting."""
         v_prev = self._read_actuator_velocities()
@@ -653,10 +686,24 @@ class PhysicsBubble:
         # 1. Resolve controls and clamp actuator force/power limits BEFORE mj_step (H2)
         for m in self.machines:
             targets, dig_active = self._resolve_machine_controls(m)
+            if m.battery_mj <= 0.0:
+                # Browned out: no electrical energy to spend, so every actuator goes limp
+                # (zero force range, zero ctrl). Passive joint damping and friction stop the
+                # machine; the motors draw nothing until the server recharges it.
+                dig_flags.append(False)
+                for act in m.spec.actuators:
+                    ai = act.index
+                    limits[ai] = 0.0
+                    self.model.actuator_forcerange[ai, 0] = 0.0
+                    self.model.actuator_forcerange[ai, 1] = 0.0
+                    self.data.ctrl[ai] = 0.0
+                continue
             dig_flags.append(dig_active)
+            # Near empty: scale effort down so this substep cannot draw (much) more than is left.
+            scale = self._battery_effort_scale(m)
             for idx, act in enumerate(m.spec.actuators):
                 ai = act.index
-                lim = actuator_effort_limit(v_prev[ai], act.power_w, act.max_effort)
+                lim = actuator_effort_limit(v_prev[ai], act.power_w, act.max_effort) * scale
                 limits[ai] = lim
                 self.model.actuator_forcerange[ai, 0] = -lim
                 self.model.actuator_forcerange[ai, 1] = lim
@@ -699,13 +746,25 @@ class PhysicsBubble:
                 step_elec_j += elec_j
                 step_waste_j += waste_j
 
+            # Energy conservation: a substep can never draw more than the battery holds. The
+            # effort scaling above keeps the overshoot small; this clamp makes it exact, so the
+            # elec_draw_mJ reported at checkpoints never exceeds the battery it came from.
+            battery_j = m.battery_mj / 1000.0
+            emptied = False
+            if step_elec_j >= battery_j:
+                if step_elec_j > 0.0:
+                    step_waste_j *= battery_j / step_elec_j
+                step_elec_j = battery_j
+                emptied = True
+
             m.cum_elec_j += step_elec_j
             m.cum_waste_heat_j += step_waste_j
             m.last_power_w = step_elec_j / self.dt_s
-            m.battery_mj = max(0.0, m.battery_mj - step_elec_j * 1000.0)
+            m.battery_mj = 0.0 if emptied else max(0.0, m.battery_mj - step_elec_j * 1000.0)
             if m.battery_mj <= 0.0:
                 m.battery_mj = 0.0
                 m.status = "browned_out"
+                dig_active = False
 
             self._check_voxel_excavation(m, dig_active)
 
