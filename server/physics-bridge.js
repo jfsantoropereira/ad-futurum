@@ -179,6 +179,12 @@ export function createPhysicsBridge({
   const settleRetryTimers = new Map();
   // machine_id -> wall time it was detached for launch (its final receipt may settle in flight)
   const detachedAt = new Map();
+  // machine_id -> generation, bumped whenever its control sessions are ended (launch, landing),
+  // so a wake or control attach that was waiting on the worker across that boundary is dropped.
+  const machineGenerations = new Map();
+  const generationOf = (machineId) => machineGenerations.get(machineId) ?? 0;
+  const bumpGeneration = (machineId) => machineGenerations.set(machineId, generationOf(machineId) + 1);
+  const detachedError = () => Object.assign(new Error('detached'), { status: 409, code: 'detached' });
 
   let closed = false;
   let sweepTimer = null;
@@ -605,7 +611,10 @@ export function createPhysicsBridge({
     const soilBase = new Map();
     for (const m of machineSpecs) {
       const kept = restored ? existing?.soil_base?.get(m.id) : undefined;
-      soilBase.set(m.id, kept ?? (restored ? 0 : (m.committed_soil_kg ?? 0)));
+      // Only a machine the snapshot already holds carries its count in the worker; one added
+      // on this open starts at zero there and keeps the world's committed soil as its base.
+      const inSnapshot = restored && Boolean(existing?.machines?.includes(m.id));
+      soilBase.set(m.id, kept ?? (inSnapshot ? 0 : (m.committed_soil_kg ?? 0)));
     }
     const entry = {
       bubble_id: bid,
@@ -671,6 +680,7 @@ export function createPhysicsBridge({
    * machine is now. Used when a flyer leaves (launch) and lands at another site.
    */
   function closeControlHandles(machineId, reason = 'machine_detached') {
+    bumpGeneration(machineId);
     const set = activeCtrlHandles.get(machineId);
     if (!set) return 0;
     let closedCount = 0;
@@ -685,6 +695,7 @@ export function createPhysicsBridge({
   }
 
   async function detachMachine(machineId) {
+    bumpGeneration(machineId);
     // Control sockets go first, even with no bubble bound: none may survive a launch.
     const handlesClosed = closeControlHandles(machineId, 'machine_detached');
     const bid = machineToBubble.get(machineId);
@@ -717,16 +728,54 @@ export function createPhysicsBridge({
 
   function wakeMachine(machineId, opts = {}) {
     // Overlapping wakes for one machine share one open, so it never lands in two bubbles.
+    // A wake started before a launch or landing is not shared with one started after it.
+    const gen = generationOf(machineId);
     const inFlight = pendingWakes.get(machineId);
-    if (inFlight) return inFlight;
-    const p = doWakeMachine(machineId, opts).finally(() => {
+    if (inFlight && inFlight.gen === gen) return inFlight;
+    const p = doWakeMachine(machineId, opts, gen).finally(() => {
       if (pendingWakes.get(machineId) === p) pendingWakes.delete(machineId);
     });
+    p.gen = gen;
     pendingWakes.set(machineId, p);
     return p;
   }
 
-  async function doWakeMachine(machineId, opts) {
+  /**
+   * A bubble opened for `machineId` after the machine was detached (launched or landed while
+   * bubble_open was in flight): take the machine back out so it is not bound at the old site,
+   * and hibernate the bubble to be rebuilt from the world. Receipts that still name the machine
+   * are refused as strangers, so nothing it did there settles.
+   */
+  async function dropStaleWake(machineId, bubble) {
+    if (!bubble) return;
+    if (machineToBubble.get(machineId) === bubble.bubble_id) machineToBubble.delete(machineId);
+    if (!bubble.machines.includes(machineId)) return;
+    bubble.machines = bubble.machines.filter((id) => id !== machineId);
+    bubble.machine_specs = bubble.machine_specs.filter((m) => m.id !== machineId);
+    bubble.machine_states.delete(machineId);
+    bubble.soil_base?.delete(machineId);
+    bubble.resync = true;
+    bubble.snapshot = null;
+    try {
+      if (bubble.status === 'active') await hibernateBubble(bubble.bubble_id);
+    } finally {
+      if (bubble.machines.length === 0 && bubbles.get(bubble.bubble_id) === bubble) {
+        bubbles.delete(bubble.bubble_id);
+        lastCheckpoints.delete(bubble.bubble_id);
+      }
+    }
+  }
+
+  async function doWakeMachine(machineId, opts, gen = generationOf(machineId)) {
+    const opened = await openForWake(machineId, opts);
+    if (generationOf(machineId) !== gen) {
+      await dropStaleWake(machineId, opened).catch(() => {});
+      throw detachedError();
+    }
+    return opened;
+  }
+
+  async function openForWake(machineId, opts) {
     const existingBid = machineToBubble.get(machineId);
     if (existingBid) {
       const b = bubbles.get(existingBid);
@@ -843,8 +892,11 @@ export function createPhysicsBridge({
     for (const m of msg.machines) {
       if (detachedAt.has(m.id)) launchedAt.set(m.id, Math.max(detachedAt.get(m.id), msg.t_end_ms));
     }
+    // A diverged bubble's receipts (its hibernation's final one too) settle energy alone: the
+    // worker still counts soil from a dig the world refused.
     const item = {
-      msg, bubble, launchedAt, settledIds: new Set(), voxelsSettled: false, results: new Map(), voxels: null, energyOnly: false,
+      msg, bubble, launchedAt, settledIds: new Set(), voxelsSettled: false, results: new Map(), voxels: null,
+      energyOnly: Boolean(bubble.diverged),
     };
     if (queue?.length) {
       if (queue.length >= MAX_PENDING_SETTLES) {
@@ -904,6 +956,7 @@ export function createPhysicsBridge({
     lastCheckpoints.delete(msg.bubble_id);
     pendingSettles.delete(msg.bubble_id);
     bubble.resync = true;
+    bubble.diverged = true;
     if (bubble.status === 'active') hibernateBubble(msg.bubble_id).catch(() => {});
     return { ok: false, error: 'settle_failed', message };
   }
@@ -916,6 +969,8 @@ export function createPhysicsBridge({
    */
   function settleReceipt(item) {
     const { msg, bubble } = item;
+    // Receipts queued before the bubble diverged settle energy alone as well.
+    if (bubble.diverged) item.energyOnly = true;
     const ms = Math.max(0, msg.t_end_ms - msg.t_start_ms);
     const rawEdits = Array.isArray(msg.voxel_edits) ? msg.voxel_edits : [];
     const entries = msg.machines.map((m) => {
@@ -981,6 +1036,7 @@ export function createPhysicsBridge({
         events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'pose_refused', message: code });
         item.energyOnly = true;
         bubble.resync = true;
+        bubble.diverged = true;
         const res = settleReceipt(item);
         if ((res.ok || res.retry) && bubble.status === 'active') hibernateBubble(msg.bubble_id).catch(() => {});
         return res.ok ? { ...res, energy_only: true, refused: code } : res;
@@ -1148,7 +1204,23 @@ export function createPhysicsBridge({
    * close its own client socket); it does not run when the caller closes the handle.
    */
   async function attachControlClient(machineId, onObsBytes, { onClose = null } = {}) {
-    const bubble = await wakeMachine(machineId);
+    // A launch or landing while this attach waits ends it: no session may bind the old site.
+    const gen = generationOf(machineId);
+    const stale = () => generationOf(machineId) !== gen;
+    const refuseStale = () => {
+      if (typeof onClose === 'function') {
+        try { onClose('detached', { code: 4409 }); } catch { /* caller error isolated */ }
+      }
+      return detachedError();
+    };
+    let bubble;
+    try {
+      bubble = await wakeMachine(machineId);
+    } catch (err) {
+      if (stale()) throw refuseStale();
+      throw err;
+    }
+    if (stale()) throw refuseStale();
     bubble.last_activity_ms = now();
     const worker = workers.get(bubble.worker_id);
     if (!worker) throw new Error(`worker ${bubble.worker_id} unavailable`);
@@ -1225,8 +1297,14 @@ export function createPhysicsBridge({
       }).catch((err) => {
         // Keep one error listener so a late socket error cannot crash the process.
         ws.on('error', () => {});
+        if (stale()) throw refuseStale();
         throw err;
       });
+      if (stale()) {
+        ws.on('error', () => {});
+        try { ws.terminate(); } catch { /* ignore */ }
+        throw refuseStale();
+      }
       // Persistent listeners: a worker that drops or errors tears the handle down once,
       // and an 'error' without a listener would otherwise throw from the EventEmitter.
       ws.on('error', () => finish('worker_error', false));

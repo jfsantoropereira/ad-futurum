@@ -219,8 +219,12 @@ export function makeEconWrites({ econ, stage, sites = SITES }) {
         if (econ.market.marketPromise(kind, asset, time)) {
           reject(409, 'asset_promised', { field: kind, reason: `this ${kind} is already promised to an active market posting` });
         }
-        if (kind === 'plot') plotBundle(econ, stage, site, from, asset, time, true);
-        else checkPlotPromise(econ.market, from, site, stage.marketThing(asset, time), time);
+        const items = kind === 'plot' ? plotBundle(econ, stage, site, from, asset, time, true) : [stage.marketThing(asset, time)];
+        // A gift in flight would bind the flyer to a deal it took off without.
+        if (items.some((item) => item?.thing?.inFlight)) {
+          reject(409, 'in_flight', { field: kind, reason: `this ${kind} is in flight` });
+        }
+        if (kind === 'thing') checkPlotPromise(econ.market, from, site, items[0], time);
         stage.chargePlanning(from, site, time);
         const offers = econ.outgoingGifts(from, time);
         if (offers.some(({ kind: type, asset_id }) => type === kind && asset_id === asset)) {

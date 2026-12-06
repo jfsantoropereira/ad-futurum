@@ -109,8 +109,8 @@ export function makeBookStore(db, sql) {
       sql(`INSERT INTO econ_book_checks VALUES (?, ?, ?)
         ON CONFLICT(site) DO UPDATE SET time = excluded.time, result = excluded.result`).run(site, time, JSON.stringify(result));
     },
-    /** The meter's running totals across every sol, by thing, owner and kind: [{ thing_id, owner_id, kind, mJ, rows }]. */
-    meterTotals: () => sql(`SELECT thing_id, owner_id, kind, sum(mJ) AS mJ, count(*) AS rows FROM econ_meter
+    /** The meter's running totals across every sol, by thing, owner and kind: [{ thing_id, owner_id, kind, mJ, ms, rows }]. */
+    meterTotals: () => sql(`SELECT thing_id, owner_id, kind, sum(mJ) AS mJ, sum(ms) AS ms, count(*) AS rows FROM econ_meter
       WHERE site = ? GROUP BY thing_id, owner_id, kind`).all(site),
     /** Bank energy that changed hands with a ledger entry after `after` and by `time`. */
     bankMoves: (after, time) => sql(`SELECT l.seq, l.from_id, l.to_id, coalesce(g.bank_mJ, b.mJ) AS bank_mJ,

@@ -1095,3 +1095,148 @@ test('CadWorkerPool caps its queue with 503 cad_busy and times queued jobs from 
   assert.equal(pool.stats().queued, 0);
   assert.equal(slot.currentJob !== null, true);
 });
+
+// ---- Council round 3 regressions -----------------------------------------------
+
+test('a refused dig never credits soil: the diverged final_checkpoint settles energy alone, and the rebuild starts from the world', async (t) => {
+  // The world's committed soil, as the stage's snapshot reports it.
+  let committedSoil = 0;
+  const { stage, ledger } = makeMockStage({
+    settle(args, out) {
+      if (args.voxelEdits.some((e) => e.op === 'dig')) throw Object.assign(new Error('forbidden'), { status: 403 });
+      out.push(args);
+      for (const e of args.entries) if (e.payload && Number.isFinite(e.payload.soil_kg)) committedSoil = e.payload.soil_kg;
+      return {
+        results: args.entries.map((e) => ({ thingId: e.thingId, thing: { site: 'jezero' }, spent_mJ: e.mJ, battery_mJ: 1_000_000_000 - e.mJ })),
+        voxels: [],
+      };
+    },
+  });
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => {
+    const snap = baseSnap(id);
+    return { ...snap, state: { ...snap.state, v3_payload: { soil_kg: committedSoil } } };
+  };
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-dig', 'x86_64');
+  const rpc = mock.adapter.rpc;
+  let finalCheckpoint = null;
+  mock.adapter.rpc = (msg) => {
+    const reply = rpc(msg);
+    if (msg.type === 'bubble_hibernate' && finalCheckpoint) {
+      const ckpt = finalCheckpoint;
+      finalCheckpoint = null;
+      return { ...reply, final_checkpoint: ckpt };
+    }
+    return reply;
+  };
+  bridge.registerWorker({ worker_id: 'w-dig', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+  const withSoil = (ck, kg) => ({ ...ck, machines: ck.machines.map((m) => ({ ...m, payload: { soil_kg: kg } })) });
+
+  const b = await bridge.wakeMachine('m-dig');
+  assert.equal(bridge.handleCheckpoint(receipt(b.bubble_id, 0, ['m-dig'])).ok, true);
+
+  // The worker digs where the world forbids it and counts 2.5 kg; its hibernation then reports
+  // the same cumulative 2.5 kg with no voxel edit, which the world would otherwise accept.
+  finalCheckpoint = withSoil(receipt(b.bubble_id, 2, ['m-dig']), 2.5);
+  const dig = withSoil(receipt(b.bubble_id, 1, ['m-dig'], {
+    voxel_edits: [{ op: 'dig', spec: { shape: 'box', min: [0, 0, 0], max: [0.5, 0.2, 0.5] }, machine_id: 'm-dig' }],
+  }), 2.5);
+  const refusedDig = bridge.handleCheckpoint(dig);
+  assert.equal(refusedDig.ok, true);
+  assert.equal(refusedDig.energy_only, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(bridge.getBubbleForMachine('m-dig').status, 'hibernated');
+  assert.equal(finalCheckpoint, null, 'the hibernation carried a final_checkpoint');
+
+  // The final receipt was charged (its energy), but without pose or payload.
+  const final = ledger.at(-1);
+  assert.equal(final.entries[0].mJ, 3000);
+  assert.equal(final.entries[0].pos, undefined);
+  assert.ok(!('payload' in final.entries[0]), 'a diverged final_checkpoint must not commit soil');
+  assert.equal(committedSoil, 0);
+
+  // Rebuilt from the world: the worker starts from zero and the base is the committed 0 kg.
+  const rebuilt = await bridge.wakeMachine('m-dig');
+  const open = mock.rpcs.filter((m) => m.type === 'bubble_open').at(-1);
+  assert.equal(open.snapshot, undefined);
+  assert.equal(open.machines[0].committed_soil_kg, 0);
+  assert.equal(rebuilt.diverged, undefined);
+  assert.equal(bridge.handleCheckpoint(withSoil(receipt(rebuilt.bubble_id, 3, ['m-dig']), 0.4)).ok, true);
+  assert.equal(ledger.at(-1).entries[0].payload.soil_kg, 0.4);
+  assert.equal(committedSoil, 0.4);
+});
+
+test('a wake or control attach waiting on bubble_open across a launch and landing binds nothing at the origin', async (t) => {
+  const { stage } = makeMockStage();
+  let site = 'jezero';
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => ({ ...baseSnap(id), siteId: site, state: { pos: site === 'jezero' ? [1, 2] : [40, -30], heading: 0 } });
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-gate', 'x86_64');
+  const rpc = mock.adapter.rpc;
+  let release = null;
+  mock.adapter.rpc = (msg) => {
+    if (msg.type === 'bubble_open' && msg.site === 'jezero') {
+      return new Promise((resolve) => { release = () => resolve(rpc(msg)); });
+    }
+    return rpc(msg);
+  };
+  bridge.registerWorker({ worker_id: 'w-gate', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  const closes = [];
+  const attach = bridge.attachControlClient('m-fly', () => {}, { onClose: (reason, info) => closes.push({ reason, ...info }) });
+  const wake = bridge.wakeMachine('m-fly');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(release, 'bubble_open is waiting on the worker');
+
+  // Launch (detach) and landing teardown both run while the origin bubble_open is in flight.
+  await bridge.detachMachine('m-fly');
+  site = 'korolev';
+  bridge.closeControlHandles('m-fly', 'flyer_landed');
+  release();
+
+  await assert.rejects(attach, (err) => err.status === 409 && err.message === 'detached');
+  await assert.rejects(wake, (err) => err.status === 409 && err.message === 'detached');
+  assert.deepEqual(closes, [{ reason: 'detached', code: 4409 }]);
+  assert.equal(bridge.activeControlHandles('m-fly'), 0);
+  assert.equal(mock.receivedFrames.length, 0);
+  assert.equal(bridge.getBubbleForMachine('m-fly'), null, 'no origin bubble may stay bound');
+  assert.deepEqual(bridge.status().bubbles.filter((s) => s.machines.some((m) => m.id === 'm-fly')), []);
+  assert.ok(mock.rpcs.some((m) => m.type === 'bubble_hibernate'), 'the stale origin bubble was shut down');
+
+  // At the destination the flyer wakes and controls cleanly.
+  const h = await bridge.attachControlClient('m-fly', () => {});
+  assert.equal(bridge.getBubbleForMachine('m-fly').site, 'korolev');
+  assert.equal(bridge.activeControlHandles('m-fly'), 1);
+  h.sendControlFrame(encodeControlFrame({ seq: 1, robot_slot: 0, ttl_ms: 100, ctrl: [0.1, 0.2] }));
+  assert.equal(mock.receivedFrames.length, 1);
+  h.close();
+});
+
+test('a machine added to a bubble restored from its snapshot keeps its committed soil base', async (t) => {
+  const { stage, ledger } = makeMockStage();
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => {
+    const snap = baseSnap(id);
+    return { ...snap, state: { ...snap.state, v3_payload: { soil_kg: 7 } } };
+  };
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-add', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-add', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  await bridge.openBubble({ bubbleId: 'bs', site: 'jezero', machines: ['m-a'] });
+  await bridge.hibernateBubble('bs');
+  const reopened = await bridge.openBubble({ bubbleId: 'bs', site: 'jezero', machines: ['m-a', 'm-b'] });
+  assert.ok(mock.rpcs.filter((m) => m.type === 'bubble_open').at(-1).snapshot, 'expected a snapshot restore');
+  // m-a's count is in the snapshot on top of its original 7 kg base; m-b is new to the worker.
+  assert.equal(reopened.soil_base.get('m-a'), 7);
+  assert.equal(reopened.soil_base.get('m-b'), 7);
+  const ck = receipt('bs', 0, ['m-a', 'm-b']);
+  ck.machines[1].payload = { soil_kg: 1 };
+  assert.equal(bridge.handleCheckpoint(ck).ok, true);
+  assert.equal(ledger.at(-1).entries[1].payload.soil_kg, 8);
+});

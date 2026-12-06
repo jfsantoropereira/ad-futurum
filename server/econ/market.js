@@ -406,6 +406,9 @@ export function makeMarket({ econ, stage }) {
         site = owns(owner, type, key);
         if (requested !== undefined && requested !== site) refuse(409, 'wrong_site');
         const assets = transferable({ id: 0, site, asset_kind: type, asset_id: key }, owner, time);
+        // An airborne flyer is checked for deals when it takes off: one made mid-flight would
+        // hold it where it cannot land.
+        if (assets.some((item) => item?.thing?.inFlight)) refuse(409, 'in_flight');
         if ((kind === 'loan' || kind === 'rent') && type === 'thing') checkPlotPromise(store, owner, site, assets[0], time);
         if (kind === 'sell') {
           if (type === 'thing' && assets[0].thing.kind !== 'machine') refuse(409, 'sell_with_plot');

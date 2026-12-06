@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeBooks } from '../econ/books.js';
-import { makeMarketRuntime } from '../econ/market.js';
+import { marsTime, SOL_MS } from '../../shared/marstime.js';
+import { makeMarket, makeMarketRuntime } from '../econ/market.js';
+import { makeEconWrites } from '../econ/writes.js';
 import { openStore } from '../storage.js';
 import { makeWorld } from '../world.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
@@ -540,4 +542,99 @@ test('getTerrainPatch returns placed voxels between its height samples as solid 
   for (const box of patch.voxel_boxes) assert.deepEqual(Object.keys(box), ['pos', 'size']);
   // Outside the patch they are not colliders.
   assert.deepEqual(world.v3.getTerrainPatch('jezero', 40, 40, 2, 5).voxel_boxes, []);
+});
+
+// ---- Council round 3 regressions -----------------------------------------------
+
+test('an airborne flyer cannot be posted for sale or gifted, and a deal made mid-flight cannot strand it', async (t) => {
+  const promisedNow = new Set();
+  const c = await setupV3(t, () => ({ promised: (id) => promisedNow.has(id) }));
+  const { world, alice, bob, clock, store } = c;
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 100 });
+  world.add([
+    make('fly-a', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 }),
+    make('fly-b', alice, c.buggy, { pos: [20, 10], time: clock.now, battery_Wh: 500 }),
+  ], clock.now);
+  clock.now += 1000;
+
+  // (a) Airborne (launch marks it in flight where it took off): no sell posting, no gift.
+  world.v3.relocateMachine({ thingId: 'fly-a', inFlight: true });
+  assert.equal(world.marketThing('fly-a').thing.inFlight, true);
+  const market = makeMarket({ econ: store.econ, stage: world });
+  const gifts = makeEconWrites({ econ: store.econ, stage: world });
+  const sale = () => market.write.post(alice, { kind: 'sell', thing: 'fly-a', price_J: 1_000_000, expires: clock.now + Math.ceil(SOL_MS) });
+  const gift = () => gifts.give(alice, { to: bob.id, thing: 'fly-a' });
+  assert.throws(sale, refused(409, 'in_flight'));
+  assert.throws(gift, refused(409, 'in_flight'));
+  assert.equal(store.econ.outgoingGifts(alice.id, clock.now).length, 0);
+
+  // (b) A promise that appears while it is airborne does not keep it from landing at Korolev.
+  world.v3.relocateMachine({ thingId: 'fly-b', inFlight: true });
+  clock.now += 1000;
+  promisedNow.add('fly-b');
+  assert.deepEqual(world.v3.isEncumbered('fly-b'), { encumbered: true, reason: 'promised' });
+  const landed = world.v3.relocateMachine({ thingId: 'fly-b', toSite: 'korolev', pos: [20, 20], inFlight: false });
+  assert.equal(landed.thing.inFlight, undefined);
+  const snap = world.v3.getMachineSnapshot('fly-b');
+  assert.equal(snap.siteId, 'korolev');
+  assert.equal(snap.thing.inFlight, false);
+  // On the ground, the promise holds it again.
+  assert.throws(() => world.v3.relocateMachine({ thingId: 'fly-b', toSite: 'jezero', pos: [12, 12] }), refused(409, 'promised'));
+
+  // Landed, fly-a can be gifted.
+  world.v3.relocateMachine({ thingId: 'fly-a', pos: [11, 10], inFlight: false });
+  assert.equal(world.marketThing('fly-a').thing.inFlight, undefined);
+  const offered = gift();
+  assert.equal(offered.asset_id ?? offered.thing ?? 'fly-a', 'fly-a');
+  clock.now += 1000;
+  clean(c.books);
+});
+
+test('same-sol repeat visits count every departure, so the second round trip is span-checked at the far site', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock, store } = c;
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 100 });
+  world.add([make('hopper', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  const sol0 = marsTime(clock.now).sol;
+  clean(c.books);
+
+  const roundTrip = (draw_mJ, extra = () => {}) => {
+    clock.now += 1000;
+    world.v3.relocateMachine({ thingId: 'hopper', toSite: 'korolev', pos: [20, 20] });
+    clock.now += 1000;
+    world.v3.settleMachineDraw({ thingId: 'hopper', mJ: draw_mJ, ms: 1000, tStartMs: clock.now - 1000, tEndMs: clock.now });
+    extra();
+    clock.now += 1000;
+    world.v3.relocateMachine({ thingId: 'hopper', toSite: 'jezero', pos: [12, 12] });
+    clock.now += 1000;
+  };
+  const relocations = (site, kind) => store.econ.journal(site).meterTotals()
+    .find((row) => row.thing_id === 'hopper' && row.kind === kind);
+
+  // First round trip, then Korolev is marked (clean) between the two trips.
+  roundTrip(10_000_000);
+  const first = clean(c.books);
+  assert.ok(first.sites.korolev.report.sites.korolev.spans_checked >= 1);
+  assert.equal(relocations('korolev', 'relocate_out').ms, 1);
+
+  // Second round trip in the same sol: the merged meter row counts two departures.
+  roundTrip(20_000_000);
+  assert.equal(marsTime(clock.now).sol, sol0, 'both trips must fall in one sol');
+  const out = relocations('korolev', 'relocate_out');
+  assert.equal(out.rows, 1);
+  assert.equal(out.ms, 2);
+  assert.equal(relocations('jezero', 'relocate_in').ms, 2);
+  const second = clean(c.books);
+  assert.equal(second.sites.korolev.report.sites.korolev.spans_checked, first.sites.korolev.report.sites.korolev.spans_checked,
+    'the second departure is span-checked at Korolev, as the first was');
+
+  // A third trip in the same sol with an unmetered battery change at Korolev is caught there.
+  roundTrip(5_000_000, () => {
+    store.econ.meter([{ site: 'korolev', owner_id: alice.id, thing_id: 'hopper', sol: marsTime(clock.now).sol, kind: 'actuate', mJ: 3_000_000, ms: 1000 }]);
+  });
+  assert.equal(marsTime(clock.now).sol, sol0);
+  const caught = c.books.check();
+  assert.ok(caught.violations.some((v) => v.check === 'battery' && v.site === 'korolev' && v.thing_id === 'hopper'),
+    JSON.stringify(caught.violations));
 });

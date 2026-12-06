@@ -119,14 +119,16 @@ const bankFlow = (kind, mJ) => kind === 'stored' || kind === 'deposit' || kind =
  * for the report, and the settled charging by thing for the recharge log.
  */
 function runningTotals({ econ, world, time, sites }) {
-  // Relocations are counted by meter row, not by energy: a flat battery still leaves and arrives.
+  // Relocations are counted by move, not by energy: a flat battery still leaves and arrives. Each
+  // move's row carries 1 ms and a sol's moves merge into one row, so the count is its ms (rows for
+  // older rows written before that).
   const thing = new Map(), bank = new Map(), kinds = new Map(), charged = new Map(), relocatedIn = new Map(), relocatedOut = new Map();
   const at = (map, id, fields) => {
     let group = map.get(id);
     if (!group) map.set(id, group = { ...fields, mJ: 0, rows: 0 });
     return group;
   };
-  const take = (site, { thing_id, owner_id, kind, mJ, rows }, settled) => {
+  const take = (site, { thing_id, owner_id, kind, mJ, ms, rows }, settled) => {
     const total = at(kinds, key(site, kind), {});
     total.mJ += mJ;
     total.rows += rows;
@@ -147,8 +149,9 @@ function runningTotals({ econ, world, time, sites }) {
       group[kind === 'charge_in' ? 'in' : 'loss'] += mJ;
       group.rows += rows;
     }
-    if (kind === 'relocate_in') add(relocatedIn, key(site, thing_id), rows);
-    if (kind === 'relocate_out') add(relocatedOut, key(site, thing_id), rows);
+    const moves = Math.max(ms ?? 0, rows ?? 0);
+    if (kind === 'relocate_in') add(relocatedIn, key(site, thing_id), moves);
+    if (kind === 'relocate_out') add(relocatedOut, key(site, thing_id), moves);
   };
   for (const site of sites) {
     for (const row of econ.journal(site).meterTotals()) take(site, row, true);

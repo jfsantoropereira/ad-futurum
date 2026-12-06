@@ -3332,6 +3332,8 @@ export async function makeWorld(store, providers, {
     }
     // What a command or program_set replaced is the owner's business, as the program is.
     if (thing.replaced && owner?.id === thing.owner.id) data.replaced = thing.replaced;
+    // Airborne: the market and gifts refuse it, so a deal cannot strand it mid-flight.
+    if (thing.inFlight) data.inFlight = true;
     return { time, thing: data, state, ...(owner?.id === thing.owner.id && { program: thing.program ?? null }) };
   }
 
@@ -5181,9 +5183,12 @@ export async function makeWorld(store, providers, {
           if (original.kind !== 'machine') refuse(409, 'not_machine');
           if (original.booksHold || original.designHold) refuse(409, 'held');
           if (original.fabrication || original.refining || original.link && original.link.until > t) refuse(409, 'busy');
-          // A rented or promised machine stays where its deal can reach it.
-          const encumbered = isEncumbered(original.id, t);
-          if (encumbered.encumbered) refuse(409, encumbered.reason);
+          // A rented or promised machine stays where its deal can reach it. A flyer already in the
+          // air was checked when it took off: it must always be able to land.
+          if (!original.inFlight) {
+            const encumbered = isEncumbered(original.id, t);
+            if (encumbered.encumbered) refuse(409, encumbered.reason);
+          }
         }
         const cutoff = Math.min(t, cutoffOf(original));
         settleNow(fromSite, original, cutoff);
@@ -5212,7 +5217,8 @@ export async function makeWorld(store, providers, {
             plan: null, plan_seq: null, ...flag, state: nextState };
           const moved_mJ = millijoules(arrived.state.battery_Wh ?? 0);
           // Every move across sites is metered, a flat battery too: the books find a thing that left
-          // by its relocate_out row. The row carries 1 ms so the meter keeps it at 0 mJ.
+          // by its relocate_out row. Each row carries 1 ms, so a sol's merged row counts its moves
+          // in ms (a 0 mJ row is kept for its ms).
           const sol = marsTime(t).sol, row = { owner_id: original.owner.id, thing_id: id, sol, mJ: moved_mJ, ms: 1 };
           const carried = [
             ...(t >= fromSite.meterStart ? [{ site: fromSite.id, ...row, kind: 'relocate_out' }] : []),
