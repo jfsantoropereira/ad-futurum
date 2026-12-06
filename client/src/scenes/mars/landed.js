@@ -44,15 +44,93 @@ const UP = new THREE.Vector3(0, 1, 0);
 const noRaycast = () => {};
 const QUALITY = { full: 1, phone: 0.75 };
 const NEAR_M = 420, NEAR_MOST = 24, FAR_M = 3200, FAR_MOST = 200;
-const LOAD_M = 2200, READ_GAP_MS = 1500, REREAD_MS = 300000, CHECK_S = 0.25;
+const LOAD_M = 2200, READ_GAP_MS = 1500, BURST_GAP_MS = 150, REREAD_MS = 300000, CHECK_S = 0.25;
 const MAX_LEAN = { machine: Math.tan(22 * D2R), building: Math.tan(5 * D2R) };
-const SLICE_MS = 4;
+const SLICE_INITIAL_MS = 24, SLICE_IDLE_MS = 4;
+const DESIGN_BATCH_SIZE = 48, DESIGN_COALESCE_MS = 16;
+const SOLAR_CLEARANCE_M = 0.28, FLAT_CLEARANCE_M = 0.10;
 
-/** A pause that hands the frame back once SLICE_MS of work has been done: kits are built without a hitch. */
-function slicer() {
+const _seatTilt = new THREE.Quaternion();
+const _seatLean = new THREE.Vector3();
+const _seatPt = new THREE.Vector3();
+
+/**
+ * Computes world Y translation and orientation quaternion for seating a thing
+ * with design metadata `d` (`{ box, ship, machine, hasSolar }`) at `(x, z, yaw)`
+ * on terrain height function `h(wx, wz)`.
+ * Wide flat placements and solar-panel arrays sample a dense grid over their
+ * rotated footprint, fit a clamped plane (<= MAX_LEAN.building), and lift so
+ * every point of the bottom plane clears the terrain cleanly without clipping.
+ */
+export function computeSeat(d, x, z, yaw, h, outTurn = new THREE.Quaternion()) {
+  const box = d.box, c = Math.cos(yaw), s = Math.sin(yaw);
+  const world = (lx, lz) => [x + lx * c + lz * s, z - lx * s + lz * c];
+  const sx = box.max.x - box.min.x, sy = box.max.y - box.min.y, sz = box.max.z - box.min.z;
+  const lift = -box.min.y;
+  outTurn.setFromAxisAngle(UP, yaw);
+  if (d.ship) {
+    let y = h(x, z);
+    for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; y = Math.min(y, h(x + Math.cos(a) * 5.5, z + Math.sin(a) * 5.5)); }
+    return { y: y + lift, turn: outTurn };
+  }
+  const isWideFlat = !d.machine && Math.max(sx, sz) >= 6 && sy <= 2.5;
+  if (!d.machine && (d.hasSolar || isWideFlat)) {
+    const clearance = d.hasSolar ? SOLAR_CLEARANCE_M : FLAT_CLEARANCE_M;
+    const step = d.hasSolar ? 1.8 : 2.5;
+    const nx = Math.max(5, Math.min(17, Math.ceil(sx / step) + 1));
+    const nz = Math.max(5, Math.min(17, Math.ceil(sz / step) + 1));
+    const mx = (box.min.x + box.max.x) / 2, mz = (box.min.z + box.max.z) / 2;
+    const hs = new Float64Array(nx * nz);
+    let sumX2 = 0, sumZ2 = 0, sumXH = 0, sumZH = 0;
+    for (let ix = 0; ix < nx; ix++) {
+      const lx = box.min.x + sx * (ix / (nx - 1)), dx = lx - mx;
+      for (let iz = 0; iz < nz; iz++) {
+        const lz = box.min.z + sz * (iz / (nz - 1)), dz = lz - mz;
+        const [wx, wz] = world(lx, lz);
+        const hi = h(wx, wz);
+        hs[ix * nz + iz] = hi;
+        sumX2 += dx * dx; sumZ2 += dz * dz;
+        sumXH += dx * hi; sumZH += dz * hi;
+      }
+    }
+    let gx = sumX2 > 1e-6 ? sumXH / sumX2 : 0;
+    let gz = sumZ2 > 1e-6 ? sumZH / sumZ2 : 0;
+    const g = Math.hypot(gx, gz);
+    if (g > MAX_LEAN.building) { const k = MAX_LEAN.building / g; gx *= k; gz *= k; }
+    if (Math.hypot(gx, gz) > 1e-4) outTurn.multiply(_seatTilt.setFromUnitVectors(UP, _seatLean.set(-gx, 1, -gz).normalize()));
+    let maxTy = -Infinity;
+    for (let ix = 0; ix < nx; ix++) {
+      const lx = box.min.x + sx * (ix / (nx - 1));
+      for (let iz = 0; iz < nz; iz++) {
+        const lz = box.min.z + sz * (iz / (nz - 1));
+        _seatPt.set(lx, box.min.y, lz).applyQuaternion(outTurn);
+        const need = hs[ix * nz + iz] - _seatPt.y;
+        if (need > maxTy) maxTy = need;
+      }
+    }
+    return { y: maxTy + clearance, turn: outTurn };
+  }
+  let y;
+  if (Math.max(sx, sz) < 2.5 && !d.machine) {
+    y = h(x, z);
+  } else {
+    const hx = Math.max(0.3, sx / 2 * 0.86), hz = Math.max(0.3, sz / 2 * 0.86), mx = (box.min.x + box.max.x) / 2, mz = (box.min.z + box.max.z) / 2;
+    const g4 = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => { const [wx, wz] = world(mx + i * hx, mz + j * hz); return h(wx, wz); });
+    let gx = (g4[1] + g4[2] - g4[0] - g4[3]) / (4 * hx), gz = (g4[2] + g4[3] - g4[0] - g4[1]) / (4 * hz);
+    const most = d.machine ? MAX_LEAN.machine : MAX_LEAN.building, g = Math.hypot(gx, gz);
+    y = (g4[0] + g4[1] + g4[2] + g4[3]) / 4 - gx * mx - gz * mz;
+    if (g > most) { gx *= most / g; gz *= most / g; y = Math.min(...g4) + most * Math.hypot(hx, hz) * 0.5 - gx * mx - gz * mz; }
+    else if (!d.machine) { const [wx, wz] = world(mx, mz); y = Math.min(y, h(wx, wz) - gx * mx - gz * mz + 0.02); }
+    if (g > 1e-4) outTurn.multiply(_seatTilt.setFromUnitVectors(UP, _seatLean.set(-gx, 1, -gz).normalize()));
+  }
+  return { y: y + lift, turn: outTurn };
+}
+
+/** A pause that hands the frame back once the current frame budget has been spent: kits are built without a hitch. */
+function slicer(budgetMs) {
   let since = performance.now();
   return async () => {
-    if (performance.now() - since < SLICE_MS) return;
+    if (performance.now() - since < budgetMs()) return;
     await new Promise((r) => (document.hidden ? setTimeout(r, 0) : requestAnimationFrame(() => r())));
     since = performance.now();
   };
@@ -61,15 +139,36 @@ function slicer() {
 export function createLanded({ site, terrain, base, time = () => null, light = () => null }) {
   const Q = QUALITY[terrain.quality] ?? 1;
   const things = new Map();          // id -> thing
-  const designs = new Map();         // design_id -> { state: 'loading'|'ready'|'none', kit, far, box, near, farMesh, cap, members: Set }
+  const designs = new Map();         // design_id -> { state: 'loading'|'ready'|'none', kit, far, box, near, farMesh, cap, members: Set, hasSolar, machine, ship }
   const plotRead = new Map();        // plot id -> { at, busy }
   let plots = [], disposed = false, offset = null, reactorQueue = null, reactorBusy = false, nextRead = 0, checkIn = 0, version = 0, shadowAt = 0, frame = 0;
-  const pause = slicer();
+  let hiddenId = null;
+  let landedState = 'loading', landedLoadedAt = 0; // 'loading' | 'done' | 'fallback'
+  let initialSettled = false;
+  let pendingFetch = new Set(), batchTimer = null, inFlightBatches = 0;
+  const buildQueue = [];
+  let building = false;
+  const camHint = new THREE.Vector3(NaN, 0, NaN);
+  const pause = slicer(() => (initialSettled ? SLICE_IDLE_MS : SLICE_INITIAL_MS));
   const lastCam = new THREE.Vector3(Infinity, 0, 0);
-  const at = new THREE.Vector3(), turn = new THREE.Quaternion(), tilt = new THREE.Quaternion(), lean = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
+  const at = new THREE.Vector3(), turn = new THREE.Quaternion(), one = new THREE.Vector3(1, 1, 1);
 
   const serverNow = () => time() ?? (offset === null ? Date.now() : Date.now() + offset);
   const mine = (row) => row && row.owner?.name !== 'FOUNDER' && row.site === site && row.deployed !== false;
+
+  function checkSettled() {
+    if (!initialSettled && landedState !== 'loading' && pendingFetch.size === 0 && inFlightBatches === 0 && buildQueue.length === 0 && !building) {
+      initialSettled = true;
+    }
+  }
+
+  function tagPlot(t) {
+    if (!plots.length || t.kind === 'machine') return;
+    const p = t.now?.pos ?? t.row?.state?.pos;
+    if (!p) return;
+    const found = plots.find((q) => p[0] >= q.rect[0] && p[0] <= q.rect[2] && p[1] >= q.rect[1] && p[1] <= q.rect[3]);
+    if (found) t.plot = found.id;
+  }
 
   // ---- rows
   function take(row, now) {
@@ -86,6 +185,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     // (The state a /things read gives is now's; a row from the stream or a page has its own, and the old reading is dropped.)
     t.now = now?.pos ? now : null;
     t.seated = null;
+    tagPlot(t);
     const d = designOf(row.design_id);
     d.members.add(t);
   }
@@ -96,35 +196,179 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     things.delete(id);
     version++;
   }
-  /** Rows of things (machine pages, stream events, /things answers), whatever their owner: FOUNDER's are left out here. */
+  /** Rows of things (machine pages, stream events, /things or /landed answers), whatever their owner: FOUNDER's are left out here. */
   function feed(rows) { for (const r of rows || []) take(r.thing ?? r, r.thing ? r.state : null); }
 
-  // ---- designs and their kits
-  function designOf(id) {
-    if (!id) return null;
-    let d = designs.get(id);
-    if (d) return d;
-    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null };
-    designs.set(id, d);
-    (async () => {
+  // ---- designs and their kits (batched + prioritized: Starships first, then nearest to camera)
+  function designPriority(d, design) {
+    if (design?.name === 'Starship') return -1e9;
+    let best = Infinity;
+    for (const t of d.members) {
+      if (t.name === 'Starship' || t.row?.name === 'Starship') return -1e9;
+      const p = Number.isFinite(t.x) ? [t.x, t.z] : (t.now?.pos ?? t.row?.state?.pos);
+      if (p && Number.isFinite(camHint.x)) {
+        const dist = Math.hypot(p[0] - camHint.x, p[1] - camHint.z);
+        if (dist < best) best = dist;
+      }
+    }
+    return best;
+  }
+
+  function enqueueBuild(d, design) {
+    if (disposed) return;
+    buildQueue.push({ d, design });
+    drainBuildQueue();
+  }
+
+  async function drainBuildQueue() {
+    if (building || disposed) return;
+    building = true;
+    try {
+      while (buildQueue.length && !disposed) {
+        let bestIdx = 0, bestPrio = Infinity;
+        for (let i = 0; i < buildQueue.length; i++) {
+          const p = designPriority(buildQueue[i].d, buildQueue[i].design);
+          if (p < bestPrio) { bestPrio = p; bestIdx = i; }
+        }
+        const { d, design } = buildQueue.splice(bestIdx, 1)[0];
+        try {
+          d.machine = design?.kind === 'vehicle';
+          // Only ground-mounted solar arrays (not tall beacons/towers with a small panel on top) get solar clearance and stanchions.
+          const solarParts = (design?.parts ?? []).filter((p) => p.type === 'solar_panel');
+          const solarArea = solarParts.reduce((s, p) => s + (Array.isArray(p.size) ? p.size[0] * p.size[1] : 0), 0);
+          const minPartY = (design?.parts ?? []).reduce((m, p) => Math.min(m, p.pos?.[1] ?? Infinity), Infinity);
+          const minSolarY = solarParts.reduce((m, p) => Math.min(m, p.pos?.[1] ?? Infinity), Infinity);
+          d.hasSolar = !d.machine && (solarParts.length >= 4 || solarArea >= 20) && (minSolarY - minPartY <= 2.5);
+          if (design?.name === 'Starship') {
+            const ship = await shipKits(design, pause);
+            if (ship) { d.kit = ship.closed.lit; d.far = ship.far.lit; d.box = ship.closed.box; d.ship = true; }
+          }
+          if (!d.kit && !disposed) {
+            const solarStanchions = !d.machine && d.hasSolar;
+            const kit = await kitFor(design, pause, { lines: false, solarStanchions }, solarStanchions ? 'landed-solar' : 'landed');
+            if (kit) { d.kit = kit.lit; d.far = kit.far?.count ? kit.far : kit.lit; d.box = kit.box; }
+          }
+          if (disposed) return;
+          d.state = d.kit ? 'ready' : 'none';
+          for (const t of d.members) t.seated = null;
+          lastCam.x = Infinity;
+          checkIn = 0;
+        } catch {
+          d.state = 'none';
+        }
+      }
+    } finally {
+      building = false;
+      checkSettled();
+    }
+  }
+
+  function requeueDesigns(ids, delayMs) {
+    if (disposed || !ids.length) return;
+    const again = [];
+    for (const id of ids) {
+      const d = designs.get(id);
+      if (!d || d.state !== 'loading') continue;
+      d.tries = (d.tries ?? 0) + 1;
+      if (d.tries <= 3) again.push(id);
+      else d.state = 'none';
+    }
+    if (!again.length) return;
+    const wait = Math.min(30000, Math.max(500, delayMs || 1500));
+    setTimeout(() => {
+      if (disposed) return;
+      for (const id of again) {
+        const d = designs.get(id);
+        if (d && d.state === 'loading') pendingFetch.add(id);
+      }
+      if (pendingFetch.size) scheduleDesignBatch();
+    }, wait);
+  }
+
+  async function fetchSingleDesign(id) {
+    const d = designs.get(id);
+    if (!d || disposed) return;
+    try {
       const res = await fetch(`/api/designs/${encodeURIComponent(id)}`);
       if (!res.ok) throw new Error(String(res.status));
       const { design } = await res.json();
       if (disposed) return;
-      if (design?.name === 'Starship') {
-        const ship = await shipKits(design, pause);
-        if (ship) { d.kit = ship.closed.lit; d.far = ship.far.lit; d.box = ship.closed.box; d.ship = true; }
-      }
-      if (!d.kit) {
-        const kit = await kitFor(design, pause, { lines: false });
-        if (kit) { d.kit = kit.lit; d.far = kit.far?.count ? kit.far : kit.lit; d.box = kit.box; }
-      }
+      if (design) enqueueBuild(d, design);
+      else d.state = 'none';
+    } catch {
+      d.state = 'none';
+    }
+  }
+
+  async function fetchDesignChunk(chunk) {
+    inFlightBatches++;
+    try {
+      const url = `/api/designs/batch?ids=${chunk.map(encodeURIComponent).join(',')}`;
+      const res = await fetch(url);
       if (disposed) return;
-      d.machine = design?.kind === 'vehicle';
-      d.state = d.kit ? 'ready' : 'none';
-      for (const t of d.members) t.seated = null;
-      lastCam.x = Infinity;
-    })().catch(() => { d.state = 'none'; });
+      if (res.status === 404) {
+        // Fallback for older servers without /api/designs/batch
+        await Promise.all(chunk.map((id) => fetchSingleDesign(id)));
+        return;
+      }
+      if (res.status === 429 || res.status === 503) {
+        const retryAfter = Number(res.headers.get('Retry-After')) || 0;
+        requeueDesigns(chunk, retryAfter ? retryAfter * 1000 : 2000);
+        return;
+      }
+      if (!res.ok) throw new Error(String(res.status));
+      const body = await res.json();
+      if (disposed) return;
+      const records = body?.designs ?? {};
+      const retrySet = new Set(Array.isArray(body?.retry) ? body.retry : []);
+      for (const id of chunk) {
+        const d = designs.get(id);
+        if (!d) continue;
+        if (retrySet.has(id)) continue;
+        const design = records[id]?.design;
+        if (design) enqueueBuild(d, design);
+        else d.state = 'none';
+      }
+      if (retrySet.size) requeueDesigns([...retrySet], 1500);
+    } catch {
+      requeueDesigns(chunk, 2000);
+    } finally {
+      inFlightBatches--;
+      checkSettled();
+    }
+  }
+
+  function flushDesignBatch() {
+    if (batchTimer !== null) { clearTimeout(batchTimer); batchTimer = null; }
+    if (disposed || !pendingFetch.size) return;
+    const ids = [...pendingFetch];
+    pendingFetch.clear();
+    ids.sort((a, b) => designPriority(designs.get(a), null) - designPriority(designs.get(b), null));
+    for (let i = 0; i < ids.length; i += DESIGN_BATCH_SIZE) {
+      fetchDesignChunk(ids.slice(i, i + DESIGN_BATCH_SIZE));
+    }
+  }
+
+  function scheduleDesignBatch() {
+    if (disposed) return;
+    if (pendingFetch.size >= DESIGN_BATCH_SIZE) {
+      if (batchTimer !== null) { clearTimeout(batchTimer); batchTimer = null; }
+      queueMicrotask(flushDesignBatch);
+      return;
+    }
+    if (batchTimer === null) {
+      batchTimer = setTimeout(flushDesignBatch, DESIGN_COALESCE_MS);
+    }
+  }
+
+  function designOf(id) {
+    if (!id) return null;
+    let d = designs.get(id);
+    if (d) return d;
+    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false };
+    designs.set(id, d);
+    pendingFetch.add(id);
+    scheduleDesignBatch();
     return d;
   }
   function meshes(d) {
@@ -146,27 +390,9 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   const read = terrain.heightOnce || terrain.heightAt;
   function seat(t, d, x, z, yaw, cheap) {
     // (A machine near the camera stands on the ground as drawn there, dug or not; far off on the cheap reading. A placement is read once, well.)
-    const box = d.box, c = Math.cos(yaw), s = Math.sin(yaw), h = cheap ? terrain.heightApprox : d.machine ? terrain.heightAt : read;
-    const world = (lx, lz) => [x + lx * c + lz * s, z - lx * s + lz * c];
-    const sx = box.max.x - box.min.x, sz = box.max.z - box.min.z, lift = -box.min.y;
-    turn.setFromAxisAngle(UP, yaw);
-    let y;
-    if (d.ship) {
-      y = h(x, z);
-      for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; y = Math.min(y, h(x + Math.cos(a) * 5.5, z + Math.sin(a) * 5.5)); }
-    } else if (Math.max(sx, sz) < 2.5 && !d.machine) {
-      y = h(x, z);
-    } else {
-      const hx = Math.max(0.3, sx / 2 * 0.86), hz = Math.max(0.3, sz / 2 * 0.86), mx = (box.min.x + box.max.x) / 2, mz = (box.min.z + box.max.z) / 2;
-      const g4 = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => { const [wx, wz] = world(mx + i * hx, mz + j * hz); return h(wx, wz); });
-      let gx = (g4[1] + g4[2] - g4[0] - g4[3]) / (4 * hx), gz = (g4[2] + g4[3] - g4[0] - g4[1]) / (4 * hz);
-      const most = d.machine ? MAX_LEAN.machine : MAX_LEAN.building, g = Math.hypot(gx, gz);
-      y = (g4[0] + g4[1] + g4[2] + g4[3]) / 4 - gx * mx - gz * mz;
-      if (g > most) { gx *= most / g; gz *= most / g; y = Math.min(...g4) + most * Math.hypot(hx, hz) * 0.5 - gx * mx - gz * mz; }
-      else if (!d.machine) { const [wx, wz] = world(mx, mz); y = Math.min(y, h(wx, wz) - gx * mx - gz * mz + 0.02); }
-      if (g > 1e-4) turn.multiply(tilt.setFromUnitVectors(UP, lean.set(-gx, 1, -gz).normalize()));
-    }
-    t.y = y + lift;
+    const h = cheap ? terrain.heightApprox : d.machine ? terrain.heightAt : read;
+    const { y } = computeSeat(d, x, z, yaw, h, turn);
+    t.y = y;
     t.matrix.compose(at.set(x, t.y, z), turn, one);
   }
   /** Where a thing is now: its plan's word for a machine, its standing for a placement. True when it moved. */
@@ -187,7 +413,35 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     return true;
   }
 
-  // ---- reads
+  // ---- reads: fast single-request initial colony load, falling back to plot/reactor reads
+  (async function loadAllLanded() {
+    try {
+      const res = await fetch(`/api/sites/${site}/landed`);
+      if (disposed) return;
+      if (!res.ok) {
+        if (res.status === 429 || res.status === 503) backoff(res);
+        landedState = 'fallback';
+        checkSettled();
+        return;
+      }
+      const body = await res.json();
+      if (disposed) return;
+      clock(body.time);
+      feed(body.things);
+      landedLoadedAt = Date.now();
+      reactorQueue = [];
+      for (const p of plots) {
+        if (!plotRead.has(p.id)) plotRead.set(p.id, { at: landedLoadedAt, busy: false });
+      }
+      landedState = 'done';
+      // Flush coalesced design batch promptly once the full colony list arrives.
+      if (pendingFetch.size) queueMicrotask(flushDesignBatch);
+      checkSettled();
+    } catch {
+      if (!disposed) { landedState = 'fallback'; checkSettled(); }
+    }
+  })();
+
   async function readPlot(plot) {
     const [x0, z0, x1, z1] = plot.rect, cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
     const r = plotRead.get(plot.id) ?? {};
@@ -273,11 +527,13 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     }
   }
   function clock(serverTime) { if (Number.isFinite(serverTime)) offset = serverTime - Date.now(); }
-  /** The next reactor or plot to read: public reactors once (nearest first), then the nearest unread or stale plot within LOAD_M. */
+  /** Fallback/refresh reads: skipped while initial /landed fetch is in flight; otherwise refreshes stale/changed plots or falls back to plot/reactor reads. */
   function readNext(cam) {
+    if (landedState === 'loading') return;
     const now = performance.now();
     if (now < nextRead || document.hidden) return;
-    nextRead = now + READ_GAP_MS;
+    const gap = landedState === 'fallback' ? BURST_GAP_MS : READ_GAP_MS;
+    nextRead = now + gap;
     if (!reactorBusy) {
       if (reactorQueue === null) { loadReactorList(cam).catch(() => {}); return; }
       if (reactorQueue.length) {
@@ -305,6 +561,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   function update(dt, camera) {
     if (disposed) return;
     const cam = camera.position;
+    camHint.copy(cam);
     readNext(cam);
     const now = serverNow();
     // Machines move by their plans: those drawn are put where they are every frame.
@@ -314,7 +571,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       if (d.state !== 'ready' || !d.near) continue;
       let wrote = false;
       for (const t of d.members) {
-        if (t.kind !== 'machine' || !t.as) continue;
+        if (t.id === hiddenId || t.kind !== 'machine' || !t.as) continue;
         if (place(t, d, now, t.as === 'far')) {
           (t.as === 'near' ? d.near : d.farMesh).setMatrixAt(t.slot, t.matrix);
           wrote = true;
@@ -337,7 +594,11 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       meshes(d);
       const list = [];
       for (const t of d.members) {
-        if (!t.seated || t.kind === 'machine') place(t, d, now, t.kind === 'machine');
+        if (t.id === hiddenId) {
+          if (t.as !== null) { t.as = null; changed = true; }
+          continue;
+        }
+        if (!t.seated || t.kind === 'machine') place(t, d, now, t.kind === 'machine' && t.as !== 'near');
         t.dist = Math.hypot(t.x - cam.x, t.y - cam.y, t.z - cam.z);
         list.push(t);
       }
@@ -347,7 +608,10 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         const as = t.dist < NEAR_M * Q && n < NEAR_MOST ? 'near' : t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null;
         if ((as === null) !== (t.as === null)) changed = true;
         t.as = as;
-        if (as === 'near') { t.slot = n; d.near.setMatrixAt(n++, t.matrix); }
+        if (as === 'near') {
+          if (t.kind === 'machine' && t.seated !== 'fine') place(t, d, now, false);
+          t.slot = n; d.near.setMatrixAt(n++, t.matrix);
+        }
         else if (as === 'far') { t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix); }
       }
       if (d.near.count !== n) light()?.invalidate(true);
@@ -364,7 +628,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     const r = el.getBoundingClientRect();
     let best = null, bestD = Infinity;
     for (const t of things.values()) {
-      if (!t.as) continue;
+      if (!t.as || t.id === hiddenId) continue;
       const d = designs.get(t.design_id), box = d?.box;
       if (!box) continue;
       const mid = (box.min.y + box.max.y) / 2 + t.y - box.min.y;
@@ -408,12 +672,28 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
 
   return {
     tee, feed, readPlot, update, pick,
+    /** Hide a single thing ID from rendering (or pass null/undefined to clear). */
+    setHidden(id) {
+      const next = id || null;
+      if (hiddenId === next) return;
+      hiddenId = next;
+      lastCam.x = Infinity;
+      checkIn = 0;
+    },
     /** The site's plots (land parcels of kind plot), from the economy's read of the land. */
-    setPlots(next) { plots = next || []; },
+    setPlots(next) {
+      plots = next || [];
+      for (const t of things.values()) tagPlot(t);
+      if (landedLoadedAt) {
+        for (const p of plots) {
+          if (!plotRead.has(p.id)) plotRead.set(p.id, { at: landedLoadedAt, busy: false });
+        }
+      }
+    },
     /** Whether a thing is drawn (not only by its post). Changes as the camera moves: see version. */
-    drawn: (id) => !!things.get(id)?.as,
+    drawn: (id) => id === hiddenId || !!things.get(id)?.as,
     /** Every thing known here, as rows with where it stands now (for the economy's names and posts). */
-    rows: () => [...things.values()].map((t) => ({ thing: t.row, pos: Number.isFinite(t.x) ? [t.x, t.z] : t.now?.pos ?? t.row.state?.pos, battery_Wh: t.now?.battery_Wh ?? t.row.state?.battery_Wh, drawn: !!t.as })),
+    rows: () => [...things.values()].map((t) => ({ thing: t.row, pos: Number.isFinite(t.x) ? [t.x, t.z] : t.now?.pos ?? t.row.state?.pos, battery_Wh: t.now?.battery_Wh ?? t.row.state?.battery_Wh, drawn: t.id === hiddenId || !!t.as })),
     get version() { return version; },
     /** For checks: how much is drawn. */
     stats() {
@@ -424,6 +704,9 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (batchTimer !== null) { clearTimeout(batchTimer); batchTimer = null; }
+      pendingFetch.clear();
+      buildQueue.length = 0;
       for (const d of designs.values()) for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
       designs.clear(); things.clear();
     },

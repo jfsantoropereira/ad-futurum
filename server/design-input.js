@@ -22,6 +22,8 @@ const parts = {
   rotor: fields('radius blades motor_w chord', number),
   scoop: { ...fields('width depth motor_w', number), material: text },
   hopper: load, solar_panel: { size: vector(2), tech: text }, reactor: { power_w: number }, fabricator: { size: xyz },
+  co2_capture: { size: xyz }, water_extractor: { size: xyz }, electrolyzer: { size: xyz },
+  sabatier_reactor: { size: xyz }, smelter: { size: xyz },
   tank: { ...shell, ...radial, contents: text, fill: number },
   computer: { size: xyz, power_w: number }, light: { radius: number, power_w: number },
   antenna: { radius: number }, starlink: { size: vector(2) },

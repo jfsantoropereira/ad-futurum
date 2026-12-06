@@ -2,7 +2,7 @@ import { addMoney, joules, millis, money, priceIncrease, quotePrice } from './mo
 import { marsTime, solStart, SOL_MS } from '../../shared/marstime.js';
 import { thingId } from '../../shared/sim/program.js';
 import { GRID } from '../grid-config.js';
-import { ECON } from '../../shared/constants.js';
+import { bankMinAsk_mJ, ECON, GRID_GUARDRAILS, MARKET_RULES, minDischargeSocForPrice } from '../../shared/constants.js';
 import { performance as designPerformance } from './assets.js';
 import { bankCredit, cashRate, linkInvoice, powerInvoice, closeOrder, energyDone, energyHold, energyInvoice, energyProgress, remainingEnergy, remainingGiven, MAX_POWER_J, orderExpiry } from './delivery.js';
 import { refusal } from '../input.js';
@@ -13,6 +13,25 @@ const in_mJ = (J) => whole(J) && J > 0 && whole(J * 1000);
 const nextSol = (time) => solStart(marsTime(time).sol + 1);
 const flowKey = ({ thing_id, kind }) => thing_id + '|' + kind;
 const price = (mJ, terms) => quotePrice(mJ, terms.price_mJ_per_J);
+const commercialKey = (source) => 'commercial|' + source;
+export const bankPriceUnfillable = (price_mJ_per_J) => {
+  const minSoc = minDischargeSocForPrice(price_mJ_per_J);
+  return minSoc === null || (GRID_GUARDRAILS.soc_scarcity_premium_mJ_per_J > 0 && minSoc >= 1);
+};
+export function minCommercialBankPrice(soc) {
+  const floor = bankMinAsk_mJ(soc);
+  return bankPriceUnfillable(floor) ? floor + MARKET_RULES.price_tick_mJ_per_J : floor;
+}
+// How much a bank may discharge commercially at this price in this round: never
+// below the charge its price buys down to (at least the reserve floor), and at
+// most a fixed share of capacity per round. Redemptions at par are not limited.
+export function commercialDischarge(bank, price_mJ_per_J, used_mJ = 0) {
+  const capacity = bank.capacity_mJ, minSoc = minDischargeSocForPrice(price_mJ_per_J);
+  if (!(capacity > 0) || minSoc === null) return 0;
+  const aboveFloor = bank.free_mJ - Math.ceil(minSoc * capacity);
+  const roundLeft = Math.floor(GRID_GUARDRAILS.max_round_soc_frac * capacity) - used_mJ;
+  return Math.max(0, Math.min(aboveFloor, roundLeft));
+}
 // State both sides of a link's limit and its transfer efficiency so a caller
 // can read what leaves the source and what arrives without inferring from order kind.
 function linkQuantities(limit_mJ, buy, targetKind) {
@@ -155,7 +174,16 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
     if (buy && terms.credit_mJ_per_J !== undefined && target.kind !== 'bank') refuse(409, 'not_a_bank');
     if (source === 'surplus') {
       if (!stage.gridHasGeneration(site, seller)) refuse(409, 'no_generation');
-    } else endpoint(site, source, seller, time, true);
+    } else {
+      endpoint(site, source, seller, time, true);
+      // A bank never discharges commercially at a price that leaves 0 mJ above its SoC floor.
+      if (buy && bankPriceUnfillable(terms.price_mJ_per_J)) {
+        const min = minCommercialBankPrice(1);
+        throw refusal(409, 'price_below_soc_floor', { field: 'source',
+          reason: `stored energy sells for at least ${min} mJ/J; fill this bid from surplus`,
+          detail: { min_price_mJ_per_J: min, got: terms.price_mJ_per_J } });
+      }
+    }
     const remaining = terms.ordered_J === null ? Infinity : terms.ordered_J * 1000 - terms.delivered_mJ;
     if (input.J !== undefined && !in_mJ(input.J) || input.J === undefined && !Number.isFinite(remaining)) refuse(400, 'bad_input');
     const limit_mJ = Math.min(remaining, input.J === undefined ? remaining : input.J * 1000);
@@ -324,7 +352,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
         const unbooked = rawLeft === Infinity ? rawLeft : rawLeft - stage.gridEnergyReserved(site, into, orderId, 'given');
         max = Math.floor(Math.min(port, room, Math.ceil(wanted / k), unbooked));
       }
-      let chunks, sourceWhy;
+      let chunks, sourceWhy, socPaused = false;
       if (generated) {
         chunks = round.surplus[seller];
         const available = (chunk) => !link.surplus_base || from === sample.time ? chunk.mJ
@@ -358,7 +386,12 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
             return;
           }
         }
-        sourceReady = Math.min(bank.free_mJ, port, millis(budget)) > 0;
+        if (!par) {
+          const commercial = commercialDischarge(bank, terms.price_mJ_per_J, used.get(commercialKey(source)) ?? 0);
+          socPaused = commercial <= 0 && !bankPriceUnfillable(terms.price_mJ_per_J);
+          max = Math.min(max, commercial);
+        }
+        sourceReady = Math.min(bank.free_mJ, port, millis(budget)) > 0 && !socPaused;
         if (par && !sourceReady) sourceWhy = bank.free_mJ <= 0 ? ['source_empty', 'the debtor\'s bank had no energy free to send']
           : port <= 0 ? ['source_port_busy', 'the debtor\'s bank port was in use for the whole round']
           : ['nothing_owed', 'the title still owed rounds to less than 1 mJ'];
@@ -408,6 +441,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
           ...(pricing.credit_mJ_per_J !== undefined && { credit_mJ_per_J: pricing.credit_mJ_per_J }),
           ...(!buy && !par && { hold_J: pricing.J }), price_J: J });
         if (bank) use(source, max);
+        if (bank && !par) use(commercialKey(source), max);
         use(into, max);
         if (buy) Object.assign(terms, energyProgress(invoice));
         else terms.delivered_mJ += max;
@@ -453,7 +487,7 @@ export function makeGrid({ econ, stage, wallet, sameSite }) {
           link.through = end;
           if (generated) link.surplus_base = Object.fromEntries((round.surplus[seller] ?? []).map(({ id, net }) => [id, net]));
           saved();
-        } else if (parent_id && span > 0 && (buy ? targetReady : sourceReady)) {
+        } else if (parent_id && span > 0 && (buy ? targetReady && !socPaused : sourceReady)) {
           link.idle_rounds = (link.idle_rounds ?? 0) + 1;
           if (link.idle_rounds >= 3) stop();
           else saved();

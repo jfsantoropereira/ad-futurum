@@ -55,6 +55,6 @@ export function topicsOf(text, first) {
 }
 
 // What a mode offers over MCP. Tools not listed are not registered.
-export const READ_TOOLS = ['site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_things', 'land_get'];
+export const READ_TOOLS = ['site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_minerals', 'site_things', 'land_get'];
 export const OPEN_TOOLS = [...READ_TOOLS, 'machines_list', 'parcel_open', 'machine_command', 'program_set', 'program_stop'];
 export const toolsFor = (mode) => mode === 'open' ? OPEN_TOOLS : mode === 'founder' ? READ_TOOLS : [];

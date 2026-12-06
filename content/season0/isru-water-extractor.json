@@ -1,0 +1,13 @@
+{
+  "format": "adf/0",
+  "name": "ISRU water extractor",
+  "kind": "structure",
+  "parts": [
+    { "type": "box", "size": [5, 0.24, 2.6], "pos": [0, 0.12, 0], "material": "steel", "shell": 0.006 },
+    { "type": "hopper", "size": [1.8, 1.2, 2], "pos": [-1.5, 0.84, 0], "material": "steel", "shell": 0.006 },
+    { "type": "water_extractor", "size": [1.4, 1.2, 1.4], "pos": [0.2, 0.84, 0] },
+    { "type": "tank", "radius": 0.55, "height": 1.8, "pos": [1.75, 1.14, 0], "material": "aluminum", "shell": 0.004, "contents": "water", "fill": 0 },
+    { "type": "computer", "size": [0.4, 0.3, 0.28], "pos": [1.75, 0.39, 0.9], "power_w": 40 },
+    { "type": "starlink", "pos": [0.2, 1.47, 0] }
+  ]
+}

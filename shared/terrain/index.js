@@ -25,6 +25,8 @@
 //   model.surfaceAt(x, z)       what worked ground lies on top at the nearest node: one of SURFACES
 //                               ('floor', 'road', 'slab', 'heap', 'backfill' ...), or '' on natural ground
 //   model.works                 the worked ground itself (works.js), or null
+//   model.minerals              what the ground is made of by mineral, at any depth (minerals.js).
+//                               Not part of the ground's version: it never changes a height or a material.
 //   model.layout, model.meta, model.site, model.cell, model.size, model.lat, model.lon
 //
 // Same bits everywhere. A node's height is H(gx / 4, gz / 4, 0.25) rounded to
@@ -59,11 +61,13 @@ import { hasher } from './version.js';
 import { STYLES, WILD_STYLES, SITE_CFG, PLAIN_CFG } from './sites.js';
 import { TIERS } from './stones.js';
 import { createWorks, SURFACES, SURFACE_MATERIAL, WORKS_REV, FILL_SLOPE, CUT_SLOPE, JOIN_SLOPE } from './works.js';
+import { createMineralMap } from './minerals.js';
 
 export { loadSite, fetchReader, LAYOUT_FORMAT } from './data.js';
 export { makeField } from './field.js';
 export { createStones, stoneRadius, stoneCentreY } from './stones.js';
 export { createWorks, SURFACES } from './works.js';
+export { createMineralMap, createSiteMineralMap } from './minerals.js';
 
 /** Bump when the model's code changes the ground in a way its constants do not show. */
 export const MODEL_REV = 2;
@@ -85,6 +89,7 @@ export function createTerrainModel(siteId, data) {
   const field = makeField(siteId, data, works);
   const { H, tag, soilAt } = field;
   const stones = createStones(field);
+  const minerals = createMineralMap(siteId, field, data.meta);
   const reach = Math.round(Math.min(field.dataLim, 40000));
 
   const memoX = new Int32Array(MEMO).fill(0x7fffffff), memoZ = new Int32Array(MEMO), memoH = new Float32Array(MEMO);
@@ -210,7 +215,7 @@ export function createTerrainModel(siteId, data) {
   }
 
   const model = {
-    site: siteId, meta: data.meta, layout, works, field, stones, cell: LAT, size: 2 * reach,
+    site: siteId, meta: data.meta, layout, works, field, stones, minerals, cell: LAT, size: 2 * reach,
     bounds: [-reach, -reach, reach, reach], lat: data.meta.lat ?? 0, lon: data.meta.lon ?? 0,
     heightAt, node, heights, materialAt, materialCode, materials, iceAt, surfaceAt,
     obstacles: (x0, z0, x1, z1, minRadius = OBSTACLE_RADIUS_M, out = []) => stones.obstacles(x0, z0, x1, z1, minRadius, out),
@@ -218,7 +223,7 @@ export function createTerrainModel(siteId, data) {
     /** The model as the engine's terrain provider. The engine asks at lattice nodes and keeps what it is told. */
     provider() {
       return { name: 'terrain-model', version: model.version, bounds: model.bounds, lat: model.lat, lon: model.lon,
-        heightAt, materialAt, iceAt, heights, materials, obstacles: model.obstacles, materialNames: MATERIALS };
+        heightAt, materialAt, iceAt, heights, materials, obstacles: model.obstacles, materialNames: MATERIALS, minerals };
     },
   };
   return model;

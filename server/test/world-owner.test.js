@@ -13,12 +13,14 @@ import { GRID } from '../grid-config.js';
 import { ApiError } from '../input.js';
 import { LAND } from '../world-land.js';
 import { deadlineRows, digest, EPOCH, forever, harness, make, readMeter, sameDigest } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const drive = (x, z = 0) => ({ kind: 'go_to', pos: [x, z] });
 const mine = (h) => h.world.scan('jezero', [0, 0], 17, 0.5).cells.map(([height]) => height);
 const draw = (h, id) => readMeter(h.dir).filter((row) => row.thing_id === id);
 
 test('a Jezero grid continuation fences Jezero payments only', async (t) => {
+  legacyMarketRules(t);
   const batchSize = GRID_BATCH.links;
   GRID_BATCH.links = 1;
   t.after(() => { GRID_BATCH.links = batchSize; });

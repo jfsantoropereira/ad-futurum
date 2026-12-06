@@ -5,11 +5,13 @@ import { makeEconReads } from '../econ/reads.js';
 import { MIN_PAY_J } from '../econ/store.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { harness, make } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero';
 const MJ = MIN_PAY_J;
 
 test('D2: ledger rows carry player names and ref_kind; books and gifts rows carry sibling player names while keeping every existing field', async (t) => {
+  legacyMarketRules(t);
   let h, runtime;
   h = await harness(t, {
     owed: (...args) => runtime?.bankFloor(...args) ?? 0,

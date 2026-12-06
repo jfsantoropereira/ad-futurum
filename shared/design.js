@@ -5,18 +5,21 @@
 // Nothing here trusts numbers supplied by the author except geometry.
 // Mass, energy cost and performance are always derived.
 
-import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, WHEEL_RIM_M } from './materials.js';
+import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS, WHEEL_RIM_M } from './materials.js';
+import { designBillOfMaterials } from './resources.js';
 import { MARS, ECON, FORMAT } from './constants.js';
 import { driveRates, digPerformance, GROUND, machineModel, MIN_SPEED,
   scoopGroundGeometry, wheelGroundGeometry, wheelGroundLoadLimit, wheelRimLoadLimit } from './sim/model.js';
 
 // Bump when computeDesign output or the geometry used for stored hull probes changes.
-export const DESIGN_STATS_VERSION = 5;
+export const DESIGN_STATS_VERSION = 6;
 
 export const LIMITS = { max_parts: 600, min_dim: 0.002, max_dim: 400, max_name: 48 };
 
 export const STRUCTURAL = ['box', 'cylinder', 'sphere', 'hemisphere', 'capsule', 'wedge'];
-export const FUNCTIONAL = ['battery', 'motor', 'wheel', 'rotor', 'scoop', 'hopper', 'solar_panel', 'tank', 'computer', 'light', 'antenna', 'starlink', 'reactor', 'fabricator'];
+// ISRU plant equipment: boxes whose volume sets power and mass (ISRU_APPARATUS).
+export const APPARATUS = Object.keys(ISRU_APPARATUS);
+export const FUNCTIONAL = ['battery', 'motor', 'wheel', 'rotor', 'scoop', 'hopper', 'solar_panel', 'tank', 'computer', 'light', 'antenna', 'starlink', 'reactor', 'fabricator', ...APPARATUS];
 export const PART_TYPES = [...STRUCTURAL, ...FUNCTIONAL];
 
 const PI = Math.PI;
@@ -106,7 +109,8 @@ function frustum(r1, r2, h) { return (PI * h / 3) * (r1 * r1 + r1 * r2 + r2 * r2
 /** Local half extents [hx,hy,hz] of the part before rotation. */
 export function partHalfExtents(p) {
   switch (p.type) {
-    case 'box': case 'wedge': case 'battery': case 'hopper': case 'computer': case 'fabricator': {
+    case 'box': case 'wedge': case 'battery': case 'hopper': case 'computer': case 'fabricator':
+    case 'co2_capture': case 'water_extractor': case 'electrolyzer': case 'sabatier_reactor': case 'smelter': {
       if (p.type === 'battery' && p.radius) return [p.radius, num(p.height, 0.1) / 2, p.radius];
       const s = vec3(p.size, [1, 1, 1]); return [s[0] / 2, s[1] / 2, s[2] / 2];
     }
@@ -292,6 +296,11 @@ export function computePart(p) {
       const volume_m3 = p.size[0] * p.size[1] * p.size[2], mass_kg = volume_m3 * FABRICATOR.density;
       return { volume_m3, mass_kg, energy_J: mass_kg * FABRICATOR.energy * 1e6, power_W: volume_m3 * FABRICATOR.w_per_m3 };
     }
+    case 'co2_capture': case 'water_extractor': case 'electrolyzer': case 'sabatier_reactor': case 'smelter': {
+      const spec = ISRU_APPARATUS[p.type];
+      const volume_m3 = p.size[0] * p.size[1] * p.size[2], mass_kg = volume_m3 * spec.density;
+      return { volume_m3, mass_kg, energy_J: mass_kg * spec.energy * 1e6, power_W: volume_m3 * spec.w_per_m3 };
+    }
     case 'tank': {
       const r = num(p.radius, 0.5), h = Math.max(num(p.height, 2 * r), 2 * r);
       const tt = t || 0.004, material = mat || MATERIALS.aluminum, ri = Math.max(0, r - tt);
@@ -397,7 +406,8 @@ export function validateDesign(design) {
       if (!Array.isArray(p.size) || p.size.length !== 2) err(`parts[${i}].size must have 2 numbers`);
       else p.size.forEach((v, k) => checkDim(i, `size[${k}]`, v));
     }
-    const sizeKeys = { box: 3, wedge: 3, hopper: 3, computer: 3, fabricator: 3, solar_panel: 2 };
+    const sizeKeys = { box: 3, wedge: 3, hopper: 3, computer: 3, fabricator: 3, solar_panel: 2,
+      ...Object.fromEntries(APPARATUS.map((type) => [type, 3])) };
     if (p.type in sizeKeys || (p.type === 'battery' && p.radius === undefined)) {
       const n = sizeKeys[p.type] || 3;
       if (!Array.isArray(p.size) || p.size.length !== n) err(`parts[${i}].size must have ${n} numbers`);
@@ -414,6 +424,7 @@ export function validateDesign(design) {
     for (const k of ['open', 'steer']) if (p[k] !== undefined && typeof p[k] !== 'boolean') err(`parts[${i}].${k} must be a boolean`);
     if (p.type === 'motor' && !(Number.isFinite(p.power_w) && p.power_w > 0)) err(`parts[${i}].power_w must be > 0`);
     if (p.type === 'fabricator' && p.power_w !== undefined) err(`parts[${i}].power_w is derived from fabricator volume`);
+    if (APPARATUS.includes(p.type) && p.power_w !== undefined) err(`parts[${i}].power_w is derived from ${p.type} volume`);
     if (p.type === 'reactor' && !inRange(p.power_w, REACTOR_MIN_W, REACTOR_MAX_W)) {
       err(`parts[${i}].power_w must be ${REACTOR_MIN_W}..${REACTOR_MAX_W} W`);
     }
@@ -650,7 +661,7 @@ const same = (a, b) => Math.abs(a - b) <= OVERLAP_TOLERANCE_M;
 
 function collisionShape(p) {
   if (p.type === 'battery') return p.radius ? 'cylinder' : 'box';
-  if (['computer', 'fabricator', 'solar_panel', 'starlink'].includes(p.type)) return 'box';
+  if (['computer', 'fabricator', 'solar_panel', 'starlink', ...APPARATUS].includes(p.type)) return 'box';
   if (p.type === 'light') return 'sphere';
   return p.type;
 }
@@ -946,7 +957,8 @@ export function computeDesign(design) {
   const sum = { battery_Wh: 0, battery_W: 0, drive_W: 0, solar_W: 0, compute_W: 0, radio_W: 0, hopper_m3: 0 };
   const wheels = [], scoops = [], rotors = [], tanks = {};
   let roverDrive = 0, ratedScoop = 0, rotorsMounted = true;
-  let reactor_W = 0, reactor_radiator_m2 = 0, reactor_keep_out_radius_m = 0, fabricator_W = 0;
+  let reactor_W = 0, reactor_radiator_m2 = 0, reactor_keep_out_radius_m = 0, fabricator_W = 0, tank_m3 = 0;
+  const apparatus = {};
 
   for (const g of deployedGeometry) {
     const { p } = g, c = computePart(p);
@@ -972,6 +984,8 @@ export function computeDesign(design) {
     }
     if (p.type === 'solar_panel') sum.solar_W += c.power_W;
     if (p.type === 'fabricator') fabricator_W += c.power_W;
+    if (Object.hasOwn(ISRU_APPARATUS, p.type)) apparatus[`${p.type}_W`] = (apparatus[`${p.type}_W`] ?? 0) + c.power_W;
+    if (p.type === 'tank') tank_m3 += c.capacity_m3;
     if (p.type === 'reactor') {
       reactor_W += c.power_W;
       reactor_radiator_m2 += c.radiator_area_m2;
@@ -1030,6 +1044,12 @@ export function computeDesign(design) {
   if (count.fabricator) perf.fabricator_W = fabricator_W;
   if (sum.hopper_m3) { perf.hopper_m3 = sum.hopper_m3; perf.hopper_kg = sum.hopper_m3 * MARS.regolith_density; }
   if (Object.keys(tanks).length) perf.tank_contents_kg = tanks;
+  if (count.tank) perf.tank_m3 = tank_m3;
+  const apparatusRows = Object.entries(apparatus).filter(([, watts]) => watts > 0);
+  if (apparatusRows.length) {
+    perf.refinery_W = apparatusRows.reduce((watts, [, w]) => watts + w, 0);
+    perf.apparatus = Object.fromEntries(apparatusRows);
+  }
 
   if (count.wheel) {
     perf.drive_rated_W = sum.drive_W;
@@ -1067,6 +1087,7 @@ export function computeDesign(design) {
     perf,
     parts: perParts,
     ...(states && { states }),
+    manufacturability: designBillOfMaterials(deployedGeometry.map(({ p }) => p), computed),
   };
   if (count.wheel) {
     const model = machineModel(stats, design);
@@ -1086,6 +1107,12 @@ export function computeDesign(design) {
     }
   } else if (count.scoop) warnings.push('the scoop needs a wheeled drive to cut on Mars');
   return stats;
+}
+
+/** Feedstocks and Earth-only mass of a design (see designBillOfMaterials in resources.js). */
+export function billOfMaterials(design) {
+  const parts = expandParts(design);
+  return designBillOfMaterials(parts, parts.map(computePart));
 }
 
 // ---------- formatting ----------

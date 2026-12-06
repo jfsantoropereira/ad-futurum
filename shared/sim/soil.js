@@ -1,5 +1,6 @@
 import { ECON, MARS } from '../constants.js';
 import { MATERIALS as PART_MATERIALS } from '../materials.js';
+import { oreFromSoil, oreMassKg, sanitizeOre } from '../resources.js';
 
 // What the ground is made of. One table serves cutting (cohesion, friction),
 // slump (the steepest face a material stands at) and trafficability (bearing
@@ -71,7 +72,16 @@ export const cutAs = (material) => material === 'graded' ? 'loose' : material;
 // loose density are taken as equal, so volume is conserved as soil moves.
 export const soilDensity = (material) => material === 'ice' ? 920 : MARS.regolith_density;
 export const volumeOf = (soil) => soil[0] + soil[1];
-export const massOf = (soil) => soil[0] * soilDensity('dust') + soil[1] * soilDensity('regolith');
+export const massOf = (soil, ore = null) => {
+  const kg = ore ? oreMassKg(ore) : 0;
+  return kg > 0 ? kg : soil[0] * soilDensity('dust') + soil[1] * soilDensity('regolith');
+};
+export function stateOre(state) {
+  const clean = sanitizeOre(state?.ore);
+  if (clean) return clean;
+  const soil = state?.soil;
+  return soil && volumeOf(soil) > 0 ? sanitizeOre(oreFromSoil(soil)) : null;
+}
 
 // Sintering turns regolith into a slab at the density the game's materials
 // table gives sintered regolith, for that table's embodied energy plus the

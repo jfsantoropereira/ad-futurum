@@ -1,3 +1,4 @@
+import { RESOURCES } from '../resources.js';
 import { SLEEP_FRACTION } from './state.js';
 
 export const PROGRAM_LIMITS = {
@@ -12,8 +13,9 @@ export const PROGRAM_LIMITS = {
   strip_m: [2, 60], strip_width_m: [1, 40], tolerance_m: [0.02, 0.5], crossfall: 0.1, thickness_m: [0.02, 0.3],
 };
 // Reasons an action can stop a program with. A step's `on` may name any of them.
-export const STOP_REASONS = ['blocked', 'no_path', 'no_entry', 'no_rights', 'no_charge', 'full', 'nothing_to_dig',
-  'dig_blocked', 'dump_full', 'no_exit', 'no_receiver', 'at_grade', 'no_soil', 'paved'];
+export const STOP_REASONS = ['blocked', 'no_path', 'no_entry', 'no_rights', 'no_charge', 'public_charge_cap', 'full', 'nothing_to_dig',
+  'dig_blocked', 'dump_full', 'no_exit', 'no_receiver', 'at_grade', 'no_soil', 'paved',
+  'missing_feedstock', 'earth_only_component', 'missing_input', 'storage_full', 'not_refinery', 'wrong_apparatus'];
 export const ENTRY_SIDES = ['west', 'east', 'north', 'south'];
 export const point = (p) => Array.isArray(p) && p.length === 2 &&
   p.every((x) => Number.isFinite(x) && Math.abs(x) <= PROGRAM_LIMITS.coordinate_m);
@@ -32,6 +34,8 @@ function condition(v) {
 const seconds = (n, minWait) => Number.isFinite(n) && n >= minWait && n <= N.wait_s;
 const within = (n, [lo, hi]) => Number.isFinite(n) && n >= lo && n <= hi;
 const optional = (n, range) => n === undefined || within(n, range);
+const validTransferResource = (r) => r === undefined || r === 'soil' || r === 'all' || (typeof r === 'string' && Object.hasOwn(RESOURCES, r));
+const validTransferKg = (n) => n === undefined || (typeof n === 'number' && Number.isFinite(n) && n > 0 && n <= 1e7);
 // A strip for grading or sintering: a centre line and a width.
 const strip = (v) => point(v.from) && point(v.to) && within(Math.hypot(v.to[0] - v.from[0], v.to[1] - v.from[1]), N.strip_m) && within(v.width_m, N.strip_width_m);
 function heap(v) {
@@ -71,10 +75,11 @@ export function validAction(v, deploy = false, minWait = 1, handlers = false) {
       (v.order === undefined || (Number.isSafeInteger(v.order) && v.order > 0)) &&
       (v.to_fraction === undefined || (fraction(v.to_fraction) && v.to_fraction >= SLEEP_FRACTION));
     case 'wait': return fields(v, ['kind', 'seconds']) && seconds(v.seconds, minWait);
-    // Hand the hopper's soil to another of the owner's things, waiting up to `seconds` for it.
-    case 'transfer': return keys(['kind', 'to', 'seconds', 'order']) && thingId(v.to) && seconds(v.seconds, 1) &&
-      (v.order === undefined || Number.isSafeInteger(v.order) && v.order > 0);
-    // Stand still to be loaded, until the hopper is full or `seconds` have passed.
+    // Hand soil, ore, feedstocks or fluids to another thing, waiting up to `seconds` for it.
+    case 'transfer': return keys(['kind', 'to', 'seconds', 'order', 'resource', 'kg']) && thingId(v.to) && seconds(v.seconds, 1) &&
+      (v.order === undefined || Number.isSafeInteger(v.order) && v.order > 0) &&
+      validTransferResource(v.resource) && validTransferKg(v.kg);
+    // Stand still to be loaded, until the hopper/tank is full or `seconds` have passed.
     case 'load': return fields(v, ['kind', 'seconds']) && seconds(v.seconds, 1);
     default: return false;
   }

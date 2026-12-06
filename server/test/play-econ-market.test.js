@@ -4,6 +4,7 @@ import { SOL_MS } from '../../shared/marstime.js';
 import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { makeEconReads } from '../econ/reads.js';
 import { harness, make } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1_000_000, sol = Math.ceil(SOL_MS);
 
@@ -129,12 +130,13 @@ test('C1: market_post bad_input names field and reason for every kind', async (t
 });
 
 test('C1: market_take, market_close, socket_set and redeem bad_input name field and reason', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, rover, write } = await setup(t);
   const exp = h.time + 60_000;
   const sell = write.post(a, { kind: 'sell', thing: 'rover-a', price_J: 100, expires: exp });
   const buy = write.post(a, { kind: 'buy', site, design_id: rover.id, price_J: 100, expires: exp });
   const delivery = write.post(a, { kind: 'delivery', bin: 'bin-a', soil: 'any', m3: 1, price_J_per_m3: 10, expires: exp });
-  const energyBuy = write.post(a, { kind: 'energy', into: 'bank-a', J: 2 * MJ, price_mJ_per_J: 900, expires: exp });
+  const energyBuy = write.post(a, { kind: 'energy', into: 'bank-a', J: 2 * MJ, price_mJ_per_J: 875, expires: exp });
   const energySell = write.post(a, { kind: 'energy_sell', source: 'bank-a', J: 2 * MJ, price_mJ_per_J: 900, expires: exp });
 
   // market_take
@@ -190,7 +192,7 @@ test('C1: market_take, market_close, socket_set and redeem bad_input name field 
 
 test('C5: not_a_bin says what the thing is and what a bin must be in reason and detail', async (t) => {
   const { h, a, binDesign, write } = await setup(t);
-  const exp = h.time + 60_000;
+  const exp = h.time + 600_000;
   // A machine with a hopper (like stock feed-bin landed as kind: "machine").
   h.add(make('machine-bin', a, binDesign, { pos: [-30, 300], kind: 'machine', deployed: true }));
   // An undeployed placement with a hopper.
@@ -274,6 +276,7 @@ test('N2: holdings keep generator and add generates plus generates_reason when i
 });
 
 test('D3: rented things say so in renter holdings, lessor promises, rentals, sockets and orders', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, write, reads } = await setup(t);
 
   // Open listing is not rented yet.

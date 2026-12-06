@@ -27,6 +27,7 @@ export const FLUIDS = {
   oxygen:  { name: 'Liquid oxygen',  density: 1141, energy: 1.5 },
   methane: { name: 'Liquid methane', density: 422,  energy: 55 },
   hydrogen:{ name: 'Liquid hydrogen',density: 71,   energy: 180 },
+  co2:     { name: 'Liquid CO2',     density: 1101, energy: 2.5 },
   empty:   { name: 'Empty',   density: 0,    energy: 0 },
 };
 
@@ -61,5 +62,25 @@ export const FABRICATOR = {
   color: '#bc683a',
 };
 
+// ISRU process equipment, sized like the fabricator: a box whose volume sets
+// its electrical rating and mass (kg/m³ of equipment and enclosure, MJ/kg to
+// make it). Game figures of the same order as packaged industrial skids;
+// the kiln sits just above the induction furnace in FABRICATOR. The recipes
+// these run are in shared/refining.js.
+export const ISRU_APPARATUS = {
+  co2_capture:      { name: 'CO2 capture unit',          w_per_m3: 8000,  density: 280, energy: 110, color: '#6b8e9b' },
+  water_extractor:  { name: 'Water extractor',           w_per_m3: 15000, density: 320, energy: 90,  color: '#4c7ea8' },
+  electrolyzer:     { name: 'Water/CO2 electrolyzer',    w_per_m3: 30000, density: 420, energy: 140, color: '#3c8d7d' },
+  sabatier_reactor: { name: 'Sabatier/chemical reactor', w_per_m3: 12000, density: 360, energy: 130, color: '#c47b3b' },
+  smelter:          { name: 'Smelter / MRE kiln',        w_per_m3: 35000, density: 500, energy: 95,  color: '#a84a32' },
+};
+
 // Thickness of the wheel rim used for both its mass and its load limit.
 export const WHEEL_RIM_M = 0.006;
+
+// The minerals the ground is dug as, and the arithmetic of carrying them: one
+// registry, kept in minerals-core.js and re-exported by resources.js.
+export {
+  MINERAL_KEYS, MINERALS, emptyOre, isMineralKey, normalizeFractions, bulkDensityOf, oreMassKg, oreFractions, oreFromVolume,
+  addOre, scaleOre, subtractOre, takeOreShare, sanitizeOre, defaultFractionsForMaterial, defaultOreForSoil, oreSummary,
+} from './minerals-core.js';

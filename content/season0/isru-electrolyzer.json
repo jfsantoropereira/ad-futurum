@@ -1,0 +1,14 @@
+{
+  "format": "adf/0",
+  "name": "ISRU electrolyzer",
+  "kind": "structure",
+  "parts": [
+    { "type": "box", "size": [5.6, 0.24, 2.6], "pos": [0, 0.12, 0], "material": "steel", "shell": 0.006 },
+    { "type": "electrolyzer", "size": [1.2, 1.2, 1.2], "pos": [-1.8, 0.84, 0] },
+    { "type": "tank", "radius": 0.5, "height": 1.8, "pos": [-0.4, 1.14, 0], "material": "aluminum", "shell": 0.004, "contents": "water", "fill": 0 },
+    { "type": "tank", "radius": 0.5, "height": 1.8, "pos": [0.8, 1.14, 0], "material": "aluminum", "shell": 0.004, "contents": "oxygen", "fill": 0 },
+    { "type": "tank", "radius": 0.5, "height": 1.8, "pos": [2, 1.14, 0], "material": "aluminum", "shell": 0.004, "contents": "hydrogen", "fill": 0 },
+    { "type": "computer", "size": [0.4, 0.3, 0.28], "pos": [0.8, 0.39, 0.9], "power_w": 40 },
+    { "type": "starlink", "pos": [-1.8, 1.47, 0] }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "format": "adf/0",
+  "name": "ISRU CO2 capture",
+  "kind": "structure",
+  "parts": [
+    { "type": "box", "size": [4, 0.24, 2.4], "pos": [0, 0.12, 0], "material": "steel", "shell": 0.006 },
+    { "type": "co2_capture", "size": [1.4, 1.2, 1.4], "pos": [-0.9, 0.84, 0] },
+    { "type": "tank", "radius": 0.6, "height": 2, "pos": [1, 1.24, 0], "material": "aluminum", "shell": 0.004, "contents": "co2", "fill": 0 },
+    { "type": "computer", "size": [0.4, 0.3, 0.28], "pos": [1, 0.39, 0.8], "power_w": 40 },
+    { "type": "starlink", "pos": [-0.9, 1.47, 0] }
+  ]
+}

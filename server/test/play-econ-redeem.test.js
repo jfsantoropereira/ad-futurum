@@ -6,7 +6,7 @@ import { makeEconReads } from '../econ/reads.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { GRID } from '../grid-config.js';
 import { makeDesign } from '../input.js';
-import { harness, make } from './world-fixture.js';
+import { harness, make, stockThing } from './world-fixture.js';
 
 const site = 'jezero', MJ = 1e6;
 
@@ -36,12 +36,11 @@ async function colony(t) {
   const bank = h.design('battery-bank.json');
   const addBank = (id, owner, J, pos) => h.add(make(id, owner, bank,
     { kind: 'placement', pos, time: h.time, battery_Wh: J / 3600 }));
-  const maker = make('fab', creditor, h.design('fabricator.json'), { kind: 'placement', pos: [200, 0], time: h.time, battery_Wh: 0 });
-  maker.state.soil = [0, 1];
-  h.add(maker);
   const brick = makeDesign({ name: 'Slow brick', kind: 'structure',
     parts: [{ type: 'box', material: 'concrete', size: [0.4, 0.4, 0.4] }] });
   h.store.transaction(() => h.store.putDesign(creditor.id, brick, true));
+  const maker = stockThing(make('fab', creditor, h.design('fabricator.json'), { kind: 'placement', pos: [200, 0], time: h.time, battery_Wh: 0 }), brick, { multiplier: 2 });
+  h.add(maker);
   const opts = { econ: h.store.econ, world: h.world };
   const market = () => makeMarket({ ...opts, stage: h.world });
   const reads = () => makeEconReads({ ...opts, stage: h.world, market: market() });
@@ -145,7 +144,7 @@ test('a redemption closed by an active socket charge reports spendable_exhausted
   // A third player's bank sells power over a socket; the creditor's rover starts charging just
   // before the grid round so the active socket reservation consumes the entire 1 MJ spendable
   // balance while debtor still owes creditor and posting holds are zero.
-  addBank('seller-bank', host, 30 * MJ, [400, 0]);
+  addBank('seller-bank', host, 1200 * MJ, [400, 0]);
   h.add(make('rover', creditor, h.design('starter-buggy.json'), { pos: [404, 0], time: h.time, battery_Wh: 100 }));
   makeEconWrites({ econ: h.store.econ, stage: h.world }).pay(debtor, { to: creditor.id, site, J: 1 * MJ });
   market().write.socket(host, { bank: 'seller-bank', price: 2000 });

@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { billOfMaterials } from '../../shared/design.js';
 import { SINTER } from '../../shared/sim/soil.js';
 import { makeDesign } from '../input.js';
 import { openStore } from '../storage.js';
@@ -235,4 +236,38 @@ export function sameDigest(a, b, label, keys = ['events', 'things', 'tiles', 'me
       assert.fail(`${label}: ${key}[${i}] differs at ${j}: …${a[key][i].slice(Math.max(0, j - 80), j + 60)} | …${b[key][i].slice(Math.max(0, j - 20), j + 60)}`);
     }
   }
+}
+
+export function stockFor(design, multiplier = 1) {
+  const raw = typeof design?.json === 'string' ? JSON.parse(design.json) : design;
+  const bom = design?.stats?.manufacturability ?? billOfMaterials(raw);
+  assert.ok(bom?.isru_fabricable, `design ${design?.name ?? design?.id ?? ''} is not ISRU-fabricable`);
+  const out = {};
+  for (const [k, kg] of Object.entries(bom.feedstocks_kg ?? {})) {
+    if (kg > 0) out[k] = kg * multiplier;
+  }
+  return out;
+}
+
+export function stockThing(thing, design, { multiplier = 1, mJ = 0 } = {}) {
+  const req = stockFor(design, multiplier);
+  const stock = { ...(thing.state.stock ?? {}) };
+  for (const [k, kg] of Object.entries(req)) stock[k] = (stock[k] ?? 0) + kg;
+  thing.state.stock = stock;
+  if (mJ > 0) {
+    const entries = Object.entries(req);
+    const totalKg = entries.reduce((s, [, kg]) => s + kg, 0);
+    const stock_mJ = { ...(thing.stock_mJ ?? {}) };
+    let given = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const [k, kg] = entries[i];
+      const share = i === entries.length - 1 ? mJ - given : Math.floor(mJ * (kg / totalKg));
+      if (share > 0) {
+        stock_mJ[k] = (stock_mJ[k] ?? 0) + share;
+        given += share;
+      }
+    }
+    thing.stock_mJ = stock_mJ;
+  }
+  return thing;
 }

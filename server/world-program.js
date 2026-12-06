@@ -1,3 +1,5 @@
+import { REFINING_RECIPES } from '../shared/refining.js';
+import { isFluid, isSolidResource } from '../shared/resources.js';
 import { EPS, hopperSpace } from '../shared/sim/model.js';
 import { actionProblem, clip, programProblem } from '../shared/sim/explain.js';
 import { point, PROGRAM_LIMITS, validateProgram } from '../shared/sim/program.js';
@@ -5,11 +7,25 @@ import { publicState } from '../shared/sim/state.js';
 import { PUBLIC } from '../shared/constants.js';
 import { CELL_M } from '../shared/ground.js';
 import { buildRefusal } from './world-fab.js';
+import { refineRefusal } from './world-refine.js';
 import { ownLand } from './world-dig.js';
 
 export function validBuild(action, handlers = false) {
   return action?.kind === 'build' && !Array.isArray(action) && typeof action.design_id === 'string' && /^[0-9a-f]{12}$/.test(action.design_id) &&
     Object.keys(action).every((key) => key === 'kind' || key === 'design_id' || handlers && key === 'on');
+}
+
+const positiveQty = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 1e7;
+
+export function validRefine(action, handlers = false) {
+  if (action?.kind !== 'refine' || Array.isArray(action)) return false;
+  if (typeof action.recipe !== 'string' || !Object.hasOwn(REFINING_RECIPES, action.recipe)) return false;
+  const hasBatches = action.batches !== undefined, hasTarget = action.target_kg !== undefined;
+  if (hasBatches === hasTarget) return false;
+  if (hasBatches && !positiveQty(action.batches)) return false;
+  if (hasTarget && !positiveQty(action.target_kg)) return false;
+  return Object.keys(action).every((key) =>
+    key === 'kind' || key === 'recipe' || key === 'batches' || key === 'target_kg' || handlers && key === 'on');
 }
 
 export function validEscapeDig(action, handlers = false) {
@@ -20,7 +36,7 @@ export function validEscapeDig(action, handlers = false) {
 const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const got = (v) => v === undefined ? 'nothing' : typeof v === 'string' ? JSON.stringify(clip(v)) : Array.isArray(v) ? 'an array' : typeof v;
 
-// Why a build or an escape dig was refused; undefined for any other step.
+// Why a build, a refine, or an escape dig was refused; undefined for any other step.
 function worldStepProblem(v, at, handlers) {
   if (!record(v)) return undefined;
   const check = (allowed, key, ok, expected) => {
@@ -33,6 +49,35 @@ function worldStepProblem(v, at, handlers) {
   const on = handlers ? ['on'] : [];
   if (v.kind === 'build') return check(['kind', 'design_id', ...on], 'design_id', validBuild(v, handlers),
     'a design id (12 hex characters) of a design the fabricator can make');
+  if (v.kind === 'refine') {
+    const allowed = ['kind', 'recipe', 'batches', 'target_kg', ...on];
+    const unknown = Object.keys(v).find((k) => !allowed.includes(k));
+    if (unknown === 'on' && !handlers) return { field: at + '.on', reason: 'on (fallback steps) works in programs only; use program_set' };
+    if (unknown !== undefined) {
+      return { field: `${at}.${clip(unknown)}`, reason: `unknown key for refine; allowed: ${allowed.join(', ')}`, detail: { allowed: allowed.join(', ') } };
+    }
+    const recipes = Object.keys(REFINING_RECIPES);
+    if (typeof v.recipe !== 'string' || !Object.hasOwn(REFINING_RECIPES, v.recipe)) {
+      return {
+        field: at + '.recipe',
+        reason: `${v.recipe === undefined ? 'missing; ' : ''}expected a refining recipe id${v.recipe === undefined ? '' : ', got ' + got(v.recipe)}`,
+        detail: { allowed: recipes.join(', ') },
+      };
+    }
+    if (v.batches !== undefined && v.target_kg !== undefined) {
+      return { field: at + '.target_kg', reason: 'give batches or target_kg, not both' };
+    }
+    if (v.batches === undefined && v.target_kg === undefined) {
+      return { field: at + '.batches', reason: 'missing; give batches or target_kg (a positive number up to 1e7)', detail: { min_exclusive: 0, max: 1e7 } };
+    }
+    if (v.batches !== undefined && !positiveQty(v.batches)) {
+      return { field: at + '.batches', reason: `expected a positive number up to 1e7, got ${got(v.batches)}`, detail: { min_exclusive: 0, max: 1e7 } };
+    }
+    if (v.target_kg !== undefined && !positiveQty(v.target_kg)) {
+      return { field: at + '.target_kg', reason: `expected a positive number up to 1e7, got ${got(v.target_kg)}`, detail: { min_exclusive: 0, max: 1e7 } };
+    }
+    return null;
+  }
   if (v.kind === 'dig' && v.escape !== undefined) return check(['kind', 'escape', ...on], 'escape', validEscapeDig(v, handlers),
     `[x, z] in metres, the point to dig a way out towards`);
   return undefined;
@@ -47,13 +92,13 @@ export function commandProblem(action) {
   if (record(action) && action.on_full !== undefined && (action.kind === 'dig' || action.kind === 'grade')) {
     return { field: at + '.on_full', reason: 'on_full works in programs only; use program_set with the next step after it' };
   }
-  return worldStepProblem(action, at, false) ?? actionProblem(action, at, { deploy: true, extra: ['build'], omit: ['wait', 'load'], omitKeys: ['on_full'] }) ??
+  return worldStepProblem(action, at, false) ?? actionProblem(action, at, { deploy: true, extra: ['build', 'refine'], omit: ['wait', 'load'], omitKeys: ['on_full'] }) ??
     { field: at, reason: 'not an action this machine takes' };
 }
 
 /** Why program_set refused `steps` with `code`: { field, reason, detail }. */
 export function worldProgramProblem(steps, code, options) {
-  const found = programProblem(steps, 'steps', { ...options, extra: ['build'], leaf: (v, at) => worldStepProblem(v, at, true) });
+  const found = programProblem(steps, 'steps', { ...options, extra: ['build', 'refine'], leaf: (v, at) => worldStepProblem(v, at, true) });
   if (found?.code === code) return { field: found.field, reason: found.reason, ...(found.detail && { detail: found.detail }) };
   return { field: 'steps', reason: code === 'program_limit' ? 'the program is too large' : 'not a valid program; see the guide for step shapes' };
 }
@@ -78,8 +123,21 @@ function stepTarget(site, thing, spec, step, at, full) {
     if (!other) return full ? { field: at + '.to', ...nobody(site, step.to) } : null;
     if (other.id === thing.id) return { field: at + '.to', code: 'no_receiver', reason: 'a machine cannot transfer to itself', detail: { thing: other.id } };
     if (held(other)) return null;
-    const hopper_m3 = site.model(other.design_id).hopper_m3 ?? 0;
-    if (!(hopper_m3 > 0)) return { field: at + '.to', code: 'no_receiver', reason: `${other.id} has no hopper to take soil`, detail: { thing: other.id, kind: other.kind, ...numbers(other, { hopper_m3: 0 }) } };
+    const m = site.model(other.design_id), hopper_m3 = m.hopper_m3 ?? 0, tank_m3 = m.tank_m3 ?? 0;
+    if (step.resource && isFluid(step.resource)) {
+      if (!(tank_m3 > 0)) {
+        return { field: at + '.to', code: 'no_receiver', reason: `${other.id} has no tank to take ${step.resource}`,
+          detail: { thing: other.id, kind: other.kind, ...numbers(other, { tank_m3: 0 }) } };
+      }
+    } else if (step.resource === 'soil' || (step.resource && isSolidResource(step.resource))) {
+      if (!(hopper_m3 > 0)) {
+        return { field: at + '.to', code: 'no_receiver', reason: `${other.id} has no hopper to take ${step.resource}`,
+          detail: { thing: other.id, kind: other.kind, ...numbers(other, { hopper_m3: 0 }) } };
+      }
+    } else if (!(hopper_m3 > 0 || tank_m3 > 0)) {
+      return { field: at + '.to', code: 'no_receiver', reason: `${other.id} has no hopper or tank to take cargo`,
+        detail: { thing: other.id, kind: other.kind, ...numbers(other, { hopper_m3: 0, tank_m3: 0 }) } };
+    }
   } else if (step.kind === 'discharge') {
     const other = site.things.get(step.to);
     if (!other) return full ? { field: at + '.to', ...nobody(site, step.to) } : null;
@@ -128,7 +186,11 @@ function stepTarget(site, thing, spec, step, at, full) {
     }
   } else if (step.kind === 'build') {
     const found = buildRefusal(site, thing, spec, step.design_id, { full });
-    if (found) return { field: at + (found.stop === 'design_not_found' || found.stop === 'no_room' || found.stop === 'placement_on_rented_plot' ? '.design_id' : '.kind'),
+    if (found) return { field: at + (found.stop === 'design_not_found' || found.stop === 'no_room' || found.stop === 'placement_on_rented_plot' || found.stop === 'earth_only_component' ? '.design_id' : '.kind'),
+      code: found.stop, reason: found.reason, detail: found.detail };
+  } else if (step.kind === 'refine') {
+    const found = refineRefusal(site, thing, spec, step, { full });
+    if (found) return { field: at + (found.stop === 'wrong_apparatus' || found.stop === 'storage_full' ? '.recipe' : '.kind'),
       code: found.stop, reason: found.reason, detail: found.detail };
   }
   return null;
@@ -169,7 +231,7 @@ export function validateWorldProgram(program, options) {
     return list.map((step) => {
       if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
       let checked = step;
-      if (validBuild(step, true) || validEscapeDig(step, true)) {
+      if (validBuild(step, true) || validRefine(step, true) || validEscapeDig(step, true)) {
         hasWorldAction = true;
         checked = { kind: 'go_to', pos: [0, 0], ...(step.on !== undefined && { on: step.on }) };
       }

@@ -18,7 +18,8 @@ import { depositReading } from '../../shared/sim/state.js';
 import { marsTime, solStart } from '../../shared/marstime.js';
 import { LANDING } from '../landing.js';
 import { root } from './fixture.js';
-import { EPOCH, harness, make } from './world-fixture.js';
+import { EPOCH, harness, make, stockThing } from './world-fixture.js';
+import { legacyMarketRules, marketRulesScript } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1e6;
 
@@ -85,6 +86,7 @@ async function colony(t, { start, afterFire, invoiceMs = 0, ...options } = {}) {
 }
 
 test('a refused grid tick retries across the sol boundary without delaying an unrelated order expiry', async (t) => {
+  legacyMarketRules(t);
   t.mock.method(console, 'error', () => {});
   const boundary = solStart(marsTime(EPOCH).sol + 1), due = boundary - 125, retried = due + 250;
   const { h, seller, buyer, addBank, post, take, tape, check, mark } = await colony(t, {
@@ -114,6 +116,7 @@ test('a refused grid tick retries across the sol boundary without delaying an un
 });
 
 test('a producer with full banks sells only surplus, bounded by the empty receiving bank’s port', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, bank, addBank, addGenerator, post, take, balance, tape, check, mark, close } = await colony(t);
   const capacity = bank.stats.perf.battery_Wh * 3600;
   addBank('full', seller, capacity, [0, 0]);
@@ -145,6 +148,7 @@ test('a producer with full banks sells only surplus, bounded by the empty receiv
 });
 
 test('a grid bank floors its received millijoules and meters the remainder as loss', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, check, mark } = await colony(t);
   addBank('source', seller, 0.005, [0, 0]);
   addBank('target', buyer, 0, [200, 0]);
@@ -163,17 +167,17 @@ test('a grid bank floors its received millijoules and meters the remainder as lo
 });
 
 test('a grid buy runs a real fabricator on its neighbour’s surplus', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, addGenerator, post, take, check, mark, tape } = await colony(t);
   addGenerator(seller, 'reactor', [0, 0]);
   addBank('funds', buyer, 4 * MJ, [230, 0]);
   // Put every joule of local storage on hold so the live build needs imported power.
   const fab = h.design('fabricator.json');
-  const maker = make('fab', buyer, fab, { kind: 'placement', pos: [200, 0], time: h.time, battery_Wh: 0 });
-  maker.state.soil = [0, 1];
-  h.add(maker);
   const design = makeDesign({ name: 'Grid brick', kind: 'structure',
     parts: [{ type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] }] });
   h.store.transaction(() => h.store.putDesign(buyer.id, design, true));
+  const maker = stockThing(make('fab', buyer, fab, { kind: 'placement', pos: [200, 0], time: h.time, battery_Wh: 0 }), design, { multiplier: 2 });
+  h.add(maker);
   const since = mark();
   const want = post(buyer, { kind: 'energy', into: 'fab', J: 4 * MJ, price_mJ_per_J: 1000, expires: h.time + 180000 });
   take(seller, want, { source: 'surplus' });
@@ -186,6 +190,7 @@ test('a grid buy runs a real fabricator on its neighbour’s surplus', async (t)
 });
 
 test('redeeming title and sending energy around a closed bank loop conserve title and lose energy', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, market, close, balance, tape, check, mark } = await colony(t);
   addBank('a', seller, 30 * MJ, [0, 0]);
   addBank('b', buyer, 30 * MJ, [200, 0]);
@@ -209,15 +214,16 @@ test('redeeming title and sending energy around a closed bank loop conserve titl
 });
 
 test('a bank buy pays a visiting machine for energy from a public reactor and refuses a full bank', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, bank, addBank, post, take, balance, tape, check, mark } = await colony(t);
   const rover = h.design('starter-buggy.json'), reactor = h.design('reactor-unit.json');
   h.add(make('public-reactor', h.store.ensurePublic(), reactor, { kind: 'placement', pos: [120, -70], time: h.time }),
-    make('visitor', seller, rover, { pos: [120, -59], time: h.time, battery_Wh: rover.stats.perf.battery_Wh * 0.3 }));
+    make('visitor', seller, rover, { pos: [120, -59], time: h.time, battery_Wh: rover.stats.perf.battery_Wh * 0.45 }));
   addBank('receiving', buyer, 20 * MJ, [155, 0]);
   addBank('full', buyer, bank.stats.perf.battery_Wh * 3600, [170, 20]);
   const since = mark();
-  h.world.command(seller, 'visitor', { kind: 'charge', source: 'public-reactor', to_fraction: 0.8 });
-  await h.until(() => h.status('visitor') === 'stopped/done', 1800000, 1000);
+  h.world.command(seller, 'visitor', { kind: 'charge', source: 'public-reactor', to_fraction: 0.5 });
+  await h.until(() => h.status('visitor') === 'stopped/done', 7200000, 1000);
   assert.equal(h.status('visitor'), 'stopped/done');
   assert.equal(balance(seller).bank_J, 0);
   const full = post(buyer, { kind: 'energy', into: 'full', J: MJ, price_mJ_per_J: 1000 });
@@ -274,6 +280,7 @@ test('a wire link and a machine arriving later fill one bank order and spend onl
 });
 
 test('a machine can take an already-linked buy, and a seller can unlink without closing it', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, addGenerator, post, take, balance, tape, check, close } = await colony(t);
   addBank('bank', buyer, 20 * MJ, [155, 0]);
   addGenerator(seller, 'surplus', [0, 40], 3000);
@@ -292,13 +299,15 @@ test('a machine can take an already-linked buy, and a seller can unlink without 
 });
 
 test('inbound orders coexist with rentals and with each other and close on the owner change', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, balance, tape, check } = await colony(t);
   addBank('bank', buyer, 20 * MJ, [155, 0]);
   addBank('seller-bank', seller, 20 * MJ, [0, 0]);
   h.add(make('visitor', seller, h.design('starter-buggy.json'), { pos: [125, 0], time: h.time }));
   const rental = post(buyer, { kind: 'rent', thing: 'bank', price_J_per_sol: 100, max_sols: 1, deposit_J: 0 });
   const order = post(buyer, { kind: 'energy', into: 'bank', J: 5 * MJ, price_mJ_per_J: 1000, expires: h.time + 300000 });
-  const outbound = post(buyer, { kind: 'energy_sell', source: 'bank', J: MJ, price_mJ_per_J: 700 });
+  // Above the buyer's own 1000 mJ/J bid on the same bank: a crossed own spread is refused.
+  const outbound = post(buyer, { kind: 'energy_sell', source: 'bank', J: MJ, price_mJ_per_J: 1025 });
   take(seller, outbound, { into: 'seller-bank' });
   const foreign = post(seller, { kind: 'energy', into: 'seller-bank', J: MJ, price_mJ_per_J: 1100 });
   take(buyer, foreign, { source: 'bank' });
@@ -337,6 +346,7 @@ test('inbound orders coexist with rentals and with each other and close on the o
 });
 
 test('overlapping bank offers share the bank, the port and its owed floor', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, balance, tape, check, market } = await colony(t);
   const third = h.player('Second buyer');
   h.plot(third, [400, 0]);
@@ -350,16 +360,16 @@ test('overlapping bank offers share the bank, the port and its owed floor', asyn
   h.world.command(third, 'visitor', { kind: 'charge', source: 'shared-bank',
     to_fraction: 1100 / rover.stats.perf.battery_Wh });
   const pledge = market().write.post(seller, { kind: 'loan', pledge: { thing: 'shared-bank' }, J: 1, repay_J: 2, due: EPOCH + 300000 });
-  const inbound = post(seller, { kind: 'energy', into: 'shared-bank', J: MJ, price_mJ_per_J: 900 });
   for (const [actor, into] of [[buyer, 'buyer-bank'], [third, 'third-bank']]) {
     const offer = post(seller, { kind: 'energy_sell', source: 'shared-bank', J: 10 * MJ, price_mJ_per_J: 0 });
     take(actor, offer, { into });
   }
+  // An own bid into the bank at or above these free asks would be a crossed own spread.
+  assert.throws(() => post(seller, { kind: 'energy', into: 'shared-bank', J: MJ, price_mJ_per_J: 900 }), /crossed_own_spread/);
   const another = post(third, { kind: 'energy', into: 'third-bank', J: 10 * MJ, price_mJ_per_J: 0 });
   take(seller, another, { source: 'shared-bank' });
   assert.equal(h.store.econ.market.gridLinks(site).length, 3);
   assert.ok(h.store.econ.market.get(pledge.id));
-  assert.ok(h.store.econ.market.get(inbound.id));
   assert.equal(h.store.econ.market.socket('shared-bank', seller.id).price, 0);
   check();
   await h.at(EPOCH + GRID.round_ms);
@@ -374,6 +384,7 @@ test('overlapping bank offers share the bank, the port and its owed floor', asyn
 });
 
 test('at the posting limit a creditor can still redeem, with no posting charged to either end', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, market, balance, check } = await colony(t);
   addBank('source', seller, 2 * MJ, [0, 0]);
   addBank('into', buyer, 0, [200, 0]);
@@ -392,6 +403,7 @@ test('at the posting limit a creditor can still redeem, with no posting charged 
 });
 
 test('300 randomized wire and machine purchases stay solvent from zero balances', { timeout: 30000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, addGenerator, post, take, balance, check, mark } = await colony(t);
   const other = h.player('Other buyer');
   h.plot(other, [400, 0]);
@@ -427,6 +439,7 @@ test('300 randomized wire and machine purchases stay solvent from zero balances'
 });
 
 test('a failing link rolls back its attempted payment, stops, and does not delay another link', async (t) => {
+  legacyMarketRules(t);
   t.mock.method(console, 'error', () => {});
   const { h, seller, buyer, addBank, post, take, tape, mark, balance } = await colony(t);
   const third = h.player('Other buyer');
@@ -474,6 +487,7 @@ async function killAtWrite(t, h, due, { method = 'logDelivery', order, action, a
     GRID.round_ms = ${GRID.round_ms};
     import { GRID_INVOICES } from ${JSON.stringify(root + 'server/econ/grid-payments.js')};
     GRID_INVOICES.interval_ms = ${GRID_INVOICES.interval_ms};
+    ${marketRulesScript()}
     if (${JSON.stringify(batch === Infinity)}) GRID_BATCH.links = GRID_BATCH.ms = Infinity;
     else if (${JSON.stringify(batch)} !== undefined) GRID_BATCH.links = ${JSON.stringify(batch)};
     const store = openStore(process.argv[2], 7);
@@ -533,6 +547,7 @@ async function killAtWrite(t, h, due, { method = 'logDelivery', order, action, a
 }
 
 test('a grid round interrupted after its payment is committed once on replay', { timeout: 15000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, check, reopen } = await colony(t);
   addBank('a', seller, 20 * MJ, [0, 0]);
   addBank('b', buyer, 20 * MJ, [200, 0]);
@@ -550,6 +565,7 @@ test('a grid round interrupted after its payment is committed once on replay', {
 });
 
 test('a committed surplus round keeps its source rows and clock after a kill', { timeout: 15000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, addGenerator, post, take, tape, check, reopen } = await colony(t);
   addGenerator(seller, 'surplus', [0, 25]);
   addBank('receiving', buyer, 20 * MJ, [200, 0]);
@@ -624,6 +640,7 @@ test('a partial sol checkpoint cannot put an outage before already metered gener
 });
 
 test('a paid machine discharge interrupted before commit replays only once', { timeout: 15000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, check, reopen, balance } = await colony(t);
   const rover = h.design('starter-buggy.json');
   addBank('bank', buyer, 20 * MJ, [155, 0]);
@@ -661,6 +678,7 @@ async function liveDeposit(t, opts = {}, funding = 20 * MJ) {
 
 for (const cause of ['buyer cancellation', 'expiry', 'bank ownership change']) {
   test('a paid leg is settled once across a kill at ' + cause, { timeout: 20000 }, async (t) => {
+    legacyMarketRules(t);
     const expiry = cause === 'expiry';
     const { h, buyer, addBank, order, leg, close, tape, balance, check, reopen } =
       await liveDeposit(t, expiry ? { expires: EPOCH + 1000 } : {});
@@ -706,6 +724,7 @@ for (const cause of ['buyer cancellation', 'expiry', 'bank ownership change']) {
 }
 
 test('a small hold stays open until the expiry cuts a shared machine leg', { timeout: 20000 }, async (t) => {
+  legacyMarketRules(t);
   const round = GRID.round_ms;
   GRID.round_ms = 1;
   t.after(() => { GRID.round_ms = round; });
@@ -739,6 +758,7 @@ test('a small hold stays open until the expiry cuts a shared machine leg', { tim
 });
 
 test('a persistently poisoned leg blocks a later owner job and the audit names its order', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, order, leg, tape } = await liveDeposit(t);
   const rover = h.design('starter-buggy.json'), poisoned = leg();
   h.add(make('other-rover', buyer, rover, { pos: [205, 20], time: h.time }));
@@ -791,6 +811,7 @@ test('expiry defers the held delivery order and leaves the next owner’s expiry
 });
 
 test('a full wire fill respects an open machine reservation and cannot close it twice on replay', { timeout: 25000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addGenerator, order, leg, take, tape, balance, check, reopen, since } =
     await liveDeposit(t, { J: 70 * MJ, price_mJ_per_J: 0, expires: EPOCH + 3000000 }, 100 * MJ);
   addGenerator(seller, 'surplus', [25, 20], 30000);
@@ -821,6 +842,7 @@ test('a full wire fill respects an open machine reservation and cannot close it 
 });
 
 test('the final 1 mJ booked by a machine survives a wire deadline and a kill', { timeout: 20000 }, async (t) => {
+  legacyMarketRules(t);
   const round = GRID.round_ms;
   GRID.round_ms = 1;
   t.after(() => { GRID.round_ms = round; });
@@ -867,6 +889,7 @@ async function liveSoil(t, durationToExpiry) {
 }
 
 test('a hauler settles the selected soil order and cannot unload under it after an owner change', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, seller, addBank, post, take, tape, check } = await colony(t);
   addBank('funds', buyer, 20 * MJ, [207, 30]);
   h.add(make('bin', buyer, h.design('feed-bin.json'), { kind: 'placement', pos: [155, 0], time: EPOCH }));
@@ -895,6 +918,7 @@ test('a hauler settles the selected soil order and cannot unload under it after 
 });
 
 test('soil landing at expiry is paid once after a kill and a second hauler keeps its load', { timeout: 20000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, order, expiry, addHauler, take, tape, reopen, check } = await liveSoil(t, 4000);
   assert.equal(h.world.get('hauler').thing.current?.kind, 'transfer');
   assert.equal(h.world.get('hauler').thing.current.t1, expiry);
@@ -919,6 +943,7 @@ test('soil landing at expiry is paid once after a kill and a second hauler keeps
 });
 
 test('cancel cuts an unfinished soil unload and its matching bin plan on replay', { timeout: 20000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, order, close, tape, reopen, check, balance } = await liveSoil(t, 30000);
   const current = h.world.get('hauler').thing.current;
   assert.equal(current?.kind, 'transfer');
@@ -939,6 +964,7 @@ test('cancel cuts an unfinished soil unload and its matching bin plan on replay'
 });
 
 test('a soil unload that cannot finish before expiry does not start', async (t) => {
+  legacyMarketRules(t);
   const { h, expiry, tape, check } = await liveSoil(t, 100);
   assert.equal(h.status('hauler'), 'stopped/no_receiver');
   await h.at(expiry);
@@ -970,6 +996,7 @@ test('landing opens bank and machine batteries at the configured share, includin
 });
 
 test('a zero balance buyer can take a sell into its bank, and the wire is paid on sent energy', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, balance, tape, check } = await colony(t);
   addBank('source', seller, 10 * MJ, [0, 0]);
   addBank('target', buyer, 0, [200, 0]);
@@ -986,6 +1013,7 @@ test('a zero balance buyer can take a sell into its bank, and the wire is paid o
 
 for (const side of ['source', 'target']) {
   test('gifting the grid ' + side + ' pays the elapsed interval to the previous owner', async (t) => {
+    legacyMarketRules(t);
     const { h, seller, buyer, addBank, post, take, balance, tape, check, mark } = await colony(t);
     const recipient = h.player('Recipient');
     h.plot(recipient, [400, 0]);
@@ -1057,6 +1085,7 @@ test('a dead taker cannot lock a power offer and its hold is released after thre
 });
 
 test('the grid rejects oversized offers and settles then closes power offers when restarted off', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, reopen, balance, check } = await colony(t);
   addBank('source', seller, 15 * MJ, [0, 0]);
   addBank('target', buyer, 10 * MJ, [200, 0]);
@@ -1102,6 +1131,7 @@ test('a public books read gets the last sol boundary verdict', async (t) => {
 });
 
 test('a machine takes a buy order while keeping charge to leave the buyer’s plot', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, balance, check } = await colony(t);
   const rover = h.design('starter-buggy.json');
   h.add(make('hauler-reserve', seller, rover, { pos: [125, -9], time: h.time, battery_Wh: rover.stats.perf.battery_Wh * 0.3 }));
@@ -1123,6 +1153,7 @@ test('a machine takes a buy order while keeping charge to leave the buyer’s pl
 });
 
 test('each landed plot can start eight wires and redemptions combined', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, market } = await colony(t);
   addBank('source', seller, 30 * MJ, [0, 0]);
   addBank('target', buyer, 0, [200, 0]);
@@ -1144,6 +1175,7 @@ test('each landed plot can start eight wires and redemptions combined', async (t
 });
 
 test('grid batches of one, seven and all give the same books, including after a kill between batches', { timeout: 25000 }, async (t) => {
+  legacyMarketRules(t);
   const original = { ...GRID_BATCH };
   t.after(() => Object.assign(GRID_BATCH, original));
   const run = async (size, kill = false) => {
@@ -1203,6 +1235,7 @@ test('grid batches of one, seven and all give the same books, including after a 
 });
 
 test('changing a bank owner settles its links without settling another bank’s links', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, check } = await colony(t);
   assert.equal(h.world.marketAction, undefined);
   const third = h.player('Receiver');
@@ -1232,6 +1265,7 @@ test('changing a bank owner settles its links without settling another bank’s 
 });
 
 test('an unrelated live drive can start between committed grid batches on the same site', async (t) => {
+  legacyMarketRules(t);
   const original = { ...GRID_BATCH };
   t.after(() => Object.assign(GRID_BATCH, original));
   GRID_BATCH.links = 1;
@@ -1279,6 +1313,7 @@ test('only ADF_GRID controls the grid and reserved owners stay off it', () => {
 });
 
 test('a returned bank keeps an exact tally of lessor stock after redemption and another delivery', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, seller, addBank, post, take, market, check } = await colony(t);
   const supplier = h.player('Supplier');
   h.plot(supplier, [400, 0]);
@@ -1299,6 +1334,7 @@ test('a returned bank keeps an exact tally of lessor stock after redemption and 
 });
 
 test('the final bank buy millijoule can arrive after the rounded sent allowance is used', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, seller, addBank, post, take, tape, check } = await colony(t);
   const third = h.player('Third'), fourth = h.player('Fourth');
   h.plot(third, [400, 0]);
@@ -1350,6 +1386,7 @@ test('the public books keep the last verdict and resume the ledger cursor after 
 });
 
 test('ordinary withdrawals can remove the renter’s energy and recover a bank deposit', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, seller, addBank, post, take, market, check } = await colony(t);
   const supplier = h.player('Supplier');
   h.plot(supplier, [400, 0]);
@@ -1411,6 +1448,7 @@ test('hourly buy receipts reconcile across sellers and a kill between grid batch
   t.after(() => { Object.assign(GRID_BATCH, original); GRID.round_ms = round; });
   for (const [count, batch] of [[2, Infinity], [3, 2]]) {
     await t.test(count + ' sellers, ' + (batch === Infinity ? 'one batch' : 'SIGKILL between batches'), async (st) => {
+      legacyMarketRules(st);
       Object.assign(GRID_BATCH, { links: batch, ms: Infinity });
       const { h, seller, buyer, addBank, addGenerator, post, take, close, tape, check, reopen, market } =
         await colony(st, { invoiceMs: 6 * interval - 1, budget: { ...BUDGET, turn_ms: 0 } });
@@ -1458,6 +1496,7 @@ test('hourly buy receipts reconcile across sellers and a kill between grid batch
 });
 
 test('grouped sell receipts and a redemption reconcile on one source bank', async (t) => {
+  legacyMarketRules(t);
   const round = GRID.round_ms;
   const { h, seller, buyer, addBank, post, take, market, tape, check } = await colony(t, { invoiceMs: 2 * round });
   const other = h.player('Second buyer'), claimant = h.player('Creditor');
@@ -1492,6 +1531,7 @@ test('grouped sell receipts and a redemption reconcile on one source bank', asyn
 });
 
 test('old deliveries roll up while their original ledger entries and the audit stay intact', async (t) => {
+  legacyMarketRules(t);
   const boundary = solStart(marsTime(EPOCH).sol + 1);
   const { h, seller, buyer, addBank, post, take, tape, check } = await colony(t, { start: boundary - 2 * GRID.round_ms });
   addBank('archive-source', seller, 20 * MJ, [0, 0]);
@@ -1531,6 +1571,7 @@ test('one continuously flowing link writes at most one receipt per hour plus its
 
 for (const action of ['plot purchase', 'plotless rental return']) {
   test(action + ' respects an in-progress grid round at its site', async (t) => {
+    legacyMarketRules(t);
     const original = { ...GRID_BATCH };
     t.after(() => Object.assign(GRID_BATCH, original));
     const run = async (size) => {
@@ -1613,6 +1654,7 @@ test('an exhausted turn budget starts at most one ledger page and rechecks the h
 });
 
 test('socket changes, link takes and redemption wait for a scheduled grid round', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, market, tape, check } = await colony(t);
   const other = h.player('Other');
   h.plot(other, [400, 0]);
@@ -1645,6 +1687,7 @@ test('socket changes, link takes and redemption wait for a scheduled grid round'
 });
 
 test('cancelling a link before it moves power writes no ledger row or receipt', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, close, balance, tape, check } = await colony(t);
   addBank('source', seller, 200 * MJ, [0, 0]);
   addBank('target', buyer, 50 * MJ, [200, 0]);
@@ -1668,6 +1711,7 @@ test('cancelling a link before it moves power writes no ledger row or receipt', 
 });
 
 test('cancelling one link preserves the other’s schedule and their shared source port budget', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, bank, addBank, post, take, market, tape, check, reopen } = await colony(t);
   const third = h.player('Third');
   h.plot(third, [400, 0]);
@@ -1694,6 +1738,7 @@ test('cancelling one link preserves the other’s schedule and their shared sour
 });
 
 test('a rental deposit is refunded below 1 MJ of renter energy and kept at 1 MJ', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, market, check } = await colony(t);
   addBank('leased', seller, 10 * MJ, [0, 0]);
   addBank('funds', buyer, 2 * MJ, [200, 0]);

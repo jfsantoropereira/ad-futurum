@@ -447,7 +447,7 @@ export function createAccountForm({ session, root, layers, hud }) {
       };
 
       row.replaceChildren(button(TEXT.done, close), keys);
-      layout(...TEXT.about.map(paragraph), element('h2', 'play-heading', TEXT.heading), link, note, whole);
+      layout(element('h2', 'play-heading', TEXT.heading), link, note, whole, ...TEXT.about.map(paragraph));
       view.scrollTop = 0;
       title.focus({ preventScroll: true });
       void load(false);

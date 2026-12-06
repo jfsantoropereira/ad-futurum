@@ -1,9 +1,11 @@
 // Playtest fixes in the world engine that explain refusals and stops: C1, C6, C7, C8, C2, N6, N7, D3, N4, C9 (PLAYTEST.md).
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PUBLIC } from '../../shared/constants.js';
 import { validateProgram, validAction } from '../../shared/sim/program.js';
 import { actionProblem, meant, programProblem } from '../../shared/sim/explain.js';
 import { EPOCH, harness, make } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero';
 
@@ -370,7 +372,7 @@ test('C2: dig_blocked says which lanes were passed over and why; no_charge says 
   assert.equal(flat.detail.why, 'the battery is empty');
 });
 
-test('N7: a machine that charges under 1 kW is told the public reactors\' floor, with both numbers', async (t) => {
+test('N7: a machine that charges under floor_W is told the public reactors\' floor, with both numbers', async (t) => {
   const { h, owner } = await colony(t);
   const pub = h.player('PUBLIC');
   const { makeDesign } = await import('../input.js');
@@ -379,14 +381,14 @@ test('N7: a machine that charges under 1 kW is told the public reactors\' floor,
   h.add(make('public-reactor', pub, design, { kind: 'placement', pos: [-300, 0] }));
   const slow = h.design('starter-buggy.json', (d) => {
     d.name = 'Slow charger';
-    for (const part of d.parts) if (part.type === 'battery') part.size = part.size.map((v) => v * 0.25);
+    for (const part of d.parts) if (part.type === 'battery') part.size = part.size.map((v) => v * 0.15);
   });
   h.add(make('slow', owner, slow, { pos: [20, 20] }));
   const charge_W = slow.stats.perf.battery_max_W;
-  assert.ok(charge_W > 0 && charge_W < 1000, String(charge_W));
+  assert.ok(charge_W > 0 && charge_W < PUBLIC.floor_W, String(charge_W));
   const error = refused(() => h.world.command(owner, 'slow', { kind: 'charge', source: 'public-reactor' }));
   assert.equal(error.message, 'no_charge');
-  assert.deepEqual(error.detail, { thing: 'public-reactor', charge_W, floor_W: 1000 });
+  assert.deepEqual(error.detail, { thing: 'public-reactor', charge_W, floor_W: PUBLIC.floor_W });
 });
 
 test('C9: site_things and site_changes give compact rows when asked, and today\'s rows otherwise', async (t) => {
@@ -462,6 +464,7 @@ test('C9 review: a null options argument reads as none', async (t) => {
 });
 
 test('C2 review: a crossing given up for want of battery says so, not the battery\'s detail alone', async (t) => {
+  legacyMarketRules(t);
   const { makeMarket, makeMarketRuntime } = await import('../econ/market.js');
   let runtime;
   const h = await harness(t, { socket: (...a) => runtime?.socket(...a) ?? null, owed: (...a) => runtime?.bankFloor(...a) ?? 0, meter: (...a) => runtime?.meter(...a) });
@@ -660,7 +663,7 @@ test('C2 runtime: no_charge at a public reactor (N7), from a machine, and an emp
   h.store.transaction(() => h.store.putDesign(pub.id, reactor, true));
   const slow = h.design('starter-buggy.json', (d) => {
     d.name = 'Slow charger';
-    for (const part of d.parts) if (part.type === 'battery') part.size = part.size.map((v) => v * 0.25);
+    for (const part of d.parts) if (part.type === 'battery') part.size = part.size.map((v) => v * 0.15);
   });
   const buggy = h.design('starter-buggy.json'), bank = h.design('battery-bank.json');
   h.add(make('public-reactor', pub, reactor, { kind: 'placement', pos: [-300, 0] }),
@@ -673,7 +676,7 @@ test('C2 runtime: no_charge at a public reactor (N7), from a machine, and an emp
     h.status('hungry') === 'waiting/charger_empty', 600000, 2000);
   const slowRow = h.world.get('slow').thing;
   assert.equal(slowRow.reason, 'no_charge');
-  assert.deepEqual([slowRow.detail.charge_W, slowRow.detail.floor_W], [slow.stats.perf.battery_max_W, 1000]);
+  assert.deepEqual([slowRow.detail.charge_W, slowRow.detail.floor_W], [slow.stats.perf.battery_max_W, PUBLIC.floor_W]);
   const wrong = h.world.get('wrong').thing;
   assert.equal(wrong.reason, 'no_charge');
   assert.match(wrong.detail.why, /neither a bank nor a generator/);

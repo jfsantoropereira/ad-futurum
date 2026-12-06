@@ -184,13 +184,65 @@ function standIn(design, keep, span, high, limit = FAR_TRIS) {
   if (keep) b.nodes.forEach((node, i) => { if (node && !keep(b.parts[i], i)) node.removeFromParent(); });
   b.group.updateMatrixWorld(true);
   const bulbNodes = new Set(b.lights.map((l) => l.object));
+  // Coalesce flat multi-panel solar arrays into solid solar-blue decks so 30-225 panel
+  // fields never get half-dropped by FAR_TRIS (which made them look clipped/Swiss-cheesed).
+  const flatPanels = [];
+  const mergedSolarNodes = new Set();
+  const one = new THREE.Box3();
+  b.nodes.forEach((node, i) => {
+    const part = b.parts[i];
+    if (!node?.parent || part?.type !== 'solar_panel') return;
+    one.setFromObject(node);
+    if (one.isEmpty() || one.max.y - one.min.y >= 0.45) return;
+    let col = null;
+    node.traverse((o) => { if (!col && o.isMesh && o.material && !o.material.transparent) col = o.material.color; });
+    if (!col) return;
+    flatPanels.push({
+      node,
+      minX: one.min.x, maxX: one.max.x, minY: one.min.y, maxY: one.max.y, minZ: one.min.z, maxZ: one.max.z,
+      rgba: [toByte(col.r), toByte(col.g), toByte(col.b), 0],
+    });
+  });
+  const solarDecks = [];
+  if (flatPanels.length >= 4) {
+    const n = flatPanels.length;
+    const parent = Int32Array.from({ length: n }, (_, i) => i);
+    const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+    const unite = (a, bIdx) => { const ra = find(a), rb = find(bIdx); if (ra !== rb) parent[ra] = rb; };
+    const GAP_XZ = 1.2, GAP_Y = 0.35;
+    for (let i = 0; i < n; i++) {
+      const a = flatPanels[i];
+      for (let j = i + 1; j < n; j++) {
+        const q = flatPanels[j];
+        if (Math.abs(a.rgba[0] - q.rgba[0]) > 4 || Math.abs(a.rgba[1] - q.rgba[1]) > 4 || Math.abs(a.rgba[2] - q.rgba[2]) > 4) continue;
+        if (a.minX <= q.maxX + GAP_XZ && a.maxX + GAP_XZ >= q.minX &&
+            a.minZ <= q.maxZ + GAP_XZ && a.maxZ + GAP_XZ >= q.minZ &&
+            a.minY <= q.maxY + GAP_Y && a.maxY + GAP_Y >= q.minY) {
+          unite(i, j);
+        }
+      }
+    }
+    const groups = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = find(i), p = flatPanels[i];
+      mergedSolarNodes.add(p.node);
+      let g = groups.get(r);
+      if (!g) { g = { minX: p.minX, maxX: p.maxX, minY: p.minY, maxY: p.maxY, minZ: p.minZ, maxZ: p.maxZ, rgba: p.rgba }; groups.set(r, g); }
+      else {
+        if (p.minX < g.minX) g.minX = p.minX; if (p.maxX > g.maxX) g.maxX = p.maxX;
+        if (p.minY < g.minY) g.minY = p.minY; if (p.maxY > g.maxY) g.maxY = p.maxY;
+        if (p.minZ < g.minZ) g.minZ = p.minZ; if (p.maxZ > g.maxZ) g.maxZ = p.maxZ;
+      }
+    }
+    for (const g of groups.values()) solarDecks.push(g);
+  }
   const size = new THREE.Vector3(), scale = new THREE.Vector3(), mid = new THREE.Vector3(), v = new THREE.Vector3(), n = new THREE.Vector3();
   const normal = new THREE.Matrix3();
   const parts = [];
   let total = 0;
   b.group.traverse((o) => {
     if (!o.isMesh || !o.geometry || o.material.transparent || o.material.isMeshBasicMaterial) return;
-    for (let q = o.parent; q; q = q.parent) if (bulbNodes.has(q)) return;
+    for (let q = o.parent; q; q = q.parent) if (bulbNodes.has(q) || mergedSolarNodes.has(q)) return;
     const g = o.geometry;
     if (!g.boundingBox) g.computeBoundingBox();
     g.boundingBox.getSize(size);
@@ -224,6 +276,13 @@ function standIn(design, keep, span, high, limit = FAR_TRIS) {
   disposeDesignObject(b.group);
   const out = soup();
   let tris = 0;
+  for (const g of solarDecks) {
+    const hx = Math.max(0.1, (g.maxX - g.minX) / 2);
+    const hy = Math.max(FAR_THICK / 2, (g.maxY - g.minY) / 2);
+    const hz = Math.max(0.1, (g.maxZ - g.minZ) / 2);
+    out.box([(g.minX + g.maxX) / 2, (g.minY + g.maxY) / 2, (g.minZ + g.maxZ) / 2], [hx, hy, hz], STANCHION_AX, g.rgba);
+    tris += 12;
+  }
   // Long members first among equals: an outline is made of them.
   for (const part of parts.sort((x, y) => (y.area + 0.2 * y.long * y.long) - (x.area + 0.2 * x.long * x.long))) {
     // (left off: what is neither a fair share of the skin nor long against the design's length or its height)
@@ -265,11 +324,82 @@ function panelRow(design, b) {
   return { x0: box.min.x, x1: box.max.x, z0: box.min.z, z1: box.max.z, top: box.max.y, low: box.min.y, lean: lean >= 0 ? 1 : -1, rgba: [toByte(colour.r), toByte(colour.g), toByte(colour.b), 0] };
 }
 
+const STANCHION_AX = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+const STANCHION_COL = [64, 68, 76, 0];
+
+/**
+ * Adds dark structural stanchion posts extending below `box.min.y` under solar
+ * panels so arrays lifted clear of sloped/uneven Mars terrain look grounded on
+ * racks rather than floating. Does not alter `box`.
+ */
+function addSolarStanchions(lit, b, box) {
+  const panels = [];
+  const panelBox = new THREE.Box3(), one = new THREE.Box3();
+  b.nodes.forEach((node, i) => {
+    const part = b.parts[i];
+    if (!node?.parent || part?.type !== 'solar_panel') return;
+    panels.push({ node, part });
+    panelBox.union(one.setFromObject(node));
+  });
+  if (!panels.length) return 0;
+  const bs = box.getSize(new THREE.Vector3()), ps = panelBox.getSize(new THREE.Vector3());
+  // Skip tiny panels mounted high on a tall non-solar structure.
+  if (panelBox.min.y > box.min.y + 2.5 && ps.x < bs.x * 0.5 && ps.z < bs.z * 0.5) return 0;
+  const span = Math.max(bs.x, bs.z);
+  const legDepth = Math.min(2.8, Math.max(2.0, 1.8 + span * 0.025));
+  const yBot = box.min.y - legDepth;
+  const placed = [];
+  const p = new THREE.Vector3();
+  let added = 0;
+  const maxPosts = 64;
+  for (const { node, part } of panels) {
+    if (added >= maxPosts) break;
+    const [px = 1, pz = 1] = Array.isArray(part.size) ? part.size : [1, 1];
+    let nx, nz;
+    if (panels.length === 1) {
+      nx = Math.max(2, Math.min(6, Math.round(px / 6) + 1));
+      nz = Math.max(2, Math.min(6, Math.round(pz / 6) + 1));
+    } else {
+      const per = Math.max(1, Math.floor(maxPosts / panels.length));
+      if (per >= 4) {
+        nx = Math.max(2, Math.min(4, Math.round(px / 7) + 1));
+        nz = Math.max(2, Math.min(4, Math.round(pz / 7) + 1));
+        while (nx * nz > per && (nx > 1 || nz > 1)) {
+          if (nx >= nz && nx > 1) nx--; else nz--;
+        }
+      } else if (per >= 2) {
+        nx = px >= pz ? 2 : 1;
+        nz = pz > px ? 2 : 1;
+      } else {
+        nx = 1; nz = 1;
+      }
+    }
+    const mx = nx > 1 ? Math.min(0.45, px * 0.12) : 0;
+    const mz = nz > 1 ? Math.min(0.45, pz * 0.12) : 0;
+    const w = Math.min(0.22, Math.max(0.10, Math.min(px, pz) * 0.03 + 0.08));
+    for (let ix = 0; ix < nx && added < maxPosts; ix++) {
+      const ux = nx === 1 ? 0 : (-px / 2 + mx) + (px - 2 * mx) * (ix / (nx - 1));
+      for (let iz = 0; iz < nz && added < maxPosts; iz++) {
+        const uz = nz === 1 ? 0 : (-pz / 2 + mz) + (pz - 2 * mz) * (iz / (nz - 1));
+        p.set(ux, -0.018, uz).applyMatrix4(node.matrixWorld);
+        const h = p.y - yBot;
+        if (h <= 0.05) continue;
+        if (placed.some(([qx, qz]) => Math.hypot(qx - p.x, qz - p.z) < 0.35)) continue;
+        placed.push([p.x, p.z]);
+        lit.box([p.x, (p.y + yBot) / 2, p.z], [w / 2, h / 2, w / 2], STANCHION_AX, STANCHION_COL);
+        added++;
+      }
+    }
+  }
+  return added * 12;
+}
+
 /**
  * A design's kit. opt.detail: fewer segments on round parts (1 = full).
  * opt.keep(part, index): leave parts out. opt.clip(x, y, z): drop triangles
  * whose middle it accepts (the hole of an open door). opt.lines: keep the drawn
  * edges. opt.hide: take out faces that lie inside other parts.
+ * opt.solarStanchions: add ground-embedding stanchion legs under solar panels.
  * Building the design is one piece of work; the rest is cut up with pause().
  */
 export async function makeKit(design, pause, opt = {}) {
@@ -298,8 +428,10 @@ export async function makeKit(design, pause, opt = {}) {
     if (o.isLineSegments || o.isMesh) drawn.push(o);
   });
   let tris = 0;
-  for (const o of drawn) {
+  for (let di = 0; di < drawn.length; di++) {
+    const o = drawn[di];
     if (o.isLineSegments) {
+      if (opt.lines === false) continue;
       const src = o.geometry.getAttribute('position'), c = o.material.color, to = c.r + c.g + c.b < 0.6 ? dark : pale;
       for (let i = 0; i < src.count; i++) { v.fromBufferAttribute(src, i).applyMatrix4(o.matrixWorld); to.push(v.x, v.y, v.z); }
       continue;
@@ -316,7 +448,9 @@ export async function makeKit(design, pause, opt = {}) {
     const d = [size.x, size.y, size.z].sort((x, y) => x - y);
     let P = g.attributes.position.array, N = g.attributes.normal.array;
     const glows = !!mat.isMeshBasicMaterial;
-    const seen = glows || own ? null : cull(P, N, owner.get(o), covers);
+    const ownNode = owner.get(o);
+    const skipCull = glows || own || ownNode?.userData?.part?.type === 'solar_panel';
+    const seen = skipCull ? null : cull(P, N, ownNode, covers);
     if (seen) { P = seen.pos; N = seen.nrm; }
     if (opt.clip && !glows) {
       const kp = [], kn = [];
@@ -342,8 +476,9 @@ export async function makeKit(design, pause, opt = {}) {
       if (!glows && mat.isMeshToonMaterial && d[0] >= ink[0] && d[2] >= ink[1]) for (let i = 0; i < P.length; i++) inkPos.push(P[i]);
     }
     g.dispose();
-    await pause();
+    if ((di & 7) === 7) await pause();
   }
+  if (opt.solarStanchions && !vehicle) tris += addSolarStanchions(lit, b, box);
   const bulbs = b.lights.map((l) => {
     const at = new THREE.Vector3().setFromMatrixPosition(l.object.matrixWorld);
     return { x: at.x, y: at.y, z: at.z, r: l.part.radius || 0.08, color: l.part.color || null, power_w: l.part.power_w || 40 };
@@ -360,7 +495,7 @@ export async function makeKit(design, pause, opt = {}) {
 const kits = new Map();
 const KIT_LIMIT = 96;
 export function kitFor(design, pause, opt = {}, variant = '') {
-  const key = variant + '|' + (opt.detail ?? 1) + '|' + JSON.stringify(design);
+  const key = variant + '|' + (opt.detail ?? 1) + '|' + (opt.solarStanchions ? 's' : '') + '|' + JSON.stringify(design);
   if (kits.has(key)) return kits.get(key);
   if (kits.size >= KIT_LIMIT) kits.clear();
   const kit = makeKit(design, pause, opt).catch(() => null);

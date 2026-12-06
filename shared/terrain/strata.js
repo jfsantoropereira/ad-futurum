@@ -60,3 +60,28 @@ export function makeLedges(column, softRun = 1.7, hardRun = 0.2) {
     return base * COL_M + inv[j] + (inv[j + 1] - inv[j]) * (t - j);
   };
 }
+
+const smoothstep = (a, b, x) => { let t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); };
+
+/**
+ * What a dig meets at depth_m below the surface at (x, z): the bed of the
+ * column it is in (the same beds the ledges are cut from, at the height
+ * surfaceElev - depth_m) and how much of the surface mantle is still above it.
+ *   overburden_weight   1 in the top 5 cm of ferric dust and lag, 0 by 55 cm
+ *   subsurface_factor   0 in the top 8 cm, 1 by 65 cm: how much the bed itself shows
+ *   depth_band          'surface_dust' | 'shallow_regolith' | 'subsurface_strata' | 'deep_unit'
+ *   layer_index, hardness, tone   the bed, from `column` (makeColumn)
+ */
+export function strataAtDepth(x, z, depth_m, column, phase = 0, surfaceElev = 0) {
+  const d = typeof depth_m === 'number' && depth_m > 0 && depth_m !== Infinity ? depth_m : 0;
+  const y = (Number.isFinite(surfaceElev) ? surfaceElev : 0) - d + (Number.isFinite(phase) ? phase : 0) + bedShift(x, z);
+  const q = y / COL_M, wrapped = (q - Math.floor(q)) * COL_M;
+  let i = Math.floor(wrapped / COL_UNIT_M);
+  i = i < 0 ? 0 : i >= COL_UNITS ? COL_UNITS - 1 : i;
+  const hard = column && column.hard ? column.hard[i] : 0.5, tone = column && column.tone ? column.tone[i] : 0.5;
+  const depth_band = d < 0.15 ? 'surface_dust' : d < 0.45 ? 'shallow_regolith' : d < 1.2 ? 'subsurface_strata' : 'deep_unit';
+  return {
+    depth_m: d, depth_band, layer_index: i, hardness: Number.isFinite(hard) ? hard : 0.5, tone: Number.isFinite(tone) ? tone : 0.5,
+    overburden_weight: 1 - smoothstep(0.05, 0.55, d), subsurface_factor: smoothstep(0.08, 0.65, d),
+  };
+}

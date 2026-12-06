@@ -3,6 +3,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 import { LIMITS, PART_TYPES, formatJ, formatMass } from '../shared/design.js';
 import { PALLET, STARSHIP } from '../shared/constants.js';
+import { MINERAL_KEYS } from '../shared/materials.js';
+import { REFINING_RECIPES } from '../shared/refining.js';
 import { ENTRY_SIDES, PROGRAM_LIMITS, STOP_REASONS } from '../shared/sim/program.js';
 import { SLEEP_FRACTION } from '../shared/sim/state.js';
 import { ApiError, refusal, DESIGN_BYTES, DESIGN_NAME, DESIGN_QUOTA, MANIFEST_MODES, MAX_PREVIEW_SIDE, previewOptions, SITES, VIEWS, YOUNG_QUOTA } from './input.js';
@@ -50,6 +52,15 @@ const HINTS = {
   read_budget: 'Your read budget is spent. Wait and call again.',
   overloaded: 'The server is busy. Wait and call again.',
   throttled: 'Your planning share at this site is used up for now: commands, programs and market writes draw on it. Wait and call again.',
+  earth_only_component: 'Only ISRU-fabricable parts can be built on Mars; import Earth-only parts or redesign without them (see design_validate manufacturability and catalog.material_fabrication).',
+  missing_feedstock: 'Stock the fabricator with the missing refined feedstocks from catalog.recipes; raw dirt cannot be fabricated directly.',
+  missing_input: 'Transfer the required raw ores or intermediate feedstocks/fluids to this refinery before running the recipe.',
+  not_refinery: 'Deploy a structure with an ISRU apparatus part, storage (hopper or tank), computer and starlink.',
+  wrong_apparatus: 'Run this recipe on a refinery equipped with the matching apparatus type from catalog.recipes.',
+};
+// A code that means something else when a machine stops with it (409) than when a design save is refused (507).
+const MACHINE_HINTS = {
+  storage_full: 'The refinery has no tank for fluid outputs, no hopper for solid ones, or no room left: transfer stock out, add storage or run fewer batches.',
 };
 // Waits a refusal does not carry but its mechanism fixes: `overloaded` is a ceiling a second (read-budget.js, world.js).
 const WAITS = { overloaded: 1 };
@@ -102,7 +113,7 @@ function failure(error, args = {}, name) {
   // A wait is told only when the server knows it: never a guess.
   const wait = error.retryAfter ?? (limited(error) ? WAITS[code] : undefined);
   const retry_after_s = wait === undefined ? undefined : Math.max(1, Math.ceil(wait));
-  const hint = HINTS[code];
+  const hint = (error.status === 409 && MACHINE_HINTS[code]) || HINTS[code];
   const value = { error: code, ...(field !== undefined && { field }), ...(reason !== undefined && { reason }),
     ...(error.detail !== undefined && { detail: error.detail }), ...(error.failures && { failures: error.failures }),
     ...(retry_after_s !== undefined && { retry_after_s }) };
@@ -199,10 +210,17 @@ const ACTIONS = {
   discharge: [{ to: z.string().describe('Your bank, or a bank with an open power buy order'),
     to_fraction: z.number().min(SLEEP_FRACTION).max(1).optional().describe(`Battery fraction to keep; default the ${SLEEP_FRACTION * 100}% sleep floor`),
     order: z.int().min(1).optional().describe('Power buy order ID to be paid by') }, 'Give the battery to a bank.'],
-  transfer: [{ to: z.string().describe('Your hopper or bin, or a bin with an open soil order'),
+  transfer: [{ to: z.string().describe('Your hopper, tank, refinery or fabricator, or a bin with an open soil order'),
     seconds: z.number().min(1).max(P.wait_s).describe('How long to wait for the receiver'),
-    order: z.int().min(1).optional().describe('Soil order ID to be paid by') }, 'Give the hopper\'s soil to another thing.'],
+    order: z.int().min(1).optional().describe('Soil order ID to be paid by'),
+    resource: z.string().optional().describe('Optional resource key ("soil", "all", or any ore/feedstock/fluid key from catalog); default transfers legacy soil, or all stock/ore if soil is empty'),
+    kg: z.number().gt(0).max(1e7).optional().describe('Optional mass limit in kg when transferring a specific resource') },
+  'Give soil, raw ores, feedstocks or fluids to another thing. Two of your placements on the same plot transfer directly by pipe, without driving.'],
   build: [{ design_id: z.string().regex(/^[0-9a-f]{12}$/).describe('A published design or one of yours') }, 'A deployed fabricator builds a design.'],
+  refine: [{ recipe: z.enum(Object.keys(REFINING_RECIPES)).describe('Refining recipe ID from catalog.recipes'),
+    batches: z.number().gt(0).max(1e7).optional().describe('Number of recipe batches (give batches or target_kg, not both)'),
+    target_kg: z.number().gt(0).max(1e7).optional().describe('Target kg of primary output (give batches or target_kg, not both)') },
+  'A deployed refinery runs a mass- and energy-conserving ISRU/refining recipe.'],
 };
 const variant = ([fields, about], kind, extra = {}) =>
   z.strictObject({ kind: z.literal(kind === 'dig_escape' ? 'dig' : kind), ...fields, ...extra }).describe(about);
@@ -283,7 +301,7 @@ export async function handleMcp(req, res, context) {
     { topic: z.string().optional().describe('One of: ' + guide.topics.map(({ id }) => id).join(', ') + '.') },
     ({ topic }) => ({ content: [text(guide.read(topic))] }));
   if (player) {
-    tool('catalog', 'List all materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, and world constants.', {},
+    tool('catalog', 'List all materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, ISRU apparatus, raw ores, feedstocks and refined fluids, material and part fabrication rules (which feedstocks each is made of, which must come from Earth), refining recipes, and world constants.', {},
       () => result(catalog));
     tool('design_validate', 'Check a draft or saved design for geometry errors and warnings. Returns mass, make-energy, deployed and packed dimensions, drive and cutting estimates for an empty machine on level loose soil, and can_ship: whether one copy can ever be loaded and landed (cannot_ship says why not). Applies the same field, name and size limits as design_save.',
       { design: design.optional(), id: id.optional() }, ({ design, id }) => {
@@ -399,7 +417,7 @@ export async function handleMcp(req, res, context) {
   const offered = new Set(toolsFor(stage?.mode ?? 'off'));
   // A reading tool is the same read as its HTTP route: the same count a minute,
   // the same ceiling a second, and the same budget of the server's time (read-budget.js).
-  const READ_KIND = { site_snapshot: 'snapshot', site_changes: 'changes', machine_get: 'machine', terrain_scan: 'scan', site_things: 'things', land_get: 'land' };
+  const READ_KIND = { site_snapshot: 'snapshot', site_changes: 'changes', machine_get: 'machine', terrain_scan: 'scan', site_minerals: 'minerals', site_things: 'things', land_get: 'land' };
   function stageTool(name, description, schema, call, budget) {
     if (!offered.has(name)) return;
     tool(name, description, schema, async (args) => {
@@ -427,10 +445,22 @@ export async function handleMcp(req, res, context) {
       { after: arg(z.string(), 'Cursor: the after value of the previous page') }, ({ after }) => result(stage.list(player, after)));
     stageTool('machine_get', 'Read the current state, plan and reason for a thing.',
       { id: thingArg() }, ({ id }) => result(stage.get(id, player)), 'worldRead');
-    stageTool('terrain_scan', 'Scan exact heights and materials at lattice nodes (0.25 m apart) on a square grid.',
+    stageTool('terrain_scan', 'Scan exact heights and materials at lattice nodes (0.25 m apart) on a square grid. Also gives the minerals at the centre (mineral_assay, depth_profile) and, with include_minerals, each node\'s (cell_minerals).',
       { site: siteArg(), pos: pos('Centre [x, z] in metres'), count: arg(z.int().min(1).max(33), 'Grid side in samples: 1–33 at 0.25 m, 1–15 wider', { check: z.number() }),
-        spacing_m: arg(z.number().min(0.25).max(8), 'Grid spacing in metres, 0.25–8, a multiple of 0.25', { check: z.number() }) },
-      ({ site, pos, count, spacing_m }) => result(stage.scan(site, pos, count, spacing_m, SCAN)), 'worldRead');
+        spacing_m: arg(z.number().min(0.25).max(8), 'Grid spacing in metres, 0.25–8, a multiple of 0.25', { check: z.number() }),
+        include_minerals: arg(z.boolean(), 'Include per-cell mineral breakdown in cell_minerals alongside center mineral_assay and depth_profile', { check: z.boolean() }),
+        depth_m: arg(z.number().min(0).max(10), 'Target assay depth below surface in metres (0 to 10; default 0)', { check: z.number() }) },
+      ({ site, pos, count, spacing_m, include_minerals, depth_m }) => result(stage.scan(site, pos, count, spacing_m, SCAN,
+        { ...(include_minerals !== undefined && { include_minerals }), ...(depth_m !== undefined && { depth_m }) })), 'worldRead');
+    stageTool('site_minerals', 'Prospect a Mars site (jezero or korolev) for minerals and water ice, from NASA orbital and rover data: its named geological zones with their expected depth strata, and an assay grid of at most 25 x 25 cells over a region or the whole site, with the richest hotspots.',
+      { site: siteArg(), pos: pos('Centre [x, z] in metres for a regional grid; omit for full-site overview', false),
+        radius_m: arg(z.number().min(10).max(50000), 'Half-span radius in metres around pos (10 to 50000)', { check: z.number() }),
+        bbox: arg(z.array(z.number()).length(4), 'Bounding box [x0, z0, x1, z1] in metres; overrides pos and radius_m', { check: z.array(z.number()) }),
+        step_m: arg(z.number().min(5).max(5000), 'Grid spacing in metres (5 to 5000); clamped so grid is at most 25x25', { check: z.number() }),
+        depth_m: arg(z.number().min(0).max(10), 'Assay depth below surface in metres (0 to 10; default 0.5)', { check: z.number() }),
+        mineral: arg(z.enum(MINERAL_KEYS), 'Optional mineral key to highlight and rank hotspots: ' + MINERAL_KEYS.join(', '), { check: z.string() }) },
+      ({ site, pos, radius_m, bbox, step_m, depth_m, mineral }) => result(stage.minerals(site, { ...(pos && { pos }), ...(radius_m !== undefined && { radius_m }),
+        ...(bbox && { bbox }), ...(step_m !== undefined && { step_m }), ...(depth_m !== undefined && { depth_m }), ...(mineral && { mineral }) })), 'worldRead');
     stageTool('site_things', 'List things near a point, closest first.',
       { site: siteArg(), pos: pos('Centre [x, z] in metres'), radius_m: arg(z.number().min(0).max(128), 'Search radius in metres, up to 128', { check: z.number() }), rows },
       ({ site, pos, radius_m, rows }) => result(stage.near(site, pos, radius_m, { rows: rows ?? 'compact' })), 'worldRead');

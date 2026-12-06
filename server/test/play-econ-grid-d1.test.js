@@ -7,11 +7,14 @@ import { makeEconReads } from '../econ/reads.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { GRID } from '../grid-config.js';
 import { GRID_INVOICES } from '../econ/grid-payments.js';
-import { harness, make } from './world-fixture.js';
+import { makeDesign } from '../input.js';
+import { harness, make, stockThing } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1e6;
 
 async function setupColony(t) {
+  legacyMarketRules(t);
   const previousInterval = GRID_INVOICES.interval_ms;
   GRID_INVOICES.interval_ms = 0;
   t.after(() => { GRID_INVOICES.interval_ms = previousInterval; });
@@ -37,14 +40,15 @@ async function setupColony(t) {
   h.plot(buyer, [200, 0]);
   const bank = h.design('battery-bank.json');
   const fabDesign = h.design('fabricator.json');
-  const rover = h.design('starter-buggy.json');
+  const hull = makeDesign({ name: 'ISRU Steel Block', kind: 'structure',
+    parts: [{ type: 'box', material: 'steel', size: [0.5, 0.5, 0.5] }] });
+  h.store.transaction(() => h.store.putDesign(buyer.id, hull, true));
   const addBank = (id, owner, J, pos) => h.add(make(id, owner, bank,
     { kind: 'placement', pos, time: h.time, battery_Wh: J / 3600 }));
   const addFab = (id, owner, pos) => {
-    const maker = make(id, owner, fabDesign, { kind: 'placement', pos, time: h.time, battery_Wh: 0 });
-    maker.state.soil = [0, 1];
+    const maker = stockThing(make(id, owner, fabDesign, { kind: 'placement', pos, time: h.time, battery_Wh: 0 }), hull, { multiplier: 1.5 });
     h.add(maker);
-    h.world.command(owner, id, { kind: 'build', design_id: rover.id });
+    h.world.command(owner, id, { kind: 'build', design_id: hull.id });
   };
   const market = () => makeMarket({ econ: h.store.econ, stage: h.world });
   const reads = () => makeEconReads({ econ: h.store.econ, stage: h.world, market: market() });

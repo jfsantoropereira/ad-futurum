@@ -24,7 +24,7 @@ function code(error) {
 }
 
 const WORLD_ROUTES = ['/api/machines', '/api/sites/:site/snapshot', '/api/sites/:site/events',
-  '/api/sites/:site/changes', '/api/sites/:site/scan', '/api/sites/:site/things', '/api/sites/:site/tiles',
+  '/api/sites/:site/changes', '/api/sites/:site/scan', '/api/sites/:site/minerals', '/api/sites/:site/things', '/api/sites/:site/tiles', '/api/sites/:site/voxels',
   '/api/sites/:site/land', '/api/sites/:site/claims', '/api/sites/:site/test-placement', '/api/claims', '/api/parcels', '/api/land',
   '/api/admin/world'];
 
@@ -95,8 +95,27 @@ export function mountWorldApi(app, stage, { auth, visitor, player, limit, parse,
   // rest they used up the minute that the stream's opening and the other reads also need.
   app.get('/api/sites/:site/tiles', visitor, limit('tiles'), metered('tiles', (req, res) => res.type('json').end(stage.tilePage(req.params.site, pos(req.query),
     optionalNumber(req.query.size), optionalNumber(req.query.radius_m), req.query.after))));
-  app.get('/api/sites/:site/scan', ...read(), metered('scan', (req, res) => res.json(stage.scan(req.params.site, pos(req.query),
-    optionalNumber(req.query.count), optionalNumber(req.query.spacing_m), SCAN))));
+  // Voxel chunks (3D edits: pits, tunnels, walls) round a point, as RLE in base64.
+  app.get('/api/sites/:site/voxels', visitor, limit('tiles'), metered('voxels', (req, res) => res.type('json')
+    .end(stage.voxelsText(req.params.site, pos(req.query), optionalNumber(req.query.radius_m)))));
+  app.get('/api/sites/:site/scan', ...read(), metered('scan', (req, res) => {
+    const yes = (value) => value === '1' || value === 'true';
+    const includeMinerals = yes(req.query.minerals) || yes(req.query.include_minerals), depthM = optionalNumber(req.query.depth_m);
+    const args = [req.params.site, pos(req.query), optionalNumber(req.query.count), optionalNumber(req.query.spacing_m), SCAN];
+    if (includeMinerals || depthM !== undefined) args.push({ ...(includeMinerals && { include_minerals: true }), ...(depthM !== undefined && { depth_m: depthM }) });
+    res.json(stage.scan(...args));
+  }));
+  // Prospecting: the site's mineral zones and an assay grid of at most 25 x 25 over a region or the whole site.
+  app.get('/api/sites/:site/minerals', ...read(), metered('minerals', (req, res) => {
+    const q = req.query, options = {};
+    if (q.x !== undefined || q.z !== undefined) options.pos = pos(q);
+    if (q.radius_m !== undefined) options.radius_m = optionalNumber(q.radius_m);
+    if (q.bbox !== undefined) options.bbox = String(q.bbox).split(',').map(number);
+    if (q.step_m !== undefined) options.step_m = optionalNumber(q.step_m);
+    if (q.depth_m !== undefined) options.depth_m = optionalNumber(q.depth_m);
+    if (q.mineral !== undefined) options.mineral = String(q.mineral);
+    res.json(stage.minerals(req.params.site, options));
+  }));
   app.get('/api/sites/:site/things', ...read(), metered('things', (req, res) => res.json(stage.near(req.params.site, pos(req.query),
     optionalNumber(req.query.radius_m)))));
   // Land: parcels near a point. In founder mode these are the layout's areas.
@@ -111,12 +130,15 @@ export function mountWorldApi(app, stage, { auth, visitor, player, limit, parse,
     const refuse = (_req, res) => res.status(403).json({ error: 'founder_only' });
     app.get('/api/machines', refuse);
     app.get('/api/land', refuse);
-    app.all(['/api/machines/:id/command', '/api/machines/:id/program', '/api/sites/:site/claims', '/api/sites/:site/test-placement',
+    app.post('/api/sites/:site/voxels', refuse);
+    app.all(['/api/machines/:id/command', '/api/machines/:id/program', '/api/machines/:id/manual-drive', '/api/sites/:site/claims', '/api/sites/:site/test-placement',
       '/api/claims/:id', '/api/parcels/:id'], refuse);
   } else {
     if (stage.devPlacement) app.post('/api/sites/:site/test-placement', ...write, (req, res) =>
       res.status(201).json(stage.place(player(res), req.params.site, req.body)));
     app.get('/api/land', auth, (req, res) => res.set('Cache-Control', 'no-store').json(stage.land.mine(player(res))));
+    app.post('/api/sites/:site/voxels', ...write, (req, res) =>
+      res.json(stage.editVoxels(player(res), req.params.site, req.body)));
     app.put('/api/parcels/:id', ...write, (req, res) => res.json(stage.land.open(player(res), req.params.id, req.body?.open)));
     app.get('/api/machines', auth, (_req, res, next) => {
       res.set('Cache-Control', 'no-store');
@@ -124,6 +146,9 @@ export function mountWorldApi(app, stage, { auth, visitor, player, limit, parse,
     }, (req, res) => res.json(stage.list(player(res), req.query.after)));
     app.post('/api/machines/:id/command', ...write, (req, res) =>
       res.json(stage.command(player(res), req.params.id, req.body)));
+    // A hand drive from the browser, parked: where it stopped and what it spent.
+    app.post('/api/machines/:id/manual-drive', ...write, (req, res) =>
+      res.json(stage.manualDrive(player(res), req.params.id, req.body)));
     app.put('/api/machines/:id/program', ...write, (req, res) =>
       res.json(stage.program(player(res), req.params.id, req.body?.steps)));
     app.delete('/api/machines/:id/program', ...write, (req, res) =>

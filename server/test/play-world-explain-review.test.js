@@ -2,14 +2,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { makeDesign } from '../input.js';
-import { harness, make } from './world-fixture.js';
+import { harness, make, stockThing } from './world-fixture.js';
 
 // An owned fabricator (a bin that also builds), its bank and loaded haulers. Hauler ids
 // sort before and after 'fab', so givers run both before and after the bin in a turn.
 function yard(h, { ids = ['a-hauler', 'z-hauler'], fabSoil = 1 } = {}) {
   const owner = h.player('Ann');
   h.plot(owner, [0, 0]);
-  const fab = make('fab', owner, h.design('fabricator.json'), { kind: 'placement', time: h.time, battery_Wh: 0 });
+  const design = makeDesign({ name: 'Block', kind: 'structure', parts: [{ type: 'box', material: 'concrete', size: [0.15, 0.15, 0.15] }] });
+  h.store.transaction(() => h.store.putDesign(owner.id, design, true));
+  const fab = stockThing(make('fab', owner, h.design('fabricator.json'), { kind: 'placement', time: h.time, battery_Wh: 0 }), design, { multiplier: 10, mJ: 500000 });
   fab.state.soil = [0, fabSoil];
   fab.soil_mJ = 500000;
   const haulers = ids.map((id, i) => {
@@ -18,8 +20,6 @@ function yard(h, { ids = ['a-hauler', 'z-hauler'], fabSoil = 1 } = {}) {
     return hauler;
   });
   h.add(fab, ...haulers, make('bank', owner, h.design('battery-bank.json'), { kind: 'placement', pos: [-30, 0], time: h.time, battery_Wh: 5000 }));
-  const design = makeDesign({ name: 'Block', kind: 'structure', parts: [{ type: 'box', material: 'concrete', size: [0.15, 0.15, 0.15] }] });
-  h.store.transaction(() => h.store.putDesign(owner.id, design, true));
   return { owner, design, build: () => h.world.command(owner, 'fab', { kind: 'build', design_id: design.id }),
     give: (id) => h.world.command(owner, id, { kind: 'transfer', to: 'fab', seconds: 3600 }) };
 }
@@ -148,7 +148,8 @@ test('R4: a fabricator queued behind a charge that ends early joins the next rou
 function corners(h, { box = 0.1, bank_Wh = 5000 } = {}) {
   const owner = h.player('Ann');
   h.plot(owner, [0, 0]);
-  const fab = make('fab', owner, h.design('fabricator.json'), { kind: 'placement', pos: [56, 56], time: h.time, battery_Wh: 0 });
+  const sample = makeDesign({ name: 'Sample', kind: 'structure', parts: [{ type: 'box', material: 'concrete', size: [box, box, box] }] });
+  const fab = stockThing(make('fab', owner, h.design('fabricator.json'), { kind: 'placement', pos: [56, 56], time: h.time, battery_Wh: 0 }), sample, { multiplier: 6 });
   fab.state.soil = [0, 1];
   fab.soil_mJ = 500000;
   h.add(fab, make('bank', owner, h.design('battery-bank.json'), { kind: 'placement', pos: [56, -56], time: h.time, battery_Wh: bank_Wh }));
@@ -368,7 +369,7 @@ test('R4 review 3: a fabricator waking mid-leg of a round it was not counted in 
   // round, so its next leg runs two rounds, to 40 s. A second one backs off to 30 s,
   // as from an empty charger, and wakes inside that leg, whose round left it out.
   const start = h.time - 3000;
-  const second = make('fab2', owner, h.design('fabricator.json'), { kind: 'placement', pos: [56, 30], time: h.time, battery_Wh: 0 });
+  const second = stockThing(make('fab2', owner, h.design('fabricator.json'), { kind: 'placement', pos: [56, 30], time: h.time, battery_Wh: 0 }), block, { multiplier: 2 });
   second.state.soil = [0, 1];
   second.soil_mJ = 500000;
   second.program = [{ kind: 'build', design_id: block.id }];
@@ -444,8 +445,12 @@ test('Round 4, 4: a build of a machine that will start uncharged and out of reac
     }
   });
   const block = design('Block', [part(0)]);
+  // Earth-only components on the starter buggy are refused without an explicit fallback.
+  assert.throws(() => h.world.command(owner, 'fab', { kind: 'build', design_id: rover.id }),
+    (err) => err.status === 409 && err.message === 'earth_only_component');
   // The bank is in the plot's far corner, 112 m from the fabricator.
-  const reply = h.world.command(owner, 'fab', { kind: 'build', design_id: rover.id });
+  const step = { kind: 'build', design_id: rover.id, on: { earth_only_component: [{ kind: 'wait', seconds: 1 }] } };
+  const reply = h.world.program(owner, 'fab', [step]);
   assert.equal(reply.warnings?.length, 1, JSON.stringify(reply.warnings));
   const [warning] = reply.warnings;
   assert.equal(warning.code, 'start_uncharged');
@@ -459,7 +464,7 @@ test('Round 4, 4: a build of a machine that will start uncharged and out of reac
   // A bank five metres from where the first build would have put the machine.
   const [x, z] = warning.product_pos;
   h.add(make('near-bank', owner, h.design('battery-bank.json'), { kind: 'placement', pos: [x - 5, z], time: h.time }));
-  assert.equal(h.world.command(owner, 'fab', { kind: 'build', design_id: rover.id }).warnings, undefined);
+  assert.equal(h.world.program(owner, 'fab', [step]).warnings, undefined);
 });
 
 test('Round 4, 4: an empty machine\'s no_charge says how far the nearest charger is and how near it must be', async (t) => {
@@ -526,8 +531,9 @@ test('Review 4.3: the uncharged-start warning looks at a few spots and designs o
     }
   });
   const rovers = Array.from({ length: 6 }, (_, i) => scaled('Rover ' + i, 0.3 + i * 0.01));
+  const fallback = { earth_only_component: [{ kind: 'wait', seconds: 1 }] };
   // Six distinct machines in one program: a warning for the first few only.
-  const reply = h.world.program(owner, 'fab', rovers.map(({ id }) => ({ kind: 'build', design_id: id })));
+  const reply = h.world.program(owner, 'fab', rovers.map(({ id }) => ({ kind: 'build', design_id: id, on: fallback })));
   assert.ok(reply.warnings.length > 0 && reply.warnings.length <= 3, String(reply.warnings?.length));
   h.world.stop(owner, 'fab');
   // A placement round the fabricator pushes the nearest free spot beyond the spots looked at: no warning.
@@ -535,7 +541,7 @@ test('Review 4.3: the uncharged-start warning looks at a few spots and designs o
   const ring = makeDesign({ name: 'Ring', kind: 'structure', parts: [{ ...box, pos: [-10, 0, 0] }, { ...box, pos: [10, 0, 0] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, ring, true));
   h.add(make('ring', owner, ring, { kind: 'placement', pos: [56, 56], time: h.time }));
-  assert.equal(h.world.command(owner, 'fab', { kind: 'build', design_id: rovers[0].id }).warnings, undefined);
+  assert.equal(h.world.program(owner, 'fab', [{ kind: 'build', design_id: rovers[0].id, on: fallback }]).warnings, undefined);
 });
 
 test('Round 6, 1: dig_blocked and dump_full say which lanes and sides were given up for want of a way there', async (t) => {

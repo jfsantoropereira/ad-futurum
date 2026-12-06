@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { MARS } from '../../../../../shared/constants.js';
 import { computePart, partCenterOffset, partHalfExtents } from '../../../../../shared/design.js';
 import {
-  clamp, driveForce, electricalWork, MAX_DRIVE_SPEED, ROLLING_RESISTANCE, soilCuttingForce, soilDensity,
+  clamp, driveForce, electricalWork, MAX_DRIVE_SPEED, ROLLING_RESISTANCE, skidCommand, soilCuttingForce, soilDensity,
+  steerCurvature, steerLayout, wheelSteerAngle,
 } from './model.js';
 import { createAssist } from './assist.js';
 
@@ -227,7 +228,7 @@ export function makeEquipment(specs, stats) {
   for (const spec of specs) {
     const p = spec.part;
     if (p.type === 'wheel') {
-      wheels.push({ spec, travel: p.radius * 0.36, offset: 0, spin: 0, steer: 0 });
+      wheels.push({ spec, travel: p.radius * 0.36, offset: 0, spin: 0, omega: 0, steer: 0 });
     } else if (p.type === 'scoop') {
       const lip = new THREE.Vector3(p.depth * 1.35, -p.depth * 0.75, 0)
         .applyQuaternion(spec.rotation).add(spec.position);
@@ -262,7 +263,7 @@ export function makeEquipment(specs, stats) {
 /**
  * assist: stability control between the driver and the motors (assist.js). On
  * unless told otherwise; `false` passes throttle and steering straight through,
- * an object is taken as its tuning.
+ * an object is taken as its tuning. setAssist(on) switches it while driving.
  */
 export function createSimulation({ specs, stats, terrain, equipment, pose, flight, obstacles = [], assist = true }) {
   const { wheels, scoops, hoppers } = equipment;
@@ -280,7 +281,10 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
   const wheelRadius = wheels.length ? Math.min(...wheels.map(({ spec }) => spec.part.radius)) : 0;
   const stoneRule = { minRadius: wheels.length ? clamp(0.3 * wheelRadius, 0.08, 0.3) : 0.2, rideHeight: 0.8 * wheelRadius };
   const stones = makeStones(world, terrain, { reach: halfSpan + 8, ...stoneRule });
-  const control = assist && wheels.length ? createAssist({ stats, wheels, terrain, ...stoneRule, tune: typeof assist === 'object' ? assist : {} }) : null;
+  // Where it turns about: the same geometry the wheels steer by and the stability control plans with.
+  const layout = steerLayout(wheels.map(({ spec }) => ({ x: spec.position.x, z: spec.position.z, steer: !!spec.part.steer })));
+  const control = wheels.length ? createAssist({ stats, wheels, terrain, layout, ...stoneRule, tune: typeof assist === 'object' ? assist : {} }) : null;
+  let assistOn = assist !== false;
   const solids = [];
   let disposed = false;
   let body;
@@ -331,8 +335,9 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
   const sensed = { position, forward, up, right, linvel: linear, angvel: spin, loaded: 1, grip: 0.6 };
   const ray = new RAPIER.Ray(origin, down);
   let castGround = ground.update(pose.position);
-  const steerable = wheels.some(({ spec }) => spec.part.steer);
-  const trackCenter = wheels.reduce((sum, { spec }) => sum + spec.position.z, 0) / wheels.length;
+  const steerable = layout.steerable;
+  const trackCenter = layout.center;
+  let curvature = 0;
   const contacts = wheels.map(() => ({
     point: new THREE.Vector3(), forward: new THREE.Vector3(), lateral: new THREE.Vector3(), velocity: new THREE.Vector3(),
   }));
@@ -380,11 +385,12 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
     forward.copy(NOSE).applyQuaternion(rotation);
   }
 
-  function measureContact(wheel, contact, steer) {
+  function measureContact(wheel, contact) {
     const { spec, travel } = wheel;
     const { part } = spec;
-    const steerAngle = part.steer ? -steer * 0.55 : 0;
-    wheel.steer += (steerAngle - wheel.steer) * (1 - Math.exp(-12 * STEP));
+    // Each steered wheel aims at the one turn centre: the inner wheel more, a rear one the other way.
+    const steerAngle = part.steer ? wheelSteerAngle(curvature, spec.position.x, spec.position.z, layout) : 0;
+    wheel.steer += clamp((steerAngle - wheel.steer) * (1 - Math.exp(-14 * STEP)), -3 * STEP, 3 * STEP);
     origin.copy(spec.position).addScaledVector(UP, travel).applyQuaternion(rotation).add(position);
     const rest = part.radius + 1.63 * travel;
     const upright = up.y > 0.12;
@@ -408,7 +414,11 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
     contact.lateral.crossVectors(contact.forward, normal);
     const sprungMass = mass * (wheel.share ?? 1 / wheels.length);
     const spring = sprungMass * MARS.g / (0.63 * travel);
-    const damper = 0.95 * 2 * Math.sqrt(sprungMass * spring);
+    // Softer in bump than in rebound, as a road damper is: the wheel rides up over a
+    // stone without throwing the body, and the body settles after it in one swing,
+    // not a long bounce in the low gravity.
+    const closing = contact.velocity.dot(normal) < 0;
+    const damper = (closing ? 0.5 : 0.85) * 2 * Math.sqrt(sprungMass * spring);
     const effectiveDamper = Math.min(damper, sprungMass / STEP);
     // Past its ride height the spring stiffens toward the bump stop (three times
     // the rate by the end of the travel), as a real one does: a machine that
@@ -419,10 +429,18 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
     contact.weight = contact.load / Math.max(0.25, normal.y);
     contact.speed = contact.velocity.dot(contact.forward);
     contact.slip = contact.velocity.dot(contact.lateral);
+    // A fixed axle ahead of or behind the turn's axle (a six-wheeler's middle and rear
+    // pair) is carried round the turn sideways. Its bogie and tyres give to that, so
+    // most of that sideways speed is not counted as a skid the tyre resists: otherwise
+    // the fixed axles hold the machine straight and it ploughs on.
+    if (steerable && !part.steer) {
+      const along = spec.position.x - layout.pivot;
+      contact.slip -= 0.85 * along * axle.crossVectors(spin, forward).dot(contact.lateral);
+    }
     const material = terrain.materialAt(contact.point.x, contact.point.z);
     contact.grip = (material === 'ice' ? 0.28 : material === 'rock' ? 0.72 : 0.6) * contact.load;
     body.addForceAtPoint(friction.copy(normal).multiplyScalar(contact.load), contact.point, true);
-    wheel.spin = (wheel.spin - contact.speed * STEP / part.radius) % (2 * Math.PI);
+    wheel.omega = -contact.speed / part.radius;
   }
 
   function measureScoop(scoop, lowered) {
@@ -511,12 +529,13 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
       stones.update(position);
       body.resetForces(false);
       body.resetTorques(false);
+      spin.copy(body.angvel());
       const flightW = flight?.apply(body, mass, { throttle, steer, lift, budgetW }, STEP) ?? 0;
       budgetW -= flightW;
       if (flight?.engaged) {
         throttle = 0;
         steer = 0;
-      } else if (control) {
+      } else if (control && assistOn) {
         // What its own instruments give it: attitude, rates, and the wheel loads of the step before.
         right.copy(AXLE).applyQuaternion(rotation);
         linear.copy(body.linvel()); spin.copy(body.angvel());
@@ -526,6 +545,22 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
         ({ throttle, steer } = control.apply(throttle, steer, sensed));
       }
       const speed = friction.copy(body.linvel()).dot(forward);
+      // The turn asked for. Driven by hand, a full lock is eased off as speed rises so a
+      // flick of the stick at speed does not roll it; the stability control does its own.
+      curvature = steerable ? steerCurvature(steer, layout.lever) / (control && assistOn ? 1 : 1 + (speed / 7) ** 2) : 0;
+      // A machine on tracks (no steered wheel) turns by driving one side harder than the
+      // other, and its computer works the two sides to the yaw rate the stick asks for,
+      // braking the inner side when it has to, as a skid-steer rover's does. The rate is
+      // bounded by the sideways acceleration the ground will give.
+      let trackSteer = steer;
+      if (!steerable && wheels.length && !flight?.engaged) {
+        if (throttle === 0 && steer === 0) {
+          trackSteer = 0;
+        } else {
+          const yawRate = spin.dot(up), want = -steer * Math.min(1.3, 2 / Math.max(0.6, Math.abs(speed)));
+          trackSteer = clamp(0.6 * steer - 3.5 * (want - yawRate), -1, 1);
+        }
+      }
       const cutting = [];
       let scoopPower = 0;
       for (const scoop of scoops) {
@@ -543,11 +578,17 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
       let requestedW = 0;
       for (let i = 0; i < wheels.length; i++) {
         const wheel = wheels[i];
-        measureContact(wheel, contacts[i], steer);
+        measureContact(wheel, contacts[i]);
         const side = Math.sign(wheel.spec.position.z - trackCenter);
-        const command = steerable ? throttle : clamp(throttle - steer * side, -1, 1);
+        const command = steerable ? throttle : skidCommand(throttle, trackSteer, side);
         contacts[i].command = budgetW > 0 ? command : 0;
         if (contacts[i].load > 0) requestedW += Math.abs(command) * (wheel.spec.part.motor_w || 0);
+        else {
+          // Off the ground a driven wheel spins up under its motor and a free one runs down.
+          const target = budgetW > 0 && wheel.spec.part.motor_w ? -command * 6 / wheel.spec.part.radius : 0;
+          wheel.omega += (target - wheel.omega) * (1 - Math.exp(-(target ? 3 : 0.8) * STEP));
+        }
+        wheel.spin = (wheel.spin + wheel.omega * STEP) % (2 * Math.PI);
       }
       const powerScale = requestedW > 0 ? clamp((budgetW - scoopPower) / requestedW, 0, 1) : 0;
       let netForward = 0;
@@ -562,11 +603,15 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
         const powerSpeed = Math.max(Math.abs(speed), speed * Math.sign(command) + MARS.g * STEP);
         const drive = driveForce(command, (part.motor_w || 0) * powerScale * speedLimit, powerSpeed, launch);
         const rolling = -ROLLING_RESISTANCE * contact.load * clamp(speed / 0.28, -1, 1);
-        const parking = command === 0 && part.motor_w;
-        const brake = parking
-          ? -grip * 0.48 * clamp(speed / 0.18, -1, 1) + contact.weight * contact.forward.y : 0;
+        // Held still: the parking brake, against the slope too. (A track stopped to turn
+        // about is not parked.) Asked the other way while rolling: the service brake,
+        // which takes no electricity, as hard as asked, alongside the motor.
+        const parking = command === 0 && part.motor_w && (steerable || steer === 0);
+        const against = command * speed < 0 && Math.abs(speed) > 0.05;
+        const brake = parking ? -grip * 0.48 * clamp(speed / 0.18, -1, 1) + contact.weight * contact.forward.y
+          : against ? -grip * 0.7 * Math.abs(command) * clamp(speed / 0.25, -1, 1) : 0;
         const lateral = contact.weight * contact.lateral.y
-          - slip * mass / wheels.length * (steerable ? 6 : 6 - 4.5 * Math.abs(steer));
+          - slip * mass / wheels.length * (steerable ? 12 : 6 - 4.5 * Math.abs(steer));
         const longitudinal = drive + brake;
         const limit = Math.min(1, grip / Math.max(1e-12, Math.hypot(longitudinal, lateral)));
         const actual = longitudinal * limit + rolling;
@@ -700,7 +745,10 @@ export function createSimulation({ specs, stats, terrain, equipment, pose, fligh
       body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     },
     /** What the stability control last decided, for the HUD and for tuning: { limit, reason, roll } or null. */
-    get assist() { return control?.info ?? null; },
+    get assist() { return control && assistOn ? control.info : null; },
+    /** Whether the stability control is between the driver and the motors; setAssist turns it on or off. */
+    get assistOn() { return !!control && assistOn; },
+    setAssist(on) { assistOn = !!on; },
     sync(pose) {
       pose.position.copy(body.translation());
       pose.rotation.copy(body.rotation());

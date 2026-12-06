@@ -79,7 +79,7 @@ test('every tool refuses in one shape: code, argument, reason and the true wait'
   // The same shape from a world tool, which used to answer with JSON text.
   // The engine says which kind is wrong and which there are (shared/sim/explain.js).
   await expect('machine_command', { id: 'ada-bank', action: { kind: 'fly' } },
-    { error: 'bad_input', field: 'action.kind', reason: 'unknown kind "fly"; allowed: go_to, dig, dump, stockpile, grade, sinter, charge, discharge, transfer, deploy, build', detail: { allowed: 'go_to, dig, dump, stockpile, grade, sinter, charge, discharge, transfer, deploy, build' } },
+    { error: 'bad_input', field: 'action.kind', reason: 'unknown kind "fly"; allowed: go_to, dig, dump, stockpile, grade, sinter, charge, discharge, transfer, deploy, build, refine', detail: { allowed: 'go_to, dig, dump, stockpile, grade, sinter, charge, discharge, transfer, deploy, build, refine' } },
     /^bad_input: action\.kind: unknown kind "fly"; allowed: go_to, dig/);
 
   // A limit keeps its own code and tells the wait the server knows. `throttled` (the planning share)
@@ -130,7 +130,19 @@ test('tools/list types every argument, declares the required ones and shows each
   // Each command and step kind is shown with its own fields.
   const kinds = (schema) => schema.anyOf.map((variant) => variant.properties.kind.const);
   const action = byName.machine_command.inputSchema.properties.action;
-  assert.deepEqual(new Set(kinds(action)), new Set(['deploy', 'go_to', 'dig', 'dump', 'stockpile', 'grade', 'sinter', 'charge', 'discharge', 'transfer', 'build']));
+  assert.deepEqual(new Set(kinds(action)), new Set(['deploy', 'go_to', 'dig', 'dump', 'stockpile', 'grade', 'sinter', 'charge', 'discharge', 'transfer', 'build', 'refine']));
+  // transfer names what it moves and how much; refine names its recipe and how much to run.
+  const shownKind = (schema, kind) => schema.anyOf.find((variant) => variant.properties.kind.const === kind);
+  const transferShown = shownKind(action, 'transfer');
+  assert.deepEqual(transferShown.required, ['kind', 'to', 'seconds']);
+  assert.equal(transferShown.properties.resource.type, 'string');
+  assert.equal(transferShown.properties.kg.type, 'number');
+  assert.ok(transferShown.properties.resource.description && transferShown.properties.kg.description);
+  const refineShown = shownKind(action, 'refine');
+  assert.deepEqual(refineShown.required, ['kind', 'recipe']);
+  assert.ok(refineShown.properties.recipe.enum.includes('sabatier') && refineShown.properties.recipe.enum.length === 17);
+  for (const key of ['recipe', 'batches', 'target_kg']) assert.ok(refineShown.properties[key].description, 'refine.' + key);
+  assert.ok(shownKind(byName.program_set.inputSchema.properties.steps.items, 'refine').properties.on, 'a refine step may carry on');
   const dig = action.anyOf.find((variant) => variant.properties.kind.const === 'dig' && variant.properties.from);
   assert.deepEqual(dig.required, ['kind', 'from', 'to']);
   assert.ok(!dig.properties.on_full, 'on_full is for programs only');

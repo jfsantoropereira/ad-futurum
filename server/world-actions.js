@@ -1,6 +1,7 @@
 import { MARS } from '../shared/constants.js';
 import { biteBounds, CELL_M, MAX_BITE_RADIUS_M } from '../shared/ground.js';
-import { digPerformance, driveRates, EPS, hopperSpace, massOf, MAX_TRACTION_USE, MIN_SPEED, slopeLimit, soilDensity, stability, volumeOf } from '../shared/sim/model.js';
+import { addOre, isFluid, isRawOre, isSolidResource, resourceDensity, sanitizeOre, stockMass_kg, stockVolume_m3, subtractOre, takeOreShare } from '../shared/resources.js';
+import { digPerformance, driveRates, EPS, hopperSpace, massOf, MAX_TRACTION_USE, MIN_SPEED, slopeLimit, soilDensity, stability, stateOre, tankSpace, volumeOf } from '../shared/sim/model.js';
 import { PROGRAM_LIMITS } from '../shared/sim/program.js';
 import { distance, intersectsCircle, ROUTE_LIMITS } from '../shared/sim/route.js';
 import { planIndex, publicState } from '../shared/sim/state.js';
@@ -8,8 +9,19 @@ import { bounds } from './world-space.js';
 import { charge, isBank } from './world-power.js';
 import { DRIVE_LEG_M, searchLocalRoute, searchSiteRoute, SITE_ROUTE_M } from './world-reach.js';
 import { fabricatorPlot, isFabricator } from './world-fab.js';
+import { isRefinery, refineryPlot } from './world-refine.js';
 import { dig, dump, entrySide, stripSoil } from './world-dig.js';
 import { grade, sinter, stockpile } from './world-works.js';
+
+function withOre(state, ore) {
+  const clean = sanitizeOre(ore);
+  if (clean) return { ...state, ore: clean };
+  if ('ore' in state) {
+    const { ore: _drop, ...rest } = state;
+    return rest;
+  }
+  return state;
+}
 
 const CACHED_EDGE_M = 12; // An 8 m grid diagonal fits. The tiles to check stay few.
 const STRIDES_PER_SLICE = 16;
@@ -80,9 +92,13 @@ export function deliveryQuote(site, giver, bin, time, soil, order) {
   return quote;
 }
 
+const hasCargo = (state) => volumeOf(state.soil) > EPS || stockMass_kg(state.stock) > EPS || stockMass_kg(state.ore) > EPS;
+
 function deliveryPlot(site, thing, bin) {
   if (bin?.kind !== 'placement' || !bin.deployed || bin.designHold || bin.booksHold) return null;
-  const plot = isFabricator(bin, site.model(bin.design_id)) ? fabricatorPlot(site, bin)
+  const spec = site.model(bin.design_id);
+  const plot = isFabricator(bin, spec) ? fabricatorPlot(site, bin)
+    : isRefinery(bin, spec) ? refineryPlot(site, bin)
     : site.land.at(...bin.state.pos).find((p) => p.kind === 'plot' && p.owner.id === bin.owner.id);
   return plot?.owner.id !== thing.owner.id ? plot : null;
 }
@@ -94,8 +110,8 @@ export function stepVisit(site, thing, sourceId, time, kind, order) {
   const wanted = order ?? thing.work?.delivery_order_id;
   if (bin.owner.id === thing.owner.id) {
     // The renter's load stays within their own stock. The plot admission is
-    // limited to the rented fabricator's transfer range.
-    return wanted === undefined && volumeOf(thing.state.soil) > EPS ? { source: sourceId, plot: plot.id, kind } : null;
+    // limited to the rented fabricator/refinery's transfer range.
+    return wanted === undefined && hasCargo(thing.state) ? { source: sourceId, plot: plot.id, kind } : null;
   }
   const quote = deliveryQuote(site, thing, bin, time, thing.state.soil, wanted);
   return quote ? { source: sourceId, plot: plot.id, kind, order: quote.tag.id } : null;
@@ -843,9 +859,9 @@ function* driveTo(site, thing, model, target, t, localWork = false, visit = null
 }
 
 /** Energy to lift this soil out of a hopper, at least what the scoop motor draws meanwhile. */
-export function unloadCost(model, soil) {
+export function unloadCost(model, soil, ore = null) {
   const seconds = volumeOf(soil) * UNLOAD_S_PER_M3;
-  const lift = massOf(soil) * MARS.g * LIFT_M / 3600;
+  const lift = massOf(soil, ore) * MARS.g * LIFT_M / 3600;
   return { seconds, energy: Math.max(lift, Math.max(100, model.scoop_W) * seconds / 3600) + model.aux_W * seconds / 3600 };
 }
 
@@ -892,7 +908,11 @@ function* quarryDig(site, thing, model, step, t) {
 // lane the blade is making ahead of the machine.
 function* rampSpoil(site, thing, model, ux, uz, t) {
   const { state } = thing, ground = site.ground, reach = radiusOf(thing, model) + 1.3;
-  const share = Math.min(1, 0.6 / volumeOf(state.soil)), soil = state.soil.map((v) => v * share);
+  const volume = volumeOf(state.soil);
+  const share = Math.min(1, 0.6 / volume), soil = state.soil.map((v) => v * share);
+  const currentOre = stateOre(state);
+  const split = currentOre ? takeOreShare(currentOre, share) : null;
+  const biteOre = split ? sanitizeOre(split.taken) : null;
   const sides = [-2, 2, -3, 3, 4].map((eighths) => {
     const angle = eighths * Math.PI / 4, a = reach * Math.cos(angle), b = reach * Math.sin(angle);
     return [state.pos[0] + a * ux - b * uz, state.pos[1] + a * uz + b * ux];
@@ -900,20 +920,24 @@ function* rampSpoil(site, thing, model, ux, uz, t) {
   sides.sort((a, b) => ground.heightAt(...a) - ground.virginHeightAt(...a) - ground.heightAt(...b) + ground.virginHeightAt(...b));
   for (const [x, z] of sides) {
     yield;
-    const bite = ground.spread({ kind: 'dump', rule: 2, x, z, soil, spread_m: 5 });
+    const bite = ground.spread({ kind: 'dump', rule: 2, x, z, soil, ...(biteOre && { ore: biteOre }), spread_m: 5 });
     const box = biteBounds(bite);
     if (!site.land.mayWork(thing.owner.id, box)) continue;
     const edit = site.prepare(bite);
     if (!(edit.volume_m3 > EPS)) continue;
-    const { energy, seconds } = unloadCost(model, edit.soil);
+    const { energy, seconds } = unloadCost(model, edit.soil, edit.ore);
     if (state.battery_Wh < energy) return { stop: 'no_charge' };
     const duration = minDuration(seconds);
     if (site.protect(thing, box, t, bounds([x, z], [x, z], 1.5), t + duration)) continue;
     const held = site.reserve(thing, edit.reads, t + duration);
     if (held) return held === 'plan_boundary' ? { wait: held } : { wait: 'reserved', box: held.box, until: held.until };
-    return { current: segment('dump', t, duration, state, {
-      ...state, battery_Wh: state.battery_Wh - energy, soil: state.soil.map((v, i) => Math.max(0, v - edit.soil[i])),
-    }, { bite }), edit };
+    const nextSoil = state.soil.map((v, i) => Math.max(0, v - edit.soil[i]));
+    const nextOre = !currentOre || volumeOf(nextSoil) <= 1e-12 ? null
+      : edit.ore && biteOre ? addOre(split.remaining, subtractOre(biteOre, edit.ore))
+      : takeOreShare(currentOre, Math.min(1, edit.volume_m3 / volume)).remaining;
+    return { current: segment('dump', t, duration, state, withOre({
+      ...state, battery_Wh: state.battery_Wh - energy, soil: nextSoil,
+    }, nextOre), { bite }), edit };
   }
   return { stop: 'dump_full' };
 }
@@ -956,13 +980,15 @@ function* escapeRamp(site, thing, model, target, t) {
   // declaring the finished centre of the ramp undriveable.
   const shoulder = Math.max(0, model.track_m / 2 + CELL_M - r), offsets = shoulder > 0 ? [0, -shoulder, shoulder] : [0];
   let rights = false;
+  const carryOre = stateOre(state);
   for (const offset of offsets) {
     yield;
     const from = [a[0] - offset * uz, a[1] + offset * ux], to = [b[0] - offset * uz, b[1] + offset * ux];
     const soil = stripSoil(ground, from, to);
     const perf = soil && digPerformance(model, publicState(state).load_kg, model.cutter.max_depth_m, 2 * r, 0, soil, 1);
     const bite = ground.spread({ kind: 'grade', rule: 2, x: from[0], z: from[1], x2: to[0], z2: to[1], radius: r,
-      depth: perf?.depth ?? 0, plane: thing.work.plane, tol: 0.02, carry: state.soil, room });
+      depth: perf?.depth ?? 0, plane: thing.work.plane, tol: 0.02, carry: state.soil,
+      ...(carryOre && { carry_ore: carryOre }), room });
     const box = biteBounds(bite);
     if (!site.land.mayWork(owner, box)) continue;
     rights = true;
@@ -978,8 +1004,10 @@ function* escapeRamp(site, thing, model, target, t) {
     if (standing) continue;
     const held = site.reserve(thing, edit.reads, t + duration);
     if (held) return held === 'plan_boundary' ? { wait: held } : { wait: 'reserved', box: held.box, until: held.until };
-    return { current: segment('grade', t, duration, state, { ...state, heading: headingTo(state.pos, target),
-      battery_Wh: state.battery_Wh - energy, soil: state.soil.map((v, i) => Math.max(0, v + edit.soil[i])) }, { bite }), edit };
+    const nextSoil = state.soil.map((v, i) => Math.max(0, v + edit.soil[i]));
+    const nextOre = volumeOf(nextSoil) <= 1e-12 ? null : 'ore_end' in edit ? edit.ore_end : state.ore ?? null;
+    return { current: segment('grade', t, duration, state, withOre({ ...state, heading: headingTo(state.pos, target),
+      battery_Wh: state.battery_Wh - energy, soil: nextSoil }, nextOre), { bite }), edit };
   }
   if (!rights) return { stop: 'no_rights' };
   return room <= EPS ? yield* rampSpoil(site, thing, model, ux, uz, t)
@@ -997,11 +1025,53 @@ function approachPoints(preferred, { center, gap }) {
   })];
 }
 
+function placementPlot(site, thing) {
+  const lessor = site.lessor?.(thing.id);
+  return site.land.at(...thing.state.pos).find((p) =>
+    p.kind === 'plot' && (p.owner.id === thing.owner.id || p.owner.id === lessor));
+}
+
+function samePlot(site, a, b) {
+  if (a.kind !== 'placement' || b.kind !== 'placement' || a.owner.id !== b.owner.id) return false;
+  const pa = placementPlot(site, a), pb = placementPlot(site, b);
+  return Boolean(pa && pb && pa.id === pb.id);
+}
+
+function cargoUnloadCost(model, vol, mass) {
+  const seconds = vol * UNLOAD_S_PER_M3;
+  const lift = mass * MARS.g * LIFT_M / 3600;
+  return { seconds, energy: Math.max(lift, Math.max(100, model.scoop_W) * seconds / 3600) + model.aux_W * seconds / 3600 };
+}
+
 // Both sides stand still through the unload. An owned machine receives in a
-// `load` step. A foreign bin needs an order for the entire hopper.
+// `load` step. A foreign bin needs an order for the entire hopper. Two stationary
+// placements of the same owner on the same plot transfer via direct piping/conveyance
+// without driving or battery draw.
 function* transfer(site, thing, model, step, t, visit) {
   const { state } = thing;
-  if (volumeOf(state.soil) <= EPS) return { advance: true };
+  const res = step.resource;
+  const limitKg = step.kg ?? Infinity;
+  const hasSoil = volumeOf(state.soil) > EPS;
+  const hasStock = stockMass_kg(state.stock) > EPS;
+  const hasOre = stockMass_kg(state.ore) > EPS;
+
+  let mode;
+  if (res === undefined) {
+    if (hasSoil) mode = 'soil';
+    else if (hasStock || hasOre) mode = 'all';
+    else return { advance: true };
+  } else if (res === 'soil') {
+    if (!hasSoil) return { advance: true };
+    mode = 'soil';
+  } else if (res === 'all') {
+    if (!hasSoil && !hasStock && !hasOre) return { advance: true };
+    mode = 'all';
+  } else {
+    const have = isRawOre(res) ? (state.ore?.[res] ?? 0) : (state.stock?.[res] ?? 0);
+    if (!(have > EPS)) return { advance: true };
+    mode = 'resource';
+  }
+
   const work = thing.work ??= { since: t };
   // Wait for the receiver in one piece. It wakes this machine when it starts
   // to load, or for a bin, when the bin's own work ends.
@@ -1028,6 +1098,7 @@ function* transfer(site, thing, model, step, t, visit) {
   if (!other.deployed) return none('the receiver is not deployed');
   if (other.designHold || other.booksHold) return none('the receiver is held (an invalid design or a books error)');
   const foreign = other.owner.id !== thing.owner.id, order = step.order ?? work.delivery_order_id;
+  if (foreign && mode !== 'soil') return none('another owner\'s bin takes soil only for an open delivery order');
   const quote = foreign && deliveryQuote(site, thing, other, t, state.soil, order);
   if (foreign && !quote) {
     // What is left of the order, looked up without the load: gone, too little room, or another soil.
@@ -1045,66 +1116,199 @@ function* transfer(site, thing, model, step, t, visit) {
     if (Number.isFinite(quote.expires)) expires = quote.expires;
   }
   const spec = site.model(other.design_id);
-  if (!(spec.hopper_m3 > 0)) return none('the receiver has no hopper');
+  if (mode === 'soil' || (mode === 'resource' && isSolidResource(res))) {
+    if (!(spec.hopper_m3 > 0)) return none('the receiver has no hopper');
+  } else if (mode === 'resource' && isFluid(res)) {
+    if (!(spec.tank_m3 > 0)) return none('the receiver has no tank');
+  } else if (!(spec.hopper_m3 > 0 || spec.tank_m3 > 0)) {
+    return none('the receiver has no hopper or tank');
+  }
   const plan = other.resume ? [] : other.plan ?? [], active = plan[planIndex(plan, t)];
   const bin = other.kind === 'placement';
-  // A building fabricator is settled to no plan between its power rounds: its
-  // program and build say it is still busy.
-  const receiving = bin ? !active && !other.program && !other.fabrication : active?.kind === 'load' && active.t0 <= t && !active.take;
+  // A building fabricator or refining plant is settled to no plan between its
+  // power rounds: its program, fabrication, and refining say it is still busy.
+  const receiving = bin ? !active && !other.program && !other.fabrication && !other.refining : active?.kind === 'load' && active.t0 <= t && !active.take;
   if (!bin && !receiving) return waiting();
   // A feed bin has room for what it has used up since it was last filled.
   const at = bin ? site.binState(other, t) : active.start;
-  const clearance = radiusOf(thing, model) + radiusOf(other, spec), span = distance(state.pos, at.pos);
-  if (span > clearance + PROGRAM_LIMITS.transfer_range_m) {
-    // Mobile receivers rendezvous at their chosen loading point. A stationary
-    // bin is a destination in its own right, even when both pieces are ours:
-    // drive there first, busy or not, and wait beside it.
-    if (!bin) return waiting();
-    const port = approach(state.pos, at.pos, clearance + PROGRAM_LIMITS.transfer_range_m / 2, span);
-    return yield* drive(site, thing, model, port, t, false, visit, { center: at.pos, gap: distance(at.pos, port) });
-  }
-  const load = volumeOf(state.soil), carried = publicState(at), room = hopperSpace(spec, carried);
-  // A bin with work of its own (a fabricator building) takes no soil until it is done.
-  if (!receiving) return waiting(deadline, 'receiver_busy', room);
-  const full = (until) => bin ? waiting(until, 'bin_full', room) : waiting(until);
-  if (foreign && load - room > EPS) return none('a paid load goes in whole, and the bin has no room for it', { load_m3: m3(load), room_m3: m3(room) });
-  const rate = !foreign && site.feeds?.get(other.id);
-  if (rate) {
-    const density = soilDensity('regolith');
-    const batch = Math.min(load, MIN_FEED_M3, spec.hopper_m3, spec.hopper_kg / density);
-    if (room + EPS < batch) {
-      // The plant takes the bin's mix in proportion. Wait for both volume
-      // and weight capacity, up to the transfer's existing deadline.
-      const missing = Math.max(carried.load_m3 + batch - spec.hopper_m3,
-        carried.load_m3 * (carried.load_kg + batch * density - spec.hopper_kg) / carried.load_kg);
-      return full(t + Math.ceil(missing / rate));
+  const piped = samePlot(site, thing, other);
+  if (!piped) {
+    const clearance = radiusOf(thing, model) + radiusOf(other, spec), span = distance(state.pos, at.pos);
+    if (span > clearance + PROGRAM_LIMITS.transfer_range_m) {
+      // Mobile receivers rendezvous at their chosen loading point. A stationary
+      // bin is a destination in its own right, even when both pieces are ours:
+      // drive there first, busy or not, and wait beside it.
+      if (!bin) return waiting();
+      if (thing.kind === 'placement') return none('stationary placements can only transfer to another placement on the same plot or within transfer range');
+      const port = approach(state.pos, at.pos, clearance + PROGRAM_LIMITS.transfer_range_m / 2, span);
+      return yield* drive(site, thing, model, port, t, false, visit, { center: at.pos, gap: distance(at.pos, port) });
     }
   }
-  if (room <= EPS) return full();
-  const share = foreign ? 1 : Math.min(1, room / load);
-  const soil = state.soil.map((v) => v * share);
-  if (!(volumeOf(soil) > EPS)) return full();
-  const { seconds, energy } = unloadCost(model, soil);
-  if (state.battery_Wh < energy) return { stop: 'no_charge' };
+  const carried = publicState(at), room = hopperSpace(spec, carried), fluidRoom = tankSpace(spec, at);
+  // A bin with work of its own (a fabricator building or refinery refining) takes nothing until it is done.
+  if (!receiving) return waiting(deadline, 'receiver_busy', mode === 'resource' && isFluid(res) ? fluidRoom : room);
+  const full = (until, r = room) => bin ? waiting(until, 'bin_full', r) : waiting(until);
+
+  let moveSoil = null, moveOre = null, moveStock = null;
+  let movedVol = 0, movedMass = 0, done = false;
+
+  if (mode === 'soil') {
+    const load = volumeOf(state.soil);
+    const giverOre = sanitizeOre(state.ore);
+    const giverMass = massOf(state.soil, giverOre);
+    const giverDensity = load > EPS ? giverMass / load : soilDensity('regolith');
+    const volRoom = Math.max(0, (spec.hopper_m3 ?? 0) - carried.load_m3);
+    const fluidMassAt = stockMass_kg(at.stock, { phase: 'fluid' });
+    const massRoom = Math.max(0, (spec.hopper_kg ?? 0) - (carried.load_kg - fluidMassAt));
+    const soilRoom = Math.max(0, Math.min(volRoom, massRoom / giverDensity));
+    if (foreign && (load - volRoom > EPS || giverMass - massRoom > EPS)) {
+      return none('a paid load goes in whole, and the bin has no room for it', { load_m3: m3(load), room_m3: m3(soilRoom) });
+    }
+    const rate = !foreign && site.feeds?.get(other.id);
+    if (rate) {
+      const density = giverDensity;
+      const batch = Math.min(load, MIN_FEED_M3, spec.hopper_m3, spec.hopper_kg / density);
+      if (soilRoom + EPS < batch) {
+        // The plant takes the bin's mix in proportion. Wait for both volume
+        // and weight capacity, up to the transfer's existing deadline.
+        const missing = Math.max(carried.load_m3 + batch - spec.hopper_m3,
+          carried.load_kg > 0 ? carried.load_m3 * (carried.load_kg + batch * density - spec.hopper_kg) / carried.load_kg : 0);
+        return full(t + Math.ceil(missing / rate), soilRoom);
+      }
+    }
+    if (soilRoom <= EPS) return full(undefined, soilRoom);
+    const maxByKg = !foreign && Number.isFinite(limitKg) && giverMass > 0 ? Math.min(1, limitKg / giverMass) : 1;
+    const share = foreign ? 1 : Math.min(1, soilRoom / load, maxByKg);
+    const soil = state.soil.map((v) => v * share);
+    const movedOre = giverOre ? sanitizeOre(takeOreShare(giverOre, share).taken) : null;
+    if (!(volumeOf(soil) > EPS)) return full(undefined, soilRoom);
+    moveSoil = soil;
+    if (movedOre) moveOre = movedOre;
+    movedVol = volumeOf(soil);
+    movedMass = massOf(soil, movedOre);
+    done = share >= maxByKg - 1e-12 || other.kind === 'placement';
+  } else {
+    let remSolidVol = Math.max(0, (spec.hopper_m3 ?? 0) - carried.load_m3);
+    const fluidMassAt = stockMass_kg(at.stock, { phase: 'fluid' });
+    let remSolidMass = Math.max(0, (spec.hopper_kg ?? 0) - (carried.load_kg - fluidMassAt));
+    let remFluidVol = fluidRoom;
+    let remKg = limitKg;
+
+    if (mode === 'resource') {
+      const isOre = isRawOre(res), isFl = isFluid(res);
+      const have = isOre ? (state.ore?.[res] ?? 0) : (state.stock?.[res] ?? 0);
+      const wantKg = Math.min(have, remKg);
+      const density = resourceDensity(res);
+      let moveKg = 0;
+      if (isFl) {
+        if (remFluidVol <= EPS) return full(undefined, remFluidVol);
+        moveKg = Math.min(wantKg, remFluidVol * density);
+      } else {
+        if (remSolidVol <= EPS || remSolidMass <= EPS) return full(undefined, room);
+        moveKg = Math.min(wantKg, remSolidVol * density, remSolidMass);
+      }
+      if (!(moveKg > EPS)) return full(undefined, isFl ? remFluidVol : room);
+      if (isOre) moveOre = { [res]: moveKg };
+      else moveStock = { [res]: moveKg };
+      movedVol = moveKg / density;
+      movedMass = moveKg;
+      done = moveKg >= wantKg - EPS || other.kind === 'placement';
+    } else {
+      let allFit = true;
+      let anyCompatible = false;
+      if (res === 'all' && hasSoil) {
+        if (!(spec.hopper_m3 > 0)) {
+          allFit = false;
+        } else {
+          anyCompatible = true;
+          const giverOre = sanitizeOre(state.ore);
+          const soilVol = volumeOf(state.soil), soilMass = massOf(state.soil, giverOre);
+          const maxShare = Math.min(1, remSolidVol / soilVol, remSolidMass / soilMass, remKg / soilMass);
+          if (maxShare > EPS) {
+            moveSoil = state.soil.map((v) => v * maxShare);
+            if (giverOre) moveOre = sanitizeOre(takeOreShare(giverOre, maxShare).taken);
+            const v = volumeOf(moveSoil), m = massOf(moveSoil, moveOre);
+            remSolidVol -= v; remSolidMass -= m; remKg -= m; movedVol += v; movedMass += m;
+          }
+          if (maxShare < 1 - 1e-12 && remKg > EPS) allFit = false;
+        }
+      } else if (!hasSoil) {
+        for (const [k, have] of Object.entries(state.ore ?? {}).sort(([a], [b]) => a < b ? -1 : 1)) {
+          if (!(have > EPS) || !(remKg > EPS)) continue;
+          if (!(spec.hopper_m3 > 0)) { allFit = false; continue; }
+          anyCompatible = true;
+          const density = resourceDensity(k), want = Math.min(have, remKg);
+          const fit = Math.min(want, Math.max(0, remSolidVol) * density, Math.max(0, remSolidMass));
+          if (fit > EPS) {
+            (moveOre ??= {})[k] = fit;
+            remSolidVol -= fit / density; remSolidMass -= fit; remKg -= fit; movedVol += fit / density; movedMass += fit;
+          }
+          if (fit < want - EPS) allFit = false;
+        }
+      }
+      for (const [k, have] of Object.entries(state.stock ?? {}).sort(([a], [b]) => a < b ? -1 : 1)) {
+        if (!(have > EPS) || !(remKg > EPS)) continue;
+        const density = resourceDensity(k), want = Math.min(have, remKg);
+        if (isFluid(k)) {
+          if (!(spec.tank_m3 > 0)) { allFit = false; continue; }
+          anyCompatible = true;
+          const fit = Math.min(want, Math.max(0, remFluidVol) * density);
+          if (fit > EPS) {
+            (moveStock ??= {})[k] = fit;
+            remFluidVol -= fit / density; remKg -= fit; movedVol += fit / density; movedMass += fit;
+          }
+          if (fit < want - EPS) allFit = false;
+        } else {
+          if (!(spec.hopper_m3 > 0)) { allFit = false; continue; }
+          anyCompatible = true;
+          const fit = Math.min(want, Math.max(0, remSolidVol) * density, Math.max(0, remSolidMass));
+          if (fit > EPS) {
+            (moveStock ??= {})[k] = fit;
+            remSolidVol -= fit / density; remSolidMass -= fit; remKg -= fit; movedVol += fit / density; movedMass += fit;
+          }
+          if (fit < want - EPS) allFit = false;
+        }
+      }
+      if (!(movedVol > EPS)) {
+        if (!anyCompatible) return none('the receiver has no compatible hopper or tank for this cargo');
+        return full(undefined, spec.hopper_m3 > 0 ? room : fluidRoom);
+      }
+      done = allFit || other.kind === 'placement';
+    }
+  }
+
+  const cost = mode === 'soil' && moveSoil && !moveStock
+    ? unloadCost(model, moveSoil, moveOre)
+    : cargoUnloadCost(model, movedVol, movedMass);
+  const seconds = cost.seconds;
+  const energy = piped || thing.kind === 'placement' ? 0 : cost.energy;
+  if (energy > 0 && state.battery_Wh < energy) return { stop: 'no_charge' };
   const duration = minDuration(seconds);
-  // Soil moves at the end of unloading. Start only if it can land by expiry.
+  // Cargo moves at the end of unloading. Start only if it can land by expiry.
   if (foreign && t + duration > quote.expires) return none('the order expires before the unload would end', { expires_ms: quote.expires, unload_ends_ms: t + duration });
-  // The receiver must still be there when the soil lands.
+  // The receiver must still be there when the cargo lands.
   if (other.kind === 'machine' && active.t1 < t + duration) return waiting();
+  const payload = {
+    ...(moveSoil && { soil: moveSoil }),
+    ...(moveOre && { ore: moveOre }),
+    ...(moveStock && { stock: moveStock }),
+  };
   return {
     current: segment('transfer', t, duration, state, {
       ...state, battery_Wh: state.battery_Wh - energy,
-    }, { give: { to: other.id, soil } }),
-    deliver: { to: other.id, soil, time: t + duration, seen: other, ...(quote && { tag: { ...quote.tag } }) },
-    advanceOnFinish: share >= 1 || other.kind === 'placement', boundary: true,
+    }, { give: { to: other.id, ...payload } }),
+    deliver: { to: other.id, ...payload, time: t + duration, seen: other, ...(quote && { tag: { ...quote.tag } }) },
+    advanceOnFinish: done, boundary: true,
   };
 }
 
-// Stand still to be loaded. Ends when the hopper is full or the time is up.
+// Stand still to be loaded. Ends when the hopper and tank are full or the time is up.
 function load(thing, model, step, t) {
   const work = thing.work ??= { since: t };
   const deadline = work.since + step.seconds * 1000;
-  if (hopperSpace(model, publicState(thing.state)) <= EPS || t >= deadline) return { advance: true };
+  const pub = publicState(thing.state);
+  const hasRoom = hopperSpace(model, pub) > EPS || tankSpace(model, thing.state) > EPS;
+  if (!hasRoom || t >= deadline) return { advance: true };
   return { current: segment('load', t, deadline - t, thing.state), boundary: true };
 }
 

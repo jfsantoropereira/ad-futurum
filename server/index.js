@@ -12,6 +12,7 @@ import { makePreviews } from './previews.js';
 import { seedSeason0 } from './season0.js';
 import { loadElevation } from './elevation.js';
 import { makeWorld } from './world.js';
+import { resolveRateScale, TRIAL_RATE_SCALE } from './world-rates.js';
 import { openStore } from './storage.js';
 import { makeMarketRuntime } from './econ/market.js';
 import { makeLanding, reserveLanding } from './landing.js';
@@ -38,11 +39,13 @@ export async function startServer({
   elevationDir,
   worldProviders,
   env = process.env,
+  rateScale,
   authProviders,
   providerFetch,
   readBudget,
   preview,
 } = {}) {
+  const resolvedRateScale = rateScale ?? resolveRateScale(env.ADF_RATE_SCALE, TRIAL_RATE_SCALE);
   if (!Number.isFinite(windowDays) || windowDays < 0 || Date.now() + windowDays * 86400000 > 8.64e15) {
     throw new Error('WINDOW_DAYS must be a valid non-negative duration');
   }
@@ -89,6 +92,7 @@ export async function startServer({
     stage = await makeWorld(store, worldProviders ?? await loadElevation(root, elevationDir), {
       seeds, meter: market.meter, owed: market.bankFloor, timers: market.timers, socket: market.socket,
       lessor: market.lessor, delivery: market.delivery, energyDelivery: market.energyDelivery, ownerChanged: market.ownerChanged,
+      rateScale: resolvedRateScale,
       ...(landingAt !== null && { landingAt }),
     });
     market.attach(stage);
@@ -163,7 +167,7 @@ export async function startServer({
       });
     });
     // The store and the world are returned for tools that run the real server in-process (tools/landing/rehearse-world.mjs).
-    return { port: listenPort(), dataDir, close, store, world: stage };
+    return { port: listenPort(), dataDir, close, store, world: stage, rateScale: resolvedRateScale };
   } catch (error) {
     await close();
     throw error;
@@ -173,7 +177,8 @@ export async function startServer({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const server = await startServer();
-    console.log(`ad-futurum ${process.argv.includes('--dev') ? 'dev' : 'prod'} on http://127.0.0.1:${server.port}  data=${server.dataDir}`);
+    const rateNote = server.rateScale !== 1 ? `  rate_scale=${server.rateScale}x` : '';
+    console.log(`ad-futurum ${process.argv.includes('--dev') ? 'dev' : 'prod'} on http://127.0.0.1:${server.port}  data=${server.dataDir}${rateNote}`);
     for (const signal of ['SIGINT', 'SIGTERM']) {
       process.once(signal, () => server.close().catch((error) => {
         console.error('shutdown:', error);

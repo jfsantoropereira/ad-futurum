@@ -12,7 +12,7 @@ import { makeMarketStore } from './market-store.js';
 
 /** What a meter row can say (docs/ECONOMY.md, The meter). */
 export const WORK_KINDS = ['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer'];
-export const USE_KINDS = [...WORK_KINDS, 'idle', 'build'];
+export const USE_KINDS = [...WORK_KINDS, 'idle', 'build', 'refine'];
 export const METER_KINDS = [...USE_KINDS, 'charge_in', 'charge_loss', 'generated', 'stored', 'store_loss',
   'curtailed', 'direct', 'discharged', 'discharge', 'deposit', 'deposit_loss', 'groundwork', 'energy_delivery',
   'grid_in', 'grid_loss', 'grid_sent', 'grid_surplus'];
@@ -33,6 +33,7 @@ export function makeEconStore(db, sql) {
     CREATE INDEX IF NOT EXISTS econ_meter_by_sol ON econ_meter(site, sol, kind, mJ, ms);
     CREATE INDEX IF NOT EXISTS econ_meter_grid_owner ON econ_meter(site, owner_id, sol, kind, thing_id, mJ)
       WHERE kind IN ('curtailed','stored','store_loss','deposit','deposit_loss','discharged','build','grid_surplus');
+    CREATE INDEX IF NOT EXISTS econ_meter_groundwork ON econ_meter(site, thing_id, mJ) WHERE kind = 'groundwork';
     CREATE TABLE IF NOT EXISTS econ_titles (
       site TEXT NOT NULL, owner_id TEXT NOT NULL, mJ INTEGER NOT NULL, J REAL GENERATED ALWAYS AS (mJ / 1000.0) VIRTUAL, PRIMARY KEY(site, owner_id)
     ) STRICT, WITHOUT ROWID;

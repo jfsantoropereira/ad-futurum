@@ -11,7 +11,8 @@ import { makeWallet } from '../econ/wallet.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { makeDesign } from '../input.js';
 import { root } from './fixture.js';
-import { EPOCH, harness, make } from './world-fixture.js';
+import { EPOCH, harness, make, stockThing } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', bank = 'socket-bank';
 const charge = { kind: 'charge', source: bank, to_fraction: 0.8 };
@@ -58,6 +59,7 @@ async function colony(t, { seller_J = 20 * MJ, buyer_J = 20 * MJ, price = 375, b
 }
 
 test('a visitor charges inside a closed plot and pays for exactly the bank output', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addRover, legs, balance, payments, meter, mark, audit } = await colony(t);
   addRover('visitor', buyer, [80, 0]);
   const since = mark();
@@ -88,6 +90,7 @@ test('a visitor charges inside a closed plot and pays for exactly the bank outpu
 });
 
 test('a finished socket visitor stays put without holding up cuts, piles or fabrication', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addRover, payments } = await colony(t);
   addRover('visitor', buyer, [80, 0]);
   h.world.command(buyer, 'visitor', { ...charge, to_fraction: 0.28 });
@@ -115,12 +118,11 @@ test('a finished socket visitor stays put without holding up cuts, piles or fabr
   assert.equal(h.status('tipper'), 'stopped/done');
   assert.equal(h.status('digger'), 'stopped/done');
 
-  const fab = make('fab', seller, h.design('fabricator.json'), { kind: 'placement', pos: [x + 4, z + 4], time: h.time });
-  fab.state.soil = [0, 0.05];
-  h.add(fab);
   const design = makeDesign({ name: 'Small test output', kind: 'vehicle',
     parts: [{ type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] }] });
   h.store.transaction(() => h.store.putDesign(seller.id, design, true));
+  const fab = stockThing(make('fab', seller, h.design('fabricator.json'), { kind: 'placement', pos: [x + 4, z + 4], time: h.time }), design, { multiplier: 2 });
+  h.add(fab);
   h.world.command(seller, 'fab', { kind: 'build', design_id: design.id });
   const built = () => h.world.near(site, [x, z], 32).things.find(({ thing }) => thing.design_id === design.id);
   await h.until(built, 120000, 1000);
@@ -136,6 +138,7 @@ test('a finished socket visitor stays put without holding up cuts, piles or fabr
 });
 
 test('a visitor whose charge ended cannot occupy the host’s next landing plot with its hull', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addRover, payments } = await colony(t, { bankAt: [-52, 0] });
   addRover('visitor', buyer, [-80, 0]);
   h.world.command(buyer, 'visitor', { ...charge, to_fraction: 0.28 });
@@ -177,6 +180,7 @@ test('a creditor cannot enter a debtor’s closed plot or draw from its unlisted
 });
 
 test('a quote that reserves all payable output stays valid and leaves the fractional balance', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, legs, balance, payments, socket, quote, audit } = await colony(t, { buyer_J: 1501, price: 375 });
   addRover('visitor', buyer, [8, 0]);
   h.world.command(buyer, 'visitor', charge);
@@ -195,6 +199,7 @@ test('a quote that reserves all payable output stays valid and leaves the fracti
 });
 
 test('the owner gets its rate first and visitors share the remainder by owner', async (t) => {
+  legacyMarketRules(t);
   const { h, seller, buyer, addRover, addBank, legs, audit } = await colony(t, { seller_J: 1_500_000 });
   const other = h.player('Other');
   h.plot(other, [400, 0]);
@@ -216,6 +221,7 @@ test('the owner gets its rate first and visitors share the remainder by owner', 
 });
 
 test('repricing or closing settles only elapsed draw at the price on the leg', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, legs, socket, payments, meter, audit } = await colony(t);
   addRover('visitor', buyer, [8, 0]);
   h.world.command(buyer, 'visitor', charge);
@@ -239,6 +245,7 @@ test('repricing or closing settles only elapsed draw at the price on the leg', a
 });
 
 test('a restart and a kill during real socket settlement commit one payment and one meter reading', { timeout: 15000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, legs, payments, meter, reopen, audit } = await colony(t);
   addRover('visitor', buyer, [8, 0]);
   h.world.command(buyer, 'visitor', charge);

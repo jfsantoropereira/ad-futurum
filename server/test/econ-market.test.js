@@ -10,7 +10,8 @@ import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { makeEconReads } from '../econ/reads.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { makeDesign } from '../input.js';
-import { EPOCH, harness, make } from './world-fixture.js';
+import { EPOCH, harness, make, stockThing } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1_000_000;
 const code = (status, message) => ({ status, message });
@@ -133,9 +134,8 @@ function fabricationFixture(h, owner, pos) {
     parts: [{ type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, blueprint, true));
   const fab = h.design('fabricator.json');
-  const maker = make('fabricator', owner, fab, { kind: 'placement', pos, time: h.time, battery_Wh: 0 });
-  maker.state.soil = [0, 1];
-  maker.soil_mJ = 500000;
+  const maker = stockThing(make('fabricator', owner, fab, { kind: 'placement', pos, time: h.time, battery_Wh: 0 }),
+    blueprint, { multiplier: 1, mJ: 500000 });
   h.add(maker);
   return { blueprint, fab, async build() {
     const product = () => h.world.near(site, pos, 64).things.find(({ thing }) => thing.design_id === blueprint.id)?.thing;
@@ -146,7 +146,7 @@ function fabricationFixture(h, owner, pos) {
     const draw = [...h.store.econ.meterRows()].filter(({ kind, thing_id }) => kind === 'build' && thing_id === maker.id)
       .reduce((sum, { mJ }) => sum + mJ, 0);
     assert.equal(draw, Math.round(blueprint.stats.cost_J * 1000));
-    assert.equal(built.embodied_mJ, draw + Math.floor(maker.soil_mJ * (blueprint.stats.mass_kg / 1500)));
+    assert.equal(built.embodied_mJ, draw + 500000);
     return built;
   } };
 }
@@ -274,6 +274,7 @@ test('plot price history uses its own sales and excludes a sale returned by fore
 });
 
 test('a plot purchase grants slots and the previous owner loses theirs immediately', async (t) => {
+  legacyMarketRules(t);
   const { h, a, plots, buy, close, sell, take, post, addBank, reads } = await colony(t);
   const unlanded = h.player('Newplot');
   const slots = (owner) => reads.market(site, 'holdings', undefined, owner).slots;
@@ -316,6 +317,7 @@ test('a plot sells with its current contents and bank energy, including to a buy
 });
 
 test('a plot sale carries a frozen bank and its energy without offering live services', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, c, plots, post, write, reopen, addBin } = await colony(t);
   const storage = h.design('battery-bank.json', (input) => { input.name = 'Frozen bank'; });
   const fabricator = h.design('fabricator.json');
@@ -421,7 +423,7 @@ for (const reason of ['invalid_design', 'books_error']) {
           J: MJ, repay_J: 2 * MJ, due: h.time + 600000 }));
       const due = rent ? contract.returns_at : h.store.econ.market.get(contract.id).due;
       const booked = asset !== 'machine' && post(living, 'energy', {
-        into: source.id, J: 1000, price_mJ_per_J: 1000, expires: due + 300000,
+        into: source.id, J: MJ, price_mJ_per_J: 1000, expires: due + 300000,
       });
       const hold = () => booked && h.store.econ.market.holds().find(({ ref }) => ref === booked.id);
       const escrow = hold();
@@ -629,6 +631,7 @@ test('the audit catches both an overfunded hold and an asset promised twice', as
 });
 
 test('sockets reserve granted legs, settle the millijoule payment and only quote a listed price', async (t) => {
+  legacyMarketRules(t);
   const { h, stage, a, b, c, econ, runtime, write, reads, gifts, buy, balance, grant, finish, audit } =
     await colony(t, { sockets: true });
   const socket = (owner, bank, price) => write.socket(owner, { bank, price });
@@ -668,6 +671,7 @@ test('sockets reserve granted legs, settle the millijoule payment and only quote
 });
 
 test('a failure during tagged charge settlement rolls back the meter and title', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, stage, econ, runtime, write } = await colony(t, { sockets: true });
   write.socket(a, { bank: 'bank-0', price: 800 });
   const quote = runtime.socket(b.id, stage.get('bank-0').thing, h.time);
@@ -766,6 +770,7 @@ test('SIGKILL before commit rolls back the owner, ledger, tape, hold and plannin
 });
 
 test('350 randomized market actions with real grid, sockets, delivery and fabrication keep the economy sound', { timeout: 30000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, stage, econ, people, write, addRover, addBin, post, take, close, sell, buy, reads, gifts,
     opts, audit, balance } = await colony(t);
   people.forEach((owner, i) => {
@@ -892,6 +897,7 @@ test('350 randomized market actions with real grid, sockets, delivery and fabric
 });
 
 test('delivery orders pay through their hold, close on fills and expiry, and publish embodied cost', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, c, addBin, post, close, quote, deliver, balance, reads, storedThing, audit } = await colony(t);
   addBin('receiving-bin', a);
   const order = (more = {}) => post(a, 'delivery', {
@@ -1003,6 +1009,7 @@ test('a real build meters its draw, and recommendations use its embodied cost an
 });
 
 test('a throw and SIGKILL leave delivery soil, payment, tape and remaining hold together', { timeout: 15000 }, async (t) => {
+  legacyMarketRules(t);
   const { h, stage, econ, a, b, addBin, post, deliver, storedThing, reopen } = await colony(t);
   addBin('receiving-bin', a);
   const order = post(a, 'delivery', { bin: 'receiving-bin', soil: 'any', m3: 1, price_J_per_m3: 100, expires: h.time + 10000 });
@@ -1076,6 +1083,7 @@ test('a rented or pledged placement blocks transfer of its plot until the placem
 });
 
 test('a returned bank forfeits the deposit if the renter leaves its energy in the bank', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, c, addBank, post, take, close, balance, audit } = await colony(t);
   addBank('rented', a, 10 * MJ, [10, 300]);
   addBank('source', c, 10 * MJ, [360, 300]);
@@ -1146,6 +1154,7 @@ test('a pledged plot keeps its bank through default when the borrower tries to g
 });
 
 test('a recorded pause extends live loans, offers, gifts and order deadlines before repay', async (t) => {
+  legacyMarketRules(t);
   const { h, a, b, addRover, addBin, post, take, sell, buy, gifts, reopen } = await colony(t);
   for (const id of ['loan-rover', 'sale-rover', 'gift-rover']) addRover(id, a);
   addBin('pause-bin', a);

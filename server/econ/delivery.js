@@ -1,8 +1,9 @@
 import { addMoney, joules, millis, money, quotePrice } from './money.js';
-import { ECON } from '../../shared/constants.js';
+import { ECON, MARKET_RULES } from '../../shared/constants.js';
 import { SOL_MS } from '../../shared/marstime.js';
 import { thingId } from '../../shared/sim/program.js';
 import { refuse } from './writes.js';
+import { refusal } from '../input.js';
 
 export const MAX_POWER_J = 100_000_000_000;
 export const orderExpiry = (expires, now) => Number.isSafeInteger(expires) && expires > now && expires <= now + Math.ceil(7 * SOL_MS);
@@ -69,7 +70,38 @@ export const energyDone = (terms) => remainingEnergy(terms) === 0;
 
 const cashPaid = (terms, given) => Math.min(millis(terms.J), millis(quotePrice(given,
   cashRate(terms.price_mJ_per_J, terms.credit_mJ_per_J))));
-export const energyHold = (terms) => joules(millis(terms.J) - cashPaid(terms, terms.given_mJ) + (terms.reserve_mJ ?? 0));
+// Earnest collateral on what is still to be delivered. Only orders posted with
+// earnest_bps carry it, so holds of orders that predate it keep their value.
+export function earnestHold_mJ(terms) {
+  if (!terms.earnest_bps) return 0;
+  const left = BigInt(Math.max(0, remainingEnergy(terms))) * BigInt(terms.price_mJ_per_J) * BigInt(terms.earnest_bps);
+  return Number((left + 9_999_999n) / 10_000_000n);
+}
+export const energyHold = (terms) => joules(Math.max(millis(terms.J) - cashPaid(terms, terms.given_mJ) + (terms.reserve_mJ ?? 0),
+  earnestHold_mJ(terms)));
+
+// Coarse ticks, a floor and a minimum size keep zero-volume penny orders out
+// of the energy book. J is optional for an open-ended energy_sell.
+export function checkEnergyOrder({ J, price_mJ_per_J }) {
+  const { price_tick_mJ_per_J: tick, min_price_mJ_per_J: floor, min_energy_J } = MARKET_RULES;
+  if (price_mJ_per_J < floor) throw refusal(400, 'price_too_low', { field: 'price_mJ_per_J',
+    reason: `must be at least ${floor} mJ/J`, detail: { min_price_mJ_per_J: floor, got: price_mJ_per_J } });
+  if (price_mJ_per_J % tick !== 0) throw refusal(400, 'price_tick', { field: 'price_mJ_per_J',
+    reason: `must be a multiple of ${tick} mJ/J`, detail: { tick_mJ_per_J: tick, got: price_mJ_per_J } });
+  if (J !== undefined && J < min_energy_J) throw refusal(400, 'order_too_small', { field: 'J',
+    reason: `must be at least ${min_energy_J} J`, detail: { min_J: min_energy_J, got: J } });
+}
+
+export function checkSoilOrder({ price_J_per_m3 }) {
+  if (price_J_per_m3 < 1) throw refusal(400, 'price_too_low', { field: 'price_J_per_m3',
+    reason: 'must be at least 1 J/m3', detail: { min_price_J_per_m3: 1, got: price_J_per_m3 } });
+}
+
+// Whether a cancelled order ever moved anything.
+export function orderFilled(row) {
+  if (row.kind === 'delivery') return Number(row.terms.delivered ?? 0) > 0;
+  return (row.terms.delivered_mJ ?? 0) > 0 || (row.terms.given_mJ ?? 0) > 0;
+}
 export const linkInvoice = (price_mJ_per_J, { hold_J, credit_mJ_per_J, sent_mJ, received_mJ, paid_mJ, reserve_mJ }) =>
   ({ price_mJ_per_J, J: hold_J, credit_mJ_per_J, given_mJ: sent_mJ, delivered_mJ: received_mJ ?? 0, paid_mJ, reserve_mJ });
 

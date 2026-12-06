@@ -4,7 +4,8 @@ const DRIVE_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDow
 const LIFT_KEYS = new Set(['Space', 'ShiftLeft', 'ShiftRight', 'KeyC']);
 const STICK_RADIUS = 39;
 
-export function attachControls({ canvas, ui, toggleDig, dump, right, orbit, zoom, aircraft, liftButtons = [] }) {
+// exit: Escape leaves the drive (a live drive on Mars). toggleAssist: G switches the stability control.
+export function attachControls({ canvas, ui, toggleDig, dump, right, orbit, zoom, aircraft, liftButtons = [], exit, toggleAssist }) {
   const keys = new Set();
   const pointers = new Map();
   const liftPointers = new Map();
@@ -44,6 +45,12 @@ export function attachControls({ canvas, ui, toggleDig, dump, right, orbit, zoom
     } else if (code === 'KeyR') {
       event.preventDefault();
       if (down && !event.repeat) right?.();
+    } else if (code === 'Escape' && exit) {
+      event.preventDefault();
+      if (down && !event.repeat) exit();
+    } else if (code === 'KeyG' && toggleAssist) {
+      event.preventDefault();
+      if (down && !event.repeat) toggleAssist();
     } else if (!aircraft && (code === 'Space' || code === 'KeyE')) {
       event.preventDefault();
       if (down && !event.repeat) (code === 'Space' ? toggleDig : dump)();

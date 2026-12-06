@@ -415,7 +415,7 @@ test('invalid saved stowed geometry can be unloaded', async () => {
 test('manifest uses the design hull and reports tilt for Season 0 cargo', async (t) => {
   const f = await fixture(t);
   const { token } = await f.signup('Season Cargo');
-  const designs = (await f.json('/api/designs')).designs;
+  const designs = (await f.json('/api/designs?limit=100')).designs;
   const set = (id, qty, status = 200) => f.json('/api/manifest/items', {
     method: 'POST', token, body: { design_id: id, qty },
   }, status);

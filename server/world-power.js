@@ -19,6 +19,27 @@ export const isBank = (thing, model) => thing?.deployed && !thing.designHold && 
 // Only a placement generates: a machine's own panel does nothing yet.
 export const isGenerator = (thing, model) => thing?.deployed && !thing.designHold && !thing.booksHold && thing.kind === 'placement' && (model.solar_W > 0 || model.reactor_W > 0);
 
+// The PUBLIC reactor rules a site's books run under, as stored in world_sites.public_model.
+// A site stored before these rules existed (null) ran its public reactors like any other
+// generator: at the rate scale, uncapped.
+export const PUBLIC_MODEL = JSON.stringify({ max_output_W: PUBLIC.max_output_W, scale_with_rate: PUBLIC.scale_with_rate });
+const LEGACY_PUBLIC = { max_output_W: Infinity, scale_with_rate: true };
+export const publicRules = (stored) => stored == null ? LEGACY_PUBLIC : JSON.parse(stored);
+
+// Effective runtime watts for a generator. PUBLIC reactors are capped to
+// rules.max_output_W and excluded from rate scaling when rules.scale_with_rate is false.
+export function generatorOutput(source, spec, rules = PUBLIC) {
+  const solar = spec?.solar_W ?? 0;
+  const reactor = spec?.reactor_W ?? 0;
+  if (source?.owner?.name !== PUBLIC.name) return { solar, reactor };
+  const rawSolar = spec?.raw_solar_W ?? solar;
+  const rawReactor = spec?.raw_reactor_W ?? reactor;
+  return {
+    solar: rules.scale_with_rate ? solar : rawSolar,
+    reactor: Math.min(rules.scale_with_rate ? reactor : rawReactor, rules.max_output_W),
+  };
+}
+
 export function* solSpans(site, from, to) {
   if (from >= to) return;
   let sol = marsTime(from).sol;
@@ -185,7 +206,7 @@ const runsIn = ({ segment, cutoff }, from, to) => segment.t0 < to && cutoff > Ma
 
 function grossReading(site, source, spec, bank, sun, t) {
   const own = site.power.get(source.owner.id);
-  if (!bank) return isGenerator(source, spec) ? Math.round(sun.cumulative({ reactor: spec.reactor_W, solar: spec.solar_W }, t)) : 0;
+  if (!bank) return isGenerator(source, spec) ? Math.round(sun.cumulative(generatorOutput(source, spec, site.publicRules), t)) : 0;
   if (!own?.generators.size) return 0;
   const key = sun.sol + ':' + t;
   let total = own.gross.get(key);
@@ -316,7 +337,7 @@ export function sourceFlow(site, source, t, observe) {
         observe?.(sun.sol, 'deposit_loss', depositLoss, depositMs);
       }
       if (observe && isGenerator(source, spec)) {
-        const generation = { reactor: spec.reactor_W, solar: spec.solar_W };
+        const generation = generatorOutput(source, spec, site.publicRules);
         const generated = Math.round(sun.cumulative(generation, end)) - Math.round(sun.cumulative(generation, start));
         const generating = sun.producing(generation, start, end);
         observe(sun.sol, 'generated', generated, generating);
@@ -336,7 +357,8 @@ export function sourceFlow(site, source, t, observe) {
         }
         observe(sun.sol, 'direct', direct, directMs);
         if (!site.power.get(source.owner.id)?.banks.size) {
-          observe(sun.sol, 'curtailed', generated - direct, generated > direct ? generating : 0);
+          const curtailed = Math.max(0, generated - direct);
+          observe(sun.sol, 'curtailed', curtailed, curtailed > 0 ? generating : 0);
         }
       }
     }
@@ -503,7 +525,7 @@ export function buildDraw({ generators, banks, watts }, duration, limit) {
 function underWay(site, source, t, except) {
   const found = [];
   for (const [id, { segment, cutoff }] of site.chargeRates.get(source.id) ?? []) {
-    if (id !== except && (segment.kind === 'charge' || segment.kind === 'build') && Math.min(segment.t1, cutoff) > t) found.push(segment);
+    if (id !== except && (segment.kind === 'charge' || segment.kind === 'build' || segment.kind === 'refine') && Math.min(segment.t1, cutoff) > t) found.push(segment);
   }
   return found;
 }
@@ -521,13 +543,29 @@ function* shares(site, source, t, end) {
   const roster = site.requests.get(source.id);
   const owners = new Map(), quotes = new Map();
   let newest = -Infinity, scanned = 0;
+  const otherPublicDraw = (ownerId) => {
+    let used = 0;
+    for (const [otherId, periods] of site.chargeRates) {
+      if (otherId === source.id) continue;
+      const other = site.things.get(otherId);
+      if (other?.owner.name !== PUBLIC.name) continue;
+      for (const [receiverId, draw] of periods) {
+        if (site.things.get(receiverId)?.owner.id !== ownerId) continue;
+        if (draw.segment.power?.generation_Wh && runsIn(draw, t, t + ROUND_MS)) {
+          used += drawWatts(draw, millijoules(draw.segment.power.generation_Wh));
+        }
+      }
+    }
+    return used;
+  };
+  const publicCaps = open ? new Map() : null;
   for (const receiver of [...(roster?.values() ?? [])]) {
     if (scanned > 0 && scanned % 8 === 0) {
       yield 0;
       if (!currentPower(site)) return null;
     }
     scanned++;
-    const build = receiver.wait.build_mJ;
+    const build = receiver.wait.build_mJ ?? receiver.wait.refine_mJ;
     if (receiver.wait.until > t || (build === undefined ? receiver.wait.target === undefined : open || !(build > 0))) continue;
     const id = receiver.owner.id, home = id === source.owner.id;
     let quote;
@@ -545,19 +583,33 @@ function* shares(site, source, t, end) {
         if (!quote) continue;
       }
     }
+    let ownerCap = Infinity;
+    if (open) {
+      if (!publicCaps.has(id)) publicCaps.set(id, Math.max(0, PUBLIC.per_owner_cap_W - otherPublicDraw(id)));
+      ownerCap = publicCaps.get(id);
+      if (ownerCap < PUBLIC.floor_W) continue;
+    }
     const spec = site.model(receiver.design_id), aux = idleDemand(receiver, spec);
     const state = checkpointAt(receiver, t);
-    if (build === undefined && receiver.wait.target - state.battery_Wh <= slack(aux)) continue;
+    const receiverTarget = build === undefined && open
+      ? Math.min(receiver.wait.target, spec.battery_Wh * PUBLIC.max_charge_fraction)
+      : receiver.wait.target;
+    if (build === undefined && receiverTarget - state.battery_Wh <= slack(aux)) continue;
     // What it can take is its charge rate. One that would be full before the
     // round is out ends its leg there (see charge()): were it given only the
     // power that fills it by the round's end, a leg planned late in the round
     // would fall short, and the next, and it would never be done.
-    const demand = build === undefined ? spec.charge_W : spec.fabricator_W;
-    if (open ? Math.min(demand, demandWatts(state.battery_Wh, receiver.wait.target, aux, ROUND_MS)) < PUBLIC.floor_W : !(demand > EPS)) continue;
+    const demand = receiver.wait.build_mJ !== undefined ? spec.fabricator_W
+      : receiver.wait.refine_mJ !== undefined ? (receiver.wait.refine_W ?? spec.refinery_W)
+      : spec.charge_W;
+    if (open ? Math.min(demand, demandWatts(state.battery_Wh, receiverTarget, aux, ROUND_MS)) < PUBLIC.floor_W : !(demand > EPS)) continue;
     const budget = quote ? quote.budget_J * 1000 : Infinity;
-    const owner = owners.get(id) ?? { id, budget, demand: 0, receivers: [] };
-    owner.receivers.push({ id: receiver.id, demand, battery: state.battery_Wh, target: receiver.wait.target, aux, build });
-    owner.demand = Math.min(owner.demand + demand, budget / ROUND_MS);
+    const minViable = (aux?.watts ?? 0) / ECON.transfer_efficiency + PUBLIC.floor_W;
+    const owner = owners.get(id) ?? { id, budget, demand: 0, arrived: Infinity, minViable: Infinity, receivers: [] };
+    owner.arrived = Math.min(owner.arrived, receiver.wait.until);
+    owner.minViable = Math.min(owner.minViable, minViable);
+    owner.receivers.push({ id: receiver.id, demand, battery: state.battery_Wh, target: receiverTarget, aux, build });
+    owner.demand = Math.min(owner.demand + demand, budget / ROUND_MS, ownerCap);
     owners.set(owner.id, owner);
     newest = Math.max(newest, receiver.wait.until);
   }
@@ -606,8 +658,22 @@ function* shares(site, source, t, end) {
     });
     return used;
   };
-  if (open) granted = divide(groups, generation + ordinaryW);
-  else {
+  if (open) {
+    // Admission control: admit owners FIFO only while each admitted owner gets
+    // enough power to charge net-positive above idle draw + floor_W.
+    const cap = generation + ordinaryW;
+    const fifo = [...owners.values()].sort((a, b) => a.arrived - b.arrived || (a.id < b.id ? -1 : 1));
+    const admitted = [];
+    let maxViable = 0;
+    for (const owner of fifo) {
+      const nextViable = Math.max(maxViable, Math.min(owner.demand, owner.minViable));
+      if (!admitted.length || cap / (admitted.length + 1) >= nextViable - EPS) {
+        admitted.push(owner);
+        maxViable = nextViable;
+      }
+    }
+    granted = divide(admitted.sort(order), cap);
+  } else {
     const visitors = groups.filter((group) => group !== home);
     const own = home ? divide([home], generation + ordinaryW) : 0;
     granted = own + divide(visitors, generation + ordinaryW - own);
@@ -654,8 +720,9 @@ function generatorDetail(site, source, spec) {
   if (isBank(source, spec)) return {};
   const banks = [...site.power.get(source.owner.id)?.banks.keys() ?? []].sort();
   if (!banks.length) return {};
+  const { reactor, solar } = generatorOutput(source, spec, site.publicRules);
   return { why: 'this generator\'s output goes into its owner\'s banks at this site, not to a machine charging at it; charge from one of those banks',
-    generator_W: Math.round((spec.reactor_W ?? 0) + (spec.solar_W ?? 0)), banks };
+    generator_W: Math.round(reactor + solar), banks };
 }
 
 export function* charge(site, thing, model, step, t, drive, segment, approach) {
@@ -697,18 +764,36 @@ export function* charge(site, thing, model, step, t, drive, segment, approach) {
     }
   }
   const aux = idleDemand(thing, model);
-  const target = model.battery_Wh * (giving ? Math.max(step.to_fraction ?? 0, SLEEP_FRACTION) : step.to_fraction ?? 1);
+  const requestedFraction = giving ? Math.max(step.to_fraction ?? 0, SLEEP_FRACTION) : step.to_fraction ?? 1;
+  const requestedTarget = model.battery_Wh * requestedFraction;
+  const publicCap = !giving && open ? model.battery_Wh * PUBLIC.max_charge_fraction : Infinity;
+  const target = Math.min(requestedTarget, publicCap);
+  const capped = !giving && open && requestedTarget > publicCap + EPS;
+  const capStop = () => ({
+    stop: 'public_charge_cap',
+    detail: {
+      source: source.id,
+      why: `public reactors charge up to ${Math.round(PUBLIC.max_charge_fraction * 100)}% battery; use a private power source or paid socket to charge further`,
+      battery_Wh: state.battery_Wh,
+      max_charge_fraction: PUBLIC.max_charge_fraction,
+      max_battery_Wh: publicCap,
+      requested_fraction: requestedFraction,
+    },
+  });
+  if (!giving && open && model.charge_W < PUBLIC.floor_W) {
+    // A public reactor serves only machines that draw at least its floor: the rule, with both numbers.
+    return { stop: 'no_charge', detail: { source: source.id, why: 'public reactors serve machines that charge at floor_W or more',
+      charge_W: model.charge_W, floor_W: PUBLIC.floor_W } };
+  }
   const asked = !giving && thing.wait?.source === source.id && thing.wait.target !== undefined;
   if ((giving ? state.battery_Wh - target : target - state.battery_Wh) <= slack(aux, giving || asked ? 1 : STEADY_ROUNDS)) {
     if (giving && !thing.work?.given) noDelivery(thing, model, target);
-    return { advance: true };
+    return capped && !asked ? capStop() : { advance: true };
   }
-  // A public reactor is shared between owners whose machines can take a kilowatt of it:
+  // A public reactor is shared between owners whose machines can take at least floor_W of it:
   // one that cannot is as full as it gets there.
-  if (open && Math.min(model.charge_W, demandWatts(state.battery_Wh, target, aux, ROUND_MS)) < PUBLIC.floor_W) {
-    // A public reactor serves only machines that draw at least its floor: the rule, with both numbers.
-    return model.charge_W < PUBLIC.floor_W ? { stop: 'no_charge', detail: { source: source.id, why: 'public reactors serve machines that charge at floor_W or more',
-      charge_W: model.charge_W, floor_W: PUBLIC.floor_W } } : { advance: true };
+  if (!giving && open && demandWatts(state.battery_Wh, target, aux, ROUND_MS) < PUBLIC.floor_W) {
+    return capped && !asked ? capStop() : { advance: true };
   }
   if (source.program) return { wait: 'charger_busy' };
 

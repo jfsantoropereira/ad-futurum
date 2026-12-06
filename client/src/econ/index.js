@@ -26,7 +26,7 @@ import { recommended, SOIL_KG_M3 } from './price.js';
 const PUBLIC_REACTORS = 3;
 const NEAR_PLOT_M = 450, NEAR_DIST_M = 900, PLOT_READ_MS = 60000;
 
-export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain, unfollow }) {
+export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain, unfollow, onDrive }) {
   const api = makeApi(ctx.session);
   const world = createEconWorld({ camera, el, terrain });
   const root = h('div.econ');
@@ -34,6 +34,9 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
   const card = h('div.econ-card');
   root.append(line, card);
   ctx.ui.append(root);
+  // A drag or a wheel inside the card scrolls the card, never the camera behind it.
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'touchstart', 'touchmove', 'touchend', 'click', 'dblclick'])
+    card.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
 
   // What the screens share: names, the site's plots and what is known to stand on them.
   const S = {
@@ -203,6 +206,7 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
   function select(kind, id, extra = {}) {
     cardPoll?.stop(); cardPoll = null;
     if (!kind) { selected = null; card.replaceChildren(); card.hidden = true; world.pick(null); return; }
+    if (selected?.id !== id) metersOpen = false;
     selected = { kind, id, ...extra, data: null };
     world.pick(id);
     card.hidden = false;
@@ -224,8 +228,18 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
     const fabricator = t.fabricator_W > 0 || !!design?.design?.parts?.some((q) => q.type === 'fabricator');
     const seen = market.offer ?? market.rental ?? market.loan ?? sheet.held(id);
     const digs = !!design?.design?.parts?.some((q) => q.type === 'scoop');
+    const hasWheels = !!design?.design?.parts?.some((p) => p.type === 'wheel');
+    const canDrive = hasWheels && (design?.stats?.perf?.drive_W == null || design.stats.perf.drive_W > 0);
+    const mobile = t.kind === 'machine' && (canDrive || design?.stats?.perf?.hover_power_W > 0);
+    // Mirror server manualDrive rules: running, waiting, paused, linked, or actively charging/discharging machines cannot be hand-driven.
+    const activeTransfer = got.current?.kind === 'charge' || got.current?.kind === 'discharge';
+    const busy = mobile && (['running', 'waiting', 'paused'].includes(t.status) || !!t.link || !!t.resume || activeTransfer);
+    const battery_Wh = got.state?.battery_Wh ?? t.state?.battery_Wh ?? 0;
+    const held = t.status === 'stopped' && (t.reason === 'invalid_design' || t.reason === 'books_error');
+    const drivable = t.kind === 'machine' && canDrive && !busy && !held && battery_Wh > 0;
     return { thing: t, now: got.state, current: got.current ?? got.thing?.current ?? null, energy, recharges, cost_J: recommended(t, design?.stats), market, fabricator,
-      power_W: t.fabricator_W ?? design?.stats?.perf?.fabricator_W ?? null, sold: seen ? soldFor(seen) : null, digs };
+      power_W: t.fabricator_W ?? design?.stats?.perf?.fabricator_W ?? null, sold: seen ? soldFor(seen) : null, digs,
+      design: design?.design ?? null, stats: design?.stats ?? null, hasWheels, mobile, busy, held, drivable };
   }
   async function readPlotCard(id) {
     const plot = S.plots.find((p) => p.id === id);
@@ -243,7 +257,7 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
   }
   function drawCard() {
     if (!selected) return;
-    const close = h('button.btn.quiet.econ-x', { type: 'button', onclick: () => select(null) }, 'CLOSE');
+    const close = h('button.btn.quiet.econ-x', { type: 'button', 'aria-label': 'CLOSE', onclick: () => select(null) }, '×');
     const d = selected.data, site = S.site;
     if (selected.kind === 'plot') {
       const p = d?.plot ?? S.plots.find((x) => x.id === selected.id);
@@ -252,7 +266,7 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
       const w = p.rect[2] - p.rect[0], hgt = p.rect[3] - p.rect[1];
       const banks = (d?.things ?? []).filter((t) => t.kind === 'placement' && t.battery_Wh > 0).reduce((s, t) => s + t.battery_Wh * 3600, 0);
       fill(
-        h('div.econ-head', h('b', 'PLOT'), h('span', S.nameOf(p.owner?.id)), close),
+        h('div.econ-head', h('b', 'PLOT'), h('span.econ-owner', S.nameOf(p.owner?.id)), close),
         h('div.econ-kv', h('i', 'SIZE'), h('span.num', `${Math.round(w)} × ${Math.round(hgt)} m`), h('i', 'SHIP'), h('span.num', String(p.ship_number ?? p.ship ?? '—')), h('i', p.open ? 'OPEN' : 'CLOSED')),
         offerLine(d?.market),
         table([{ label: 'ON IT' }, { label: 'TO MAKE', num: true }], (d?.things ?? []).map((t) => ({
@@ -269,8 +283,9 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
     const today = d?.energy?.sols?.[0];
     const kinds = Object.entries(today?.kinds ?? {}).sort((a, b) => kindRank(a[0]) - kindRank(b[0]));
     const rent = d?.market?.rental;
+    if (t?.kind === 'machine') { drawVehicle(d, t, name, close, today, kinds, rent); return; }
     card.replaceChildren(...[
-      h('div.econ-head', h('b', name), h('span', S.nameOf(t?.owner?.id)), close),
+      h('div.econ-head', h('b', name), h('span.econ-owner', S.nameOf(t?.owner?.id)), close),
       stateLine(d, t),
       rent?.renter ? h('div.econ-kv', h('i', 'LESSOR'), h('span', S.nameOf(rent.lessor.id)), h('i', 'RETURNS'), h('span.num', until(rent.ends_at))) : null,
       offerLine(d?.market),
@@ -287,6 +302,58 @@ export function mountEcon(ctx, { scene, camera, orbit, el, site: siteOf, terrain
       ...(d?.fabricator ? buildLines(d, t) : []),
       actions('thing', selected.id, t?.owner?.id, d?.market, t),
     ].filter(Boolean));
+  }
+  // ---- a vehicle: what a person needs first (who, what it is doing, its energy, DRIVE), the market and meters folded below
+  let metersOpen = false;
+  function drawVehicle(d, t, name, close, today, kinds, rent) {
+    const site = S.site;
+    const now_Wh = d?.now?.battery_Wh ?? t.battery_Wh ?? null;
+    const cap_Wh = d?.stats?.perf?.battery_Wh ?? null;
+    const frac = now_Wh != null && cap_Wh > 0 ? Math.max(0, Math.min(1, now_Wh / cap_Wh)) : null;
+    const energy = h('div.econ-energy',
+      h('div.econ-kv', h('i', 'BATTERY'), h('b.num', now_Wh == null ? '—' : joules(now_Wh * 3600)),
+        now_Wh != null ? h('span.num.dim', `${(now_Wh / 1000).toPrecision(3)} kWh`) : null,
+        frac != null ? h('span.num.dim', `${Math.round(frac * 100)}%`) : null),
+      frac != null ? h('div.econ-bar' + (frac < 0.15 ? '.low' : ''), h('div', { style: `width:${(frac * 100).toFixed(1)}%` })) : null);
+    const drive = driveRow(d, t);
+    const toggle = h('button.btn.quiet.econ-more', { type: 'button', 'aria-expanded': String(metersOpen), onclick: () => { metersOpen = !metersOpen; drawCard(); } },
+      metersOpen ? 'MARKET & METERS ▴' : 'MARKET & METERS ▾');
+    const details = metersOpen ? h('div.econ-details', [
+      rent?.renter ? h('div.econ-kv', h('i', 'LESSOR'), h('span', S.nameOf(rent.lessor.id)), h('i', 'RETURNS'), h('span.num', until(rent.ends_at))) : null,
+      offerLine(d?.market),
+      table([{ label: today ? `SOL ${today.sol}${today.open || today.sol >= (d.energy.sol ?? today.sol) ? '' : ' CLOSED'}` : 'THIS SOL' }, { label: 'ENERGY', num: true }, { label: 'TIME', num: true }],
+        kinds.map(([k, v]) => [KIND[k] ?? k.replace(/_/g, ' ').toUpperCase(), joules(v.J), spanOf(v.ms)]), { empty: d ? 'NOTHING METERED' : '—' }),
+      d?.recharges?.recharges?.length ? table([{ label: 'RECHARGES' }, { label: 'AT' }, { label: 'IN', num: true }, { label: 'LOST', num: true }],
+        d.recharges.recharges.slice(0, 3).map((r) => [`${clock(r.t0, site)}–${clock(r.t1, site)}`, S.thingName(r.source_id), joules(r.charged_J), joules(r.lost_J)])) : null,
+      h('div.econ-kv', h('i', 'TO MAKE'), h('b.num', d ? joules(d.cost_J) : '—')),
+      d?.sold ? h('div.econ-kv', h('i', d.sold)) : null,
+      d?.market?.order ? h('div.econ-kv', h('i', 'WANTS'), h('span.num', m3(d.market.order.remaining_m3)), h('span', d.market.order.soil.toUpperCase()), h('i', 'AT'), h('span.num', joules(d.market.order.price_J_per_m3) + '/m³')) : null,
+      actions('thing', selected.id, t?.owner?.id, d?.market, t),
+    ].filter(Boolean)) : null;
+    card.replaceChildren(...[
+      h('div.econ-head', h('b', name), h('span.econ-owner', S.nameOf(t?.owner?.id)), close),
+      stateLine(d, t),
+      energy,
+      soilLine(d),
+      drive,
+      ...(d?.fabricator ? buildLines(d, t) : []),
+      toggle,
+      details,
+    ].filter(Boolean));
+  }
+  /** DRIVE for a vehicle standing still with energy in it; otherwise why not, in a word or two. */
+  function driveRow(d, t) {
+    if (!d || !d.mobile || !onDrive) return null;
+    if (d.held) return null;
+    if (d.busy) return h('div.econ-acts.econ-drive', h('button.btn', { type: 'button', disabled: true }, 'DRIVE'), h('span.dim', 'IN USE · ON A PROGRAM'));
+    if (!d.drivable) return h('div.econ-acts.econ-drive', h('button.btn', { type: 'button', disabled: true }, 'DRIVE'), h('span.dim', 'BATTERY EMPTY'));
+    const isOwner = !!S.me && t.owner?.id === S.me;
+    const go = () => {
+      onDrive({ id: t.id, thing: t, now: d.now, design: d.design, stats: d.stats, isOwner });
+      select(null);
+    };
+    return h('div.econ-acts.econ-drive', h('button.btn.primary', { type: 'button', onclick: go }, 'DRIVE'),
+      h('span.dim', isOwner ? 'USES VEHICLE ENERGY' : 'LOCAL DRIVE · VEHICLE BATTERY'));
   }
   const spanOf = (ms) => (!ms ? '—' : ms >= 3600e3 ? `${(ms / 3600e3).toPrecision(3)} H` : ms >= 60e3 ? `${Math.round(ms / 60e3)} MIN` : `${Math.round(ms / 1e3)} S`);
   // What a machine is doing, in a word: its work, ASLEEP when it has no orders (it draws nothing then: docs/WORLD.md),

@@ -55,20 +55,20 @@ test('a public reactor splits a round equally between owners, then between an ow
   const { h, pub, reactor, buggy, players: [ann, bob, cy, dee], charge, at, source } = await commons(t, ['Ann', 'Bob', 'Cy', 'Dee'], { withMeter: true });
   const small = h.design('starter-buggy.json', (design) => {
     design.name = 'Small buggy';
-    design.parts.find((part) => part.type === 'battery').size = [0.2, 0.14, 0.2];
+    design.parts.find((part) => part.type === 'battery').size = [0.1, 0.1, 0.1];
   });
   // A placement that could ask: a computer, a link and a battery.
   const hut = h.design('reactor-unit.json', (design) => {
     design.name = 'Hut';
     design.parts = [...design.parts.filter((part) => part.type !== 'reactor'), { type: 'battery', chem: 'lfp', size: [0.5, 0.5, 0.5], pos: [0, 1, 0] }];
   });
-  const out = reactor.stats.perf.reactor_W, cap = small.stats.perf.battery_max_W;
-  assert.ok(out === 40000 && cap > PUBLIC.floor_W && cap < out / 3);
+  const out = PUBLIC.max_output_W, ownerCap = PUBLIC.per_owner_cap_W, cap = small.stats.perf.battery_max_W;
+  assert.ok(reactor.stats.perf.reactor_W === 40000 && out === 6000 && cap > PUBLIC.floor_W && cap < ownerCap && cap < out / 4);
   h.add(source,
-    make('ann-1', ann, buggy, { pos: at(0), battery_Wh: 100, program: charge() }),
-    make('ann-2', ann, buggy, { pos: at(0.1), battery_Wh: 100, program: charge() }),
-    make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge() }),
-    make('cy-1', cy, small, { pos: at(0.3), battery_Wh: 10, program: charge() }),
+    make('ann-1', ann, buggy, { pos: at(0), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }),
+    make('ann-2', ann, buggy, { pos: at(0.1), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }),
+    make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }),
+    make('cy-1', cy, small, { pos: at(0.3), battery_Wh: 10, program: charge(PUBLIC.max_charge_fraction) }),
     // Never a placement, and the exhibit's own power stays the exhibit's.
     make('ann-hut', ann, hut, { kind: 'placement', pos: at(0.4), battery_Wh: 0, program: charge() }),
     make('exhibit', h.founder, reactor, { kind: 'placement', pos: [0, 2000] }),
@@ -77,24 +77,23 @@ test('a public reactor splits a round equally between owners, then between an ow
   assert.equal(h.status('ann-hut'), 'stopped/no_charge');
   assert.equal(battery(h, 'ann-hut'), 0);
   assert.equal(h.status('ann-3'), 'stopped/no_charge');
-  // Cy's machine takes all it can; the rest is Ann's and Bob's in halves, and Ann's half is her two machines'.
-  const rest = (out - cap) / 2;
+  // Cy's machine takes all it can; Ann and Bob each hit the per-owner cap, and Ann's cap splits across her two machines.
   near(taking(h, 'cy-1'), cap, 1, 'the small machine');
-  near(taking(h, 'bob-1'), rest, 1, 'one owner, one machine');
-  near(taking(h, 'ann-1'), rest / 2, 1, 'one owner, two machines');
-  near(taking(h, 'ann-2'), rest / 2, 1, 'one owner, two machines');
-  // A fourth owner comes: it waits for the round under way and then has a share like the others.
-  h.add(make('dee-1', dee, buggy, { pos: at(0.5), battery_Wh: 100, program: charge() }));
+  near(taking(h, 'bob-1'), ownerCap, 1, 'one owner, one machine at per-owner cap');
+  near(taking(h, 'ann-1'), ownerCap / 2, 1, 'one owner, two machines');
+  near(taking(h, 'ann-2'), ownerCap / 2, 1, 'one owner, two machines');
+  // A fourth owner comes: it waits for the round under way and then shares the remainder below the per-owner cap.
+  h.add(make('dee-1', dee, buggy, { pos: at(0.5), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }));
   await h.until(() => taking(h, 'dee-1') > 0, 400000, 10000);
   near(taking(h, 'dee-1'), (out - cap) / 3, 1, 'the newcomer');
   near(taking(h, 'ann-1'), (out - cap) / 6, 1, 'after the newcomer');
   near(taking(h, 'bob-1'), (out - cap) / 3, 1, 'after the newcomer');
-  // Cy's machine fills and leaves; its share goes back to the other three owners.
+  // Cy's machine reaches the 50% cap and leaves; its share goes back to the other three owners up to the reactor cap.
   await h.until(() => h.status('cy-1') === 'stopped/done', 3600000, 10000);
   await h.at(h.time + 10000);
-  near(taking(h, 'bob-1') + taking(h, 'dee-1') + taking(h, 'ann-1') + taking(h, 'ann-2'), out, 1, 'all of the reactor');
+  near(taking(h, 'bob-1') + taking(h, 'dee-1') + taking(h, 'ann-1') + taking(h, 'ann-2'), out, 1, 'all of the capped reactor');
   near(taking(h, 'ann-1'), out / 6, 1, 'without the small machine');
-  near(small.stats.perf.battery_Wh - battery(h, 'cy-1'), 0, PUBLIC.floor_W * 10 / 3600, 'full to within a kilowatt for a round');
+  near(small.stats.perf.battery_Wh * PUBLIC.max_charge_fraction - battery(h, 'cy-1'), 0, PUBLIC.floor_W * 10 / 3600, 'at the 50% cap within a floor round');
 
   for (const id of ['ann-1', 'ann-2', 'bob-1', 'dee-1']) h.world.stop(h.world.get(id).thing.owner, id);
   const rows = readMeter(h.dir).filter((row) => row.kind !== 'idle' || row.thing_id !== 'ann-3');
@@ -108,22 +107,23 @@ test('a public reactor splits a round equally between owners, then between an ow
     [ann.id, bob.id, cy.id, dee.id].sort());
 });
 
-test('an owner counts at a public reactor only while a machine of theirs can take a kilowatt', async (t) => {
+test('an owner counts at a public reactor only while a machine of theirs can take floor_W', async (t) => {
   const { h, buggy, players: [ann, bob], charge, at, source } = await commons(t, ['Ann', 'Bob']);
   const full = buggy.stats.perf.battery_Wh, tiny = h.design('starter-buggy.json', (design) => {
     design.name = 'Tiny buggy';
-    design.parts.find((part) => part.type === 'battery').size = [0.07, 0.07, 0.07];
+    design.parts.find((part) => part.type === 'battery').size = [0.05, 0.05, 0.05];
   });
   assert.ok(tiny.stats.perf.battery_max_W < PUBLIC.floor_W);
   h.add(source,
-    // Half a watt-hour short of full is less than a kilowatt for a round: the step is done.
-    make('topped', ann, buggy, { pos: at(0), battery_Wh: full - 0.5, program: [...charge(), { kind: 'go_to', pos: [220, 30] }] }),
+    // Half a watt-hour short of the 50% cap is less than floor_W for a round: the step is done.
+    make('topped', ann, buggy, { pos: at(0), battery_Wh: full * PUBLIC.max_charge_fraction - 0.5,
+      program: [...charge(PUBLIC.max_charge_fraction), { kind: 'go_to', pos: [220, 30] }] }),
     make('slow', ann, tiny, { pos: at(0.1), battery_Wh: 1, program: charge() }),
-    make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge() }));
+    make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }));
   await h.at(EPOCH + 15000);
   assert.equal(h.status('slow'), 'stopped/no_charge');
   assert.notEqual(leg(h, 'topped')?.kind, 'charge');
-  near(taking(h, 'bob-1'), 40000, 1, 'the only owner asking');
+  near(taking(h, 'bob-1'), PUBLIC.per_owner_cap_W, 1, 'the only owner asking, capped at per_owner_cap_W');
   await h.until(() => h.status('topped') === 'stopped/done', 120000);
   near(h.world.get('topped').state.pos[0], 220, 0.01, 'the next step ran');
 });
@@ -135,7 +135,8 @@ test('a steady charge is a few long legs, the same legs however the clock is ste
     const { h, buggy, players: [ann, bob], charge, at, source } = await commons(t, ['Ann', 'Bob'],
       { start: boundary - 600000, withMeter: true, onMeter: (rows, charges) => { for (const c of charges) legs.set(c.thing_id, (legs.get(c.thing_id) ?? 0) + 1); } });
     const truck = h.design('starter-truck.json'), bank = h.design('battery-bank.json');
-    h.add(source, make('ann-1', ann, truck, { pos: at(0), battery_Wh: 100, program: charge() }),
+    const bobStart = buggy.stats.perf.battery_Wh * 0.42;
+    h.add(source, make('ann-1', ann, truck, { pos: at(0), battery_Wh: 100, program: charge(PUBLIC.max_charge_fraction) }),
       // Ann's own bank, and a second machine that fills from it and then gives some back.
       make('ann-bank', ann, bank, { kind: 'placement', pos: [1000, 0], battery_Wh: 500000 }),
       make('ann-2', ann, buggy, { pos: [1007, 0], battery_Wh: 2000, program: [{ kind: 'charge', source: 'ann-bank' },
@@ -143,13 +144,13 @@ test('a steady charge is a few long legs, the same legs however the clock is ste
     const steps = stepped ? [-590000, -333333, -1, 0, 41, 123456, 1000000, 2222222] : [];
     for (const elapsed of steps) {
       await h.at(boundary + elapsed);
-      if (elapsed === 41) h.add(make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge(0.9) }));
+      if (elapsed === 41) h.add(make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: bobStart, program: charge(PUBLIC.max_charge_fraction) }));
       h.close();
       await h.open();
     }
     if (!stepped) {
       await h.at(boundary + 41);
-      h.add(make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: 100, program: charge(0.9) }));
+      h.add(make('bob-1', bob, buggy, { pos: at(0.2), battery_Wh: bobStart, program: charge(PUBLIC.max_charge_fraction) }));
     }
     await h.at(end);
     assert.equal(h.status('bob-1'), 'stopped/done');
@@ -354,7 +355,7 @@ test('a charge ends when each leg is planned a little after the last, and a mach
   h.plot(ann, [0, 0]);
   h.add(make('bank', ann, bank, { kind: 'placement', battery_Wh: 500000 }), make('reactor', pub, reactor, { kind: 'placement', pos: [0, 1000] }),
     make('once', ann, buggy, { pos: [7, 0], battery_Wh: full * 0.5, program: [{ kind: 'charge', source: 'bank', to_fraction: 0.6 }] }),
-    make('public', ann, buggy, { pos: [0, 1200], battery_Wh: full * 0.5, program: [{ kind: 'charge', source: 'reactor', to_fraction: 0.6 }] }),
+    make('public', ann, buggy, { pos: [0, 1200], battery_Wh: full * 0.38, program: [{ kind: 'charge', source: 'reactor', to_fraction: 0.4 }] }),
     // Stands at the bank and asks again every few seconds, for ever.
     make('asking', ann, buggy, { pos: [-7, 0], battery_Wh: full * 0.5, program: forever([{ kind: 'charge', source: 'bank', to_fraction: 0.6 }, { kind: 'wait', seconds: 5 }]) }),
     make('giver', ann, buggy, { pos: [0, 7], program: [{ kind: 'discharge', to: 'bank', to_fraction: 0.9 }] }));

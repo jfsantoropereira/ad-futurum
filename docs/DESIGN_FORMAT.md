@@ -139,8 +139,11 @@ regolith 1900/3 (sintered Mars soil), basalt_fiber 2700/20.
     reactor      "power_w" (1,000 to 40,000 W electrical output).
                  Mass, radiator and site clearance follow from the rating.
     fabricator   "size": [x,y,z]. A box with draw derived from its volume.
+    co2_capture, water_extractor, electrolyzer, sabatier_reactor, smelter
+                 "size": [x,y,z]. ISRU apparatus: a box whose volume sets its
+                 draw, mass and make-energy, like the fabricator (below).
     tank         "radius", "height"; optional "material", "shell",
-                 "contents": water | oxygen | methane | hydrogen | empty, "fill": 0-1
+                 "contents": water | oxygen | methane | hydrogen | co2 | empty, "fill": 0-1
                  Capsule shape. Height includes the ends, with a minimum
                  effective height of two radii (a sphere).
     computer     "size": [x,y,z]; optional "power_w". A rack of compute.
@@ -193,9 +196,48 @@ it. Centre the combined envelope `size` at the part's `pos` and apply its
 The box adds 350 kg per m³ and costs 100 MJ per kg to make. Each cubic metre
 adds 25 kW of rated draw. Several fabricator parts add their ratings. A
 deployed structure needs a hopper, computer, and `starlink` to build on Mars.
-The stock Fabricator packs as a structure and can take enough soil for the
-stock battery bank. Its operation and a worked build are in the guide's
-energy topic<!-- mode: lead --> ([WORLD.md](WORLD.md), Building with a fabricator)<!-- /mode -->.
+It builds from refined feedstocks, never from raw soil, and only designs
+whose `manufacturability.isru_fabricable` is true. Its operation and a worked
+build are in the guide's energy topic<!-- mode: lead --> ([WORLD.md](WORLD.md), Building with a fabricator)<!-- /mode -->.
+
+### ISRU apparatus
+
+Five box parts make a structure a refinery. Each takes only `"size"`; its
+draw, mass and make-energy follow from the box volume (giving `power_w` is
+an error). Several parts of one type add their ratings. A recipe runs at the
+rating of the apparatus type it needs.
+
+| Part | kW per m³ | kg per m³ | MJ per kg to make | Recipes it runs |
+| --- | ---: | ---: | ---: | --- |
+| `co2_capture` | 8 | 280 | 110 | `co2_capture` (from the atmosphere) |
+| `water_extractor` | 15 | 320 | 90 | `extract_water_ice`, `extract_water_clay`, `extract_water_silica` |
+| `electrolyzer` | 30 | 420 | 140 | `electrolyze_water`, `moxie_o2` |
+| `sabatier_reactor` | 12 | 360 | 130 | `sabatier`, `synthesize_polymer` |
+| `smelter` | 35 | 500 | 95 | `calcine_carbonate`, `smelt_iron_ore`, `smelt_basalt_iron`, `mre_aluminum_silicon`, `mre_basalt_al_si`, `refine_glass_silica`, `refine_basalt_fiber`, `sinter_regolith`, `sinter_tailings` |
+
+A deployed refinery needs an apparatus, a computer, a `starlink`, and
+storage for what its recipe makes: a hopper for ores and solid outputs, a
+tank for fluids (water, oxygen, hydrogen, methane, CO2). `catalog.recipes`
+gives each recipe's inputs, outputs and energy per batch, and
+`catalog.isru_apparatus` these figures. The published ISRU plants (CO2
+capture, water extractor, electrolyzer, Sabatier reactor, smelter) are
+complete refineries that ship. Running one is in the guide's energy topic.
+
+### Made on Mars or shipped from Earth
+
+A fabricator makes a part only from refined feedstocks
+(`catalog.material_fabrication`, `catalog.part_fabrication`):
+
+- Made on Mars: steel and stainless (iron and steel, a little silicon),
+  aluminum, glass, basalt fiber, gfrp (glass and polyethylene), hdpe,
+  regolith and concrete (sintered regolith, water), motors, antennas,
+  silicon solar panels, fabricators, every ISRU apparatus, and tank contents.
+- Earth only: electronics, titanium, copper, cfrp, polycarbonate, rubber,
+  insulation and fabric; batteries, computers, `starlink` dishes, reactors,
+  lights, rotors and triple-junction solar panels.
+
+A design with any Earth-only mass cannot be built on Mars: ship it, or
+ship its Earth-only parts and build the rest.
 
 ## What comes back (`stats`)
 `design_validate` answers these fields at the top of its reply, errors and
@@ -213,8 +255,12 @@ text.
           rotor_rated_thrust_N, rotor_thrust_N, hover_power_W, can_fly, hover_minutes,
           scoop_rated_W, scoop_W, dig { surface, width_m, max_depth_m, usable_depth_m,
             force_N, traction_N, rate_m3_h, speed_mps?, Wh_per_m3?, limit? },
-          hopper_m3, hopper_kg, tank_contents_kg,
-          reactor_W, reactor_radiator_m2, reactor_keep_out_radius_m, fabricator_W
+          hopper_m3, hopper_kg, tank_m3, tank_contents_kg,
+          reactor_W, reactor_radiator_m2, reactor_keep_out_radius_m, fabricator_W,
+          refinery_W, apparatus { co2_capture_W?, water_extractor_W?, electrolyzer_W?,
+            sabatier_reactor_W?, smelter_W? }
+    manufacturability { isru_fabricable, feedstocks_kg { resource: kg }, total_feedstock_kg,
+          earth_only_kg, earth_only_parts [{ index, type, material?, count, mass_kg, reason }] }
 
 - `drive_rated_W` totals installed wheel motors. `drive_W` is the power
   budget for contacting wheel motors after subtracting `aux_W` (computer and
@@ -262,6 +308,17 @@ the bounding-box centre. `states` is present when a part supplies `stowed`.
 The three reactor fields appear on designs with reactors. They give the total
 rated electrical power, total panel area and largest individual siting radius.
 `fabricator_W` appears on designs with fabricator parts and gives their combined rated draw.
+`tank_m3` appears on designs with tanks and gives their combined inner volume.
+`refinery_W` and `apparatus` appear on designs with ISRU apparatus: the
+combined rated draw, and the rating of each apparatus type.
+
+`manufacturability` is the bill of materials for building the design on
+Mars. `feedstocks_kg` is the refined feedstock (and tank contents) each part
+is made of; `total_feedstock_kg` its sum. `earth_only_kg` is the mass only
+Earth can supply, listed by part in `earth_only_parts` with the reason.
+`total_feedstock_kg` plus `earth_only_kg` is `mass_kg`. `isru_fabricable` is
+true when `earth_only_kg` is 0: only then can a fabricator build the design,
+from exactly `feedstocks_kg`.
 
 <!-- mode: lead -->
 Site-level roads and cables go in the site's layout file. See the Mars sites

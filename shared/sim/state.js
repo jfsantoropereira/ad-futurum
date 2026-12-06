@@ -66,11 +66,34 @@ export function idleSegment(segment, demand) {
   return { ...segment, aux: demand, end: { ...end, battery_Wh: idleFlow(start.battery_Wh, demand, t1 - t0).battery } };
 }
 
+import { oreMassKg, sanitizeOre, stockMass_kg, stockVolume_m3 } from '../resources.js';
 import { massOf, volumeOf } from './model.js';
 
+function positiveMap(map) {
+  if (!map || typeof map !== 'object') return null;
+  let out = null;
+  for (const [k, v] of Object.entries(map)) {
+    if (Number.isFinite(v) && v > 0) (out ??= {})[k] = v;
+  }
+  return out;
+}
+
 export function publicState(state, activity = 'idle') {
-  const { pos, heading, battery_Wh, soil } = state;
-  return { pos, heading, battery_Wh, load_kg: massOf(soil), load_m3: volumeOf(soil), activity };
+  const { pos, heading, battery_Wh, soil, stock } = state;
+  const posStock = positiveMap(stock);
+  const cleanOre = sanitizeOre(state.ore);
+  const soilVol = volumeOf(soil);
+  const rawKg = cleanOre ? oreMassKg(cleanOre) : massOf(soil);
+  const rawVol = soilVol > 0 ? soilVol : (cleanOre ? stockVolume_m3(cleanOre, { phase: 'solid' }) : 0);
+  const load_kg = rawKg + (posStock ? stockMass_kg(posStock) : 0);
+  const load_m3 = rawVol + (posStock ? stockVolume_m3(posStock, { phase: 'solid' }) : 0);
+  const fluid_m3 = posStock ? stockVolume_m3(posStock, { phase: 'fluid' }) : 0;
+  return {
+    pos, heading, battery_Wh, load_kg, load_m3, activity,
+    ...(fluid_m3 > 0 && { fluid_m3 }),
+    ...(posStock && { stock: posStock }),
+    ...(cleanOre && { ore: cleanOre }),
+  };
 }
 
 // Endpoints are authoritative. Sampling never feeds back into a plan.
@@ -90,10 +113,21 @@ export function planIndex(plan, t) {
 // changed, drive legs give the energy used since the segment began, and a
 // stretch that repeats is one `cycle` entry. unpackPlan() restores the full
 // segments; the server keeps and evaluates exactly what unpackPlan() returns.
-const KEYS = ['pos', 'heading', 'battery_Wh', 'soil'];
+const KEYS = ['pos', 'heading', 'battery_Wh', 'soil', 'stock', 'ore'];
 const DETAILS = ['reason', 'bite', 'power', 'give', 'take'];
 const full = new WeakSet(), unpacked = new WeakMap();
-const sameValue = (a, b) => Array.isArray(a) ? a.length === b.length && a.every((v, i) => v === b[i]) : a === b;
+const isEmptyMap = (v) => v == null || (typeof v === 'object' && !Array.isArray(v) && Object.values(v).every((x) => !x));
+function sameValue(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => v === b[i]);
+  if (isEmptyMap(a) && isEmptyMap(b)) return true;
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    for (const k of Object.keys(a)) if ((a[k] ?? 0) !== (b[k] ?? 0)) return false;
+    for (const k of Object.keys(b)) if ((a[k] ?? 0) !== (b[k] ?? 0)) return false;
+    return true;
+  }
+  return false;
+}
 const sameState = (a, b) => a === b || KEYS.every((key) => sameValue(a[key], b[key]));
 const close = (a, b) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b));
 // Battery charge is kept to a millionth of a watt-hour in a plan.
@@ -102,7 +136,9 @@ const micro = (v) => Math.round(v * 1e6) / 1e6;
 function change(from, to, battery = true) {
   const out = {};
   for (const key of KEYS) {
-    if ((battery || key !== 'battery_Wh') && !sameValue(from[key], to[key])) out[key] = key === 'battery_Wh' ? micro(to[key]) : to[key];
+    if ((battery || key !== 'battery_Wh') && !sameValue(from[key], to[key])) {
+      out[key] = key === 'battery_Wh' ? micro(to[key]) : to[key] === undefined ? null : to[key];
+    }
   }
   return out;
 }
@@ -127,8 +163,8 @@ function sameShape(a, s) {
   if (s.bite || s.power || s.give || s.take || a.kind !== s.kind || a.d !== s.t1 - s.t0 || a.reason !== s.reason) return false;
   if (a.aux?.watts !== s.aux?.watts || a.aux?.floor !== s.aux?.floor) return false;
   if ((!s.aux && !close(a.used_Wh ?? 0, used(s))) || s.end.battery_Wh <= 0) return false;
-  const end = change(s.start, s.end, false), keys = Object.keys(end);
-  if (keys.length !== Object.keys(a.end ?? {}).length || keys.some((key) => !sameValue(end[key], a.end?.[key] ?? NaN))) return false;
+  const end = change(s.start, s.end, false), keys = Object.keys(end), aEnd = a.end ?? {};
+  if (keys.length !== Object.keys(aEnd).length || keys.some((key) => !Object.prototype.hasOwnProperty.call(aEnd, key) || !sameValue(end[key], aEnd[key]))) return false;
   if (Boolean(a.legs) !== Boolean(s.legs)) return false;
   return !s.legs || s.legs.length === a.legs.length && s.legs.every((leg, i) => {
     const b = a.legs[i];
@@ -197,8 +233,16 @@ function restore(start, kind, t0, t1, end, rest, legs, energy) {
   const battery = rest.power?.efficiency ? chargeFlow({ ...rest, start, t0, t1 }, t1).battery
     : rest.aux ? idleFlow(start.battery_Wh, rest.aux, t1 - t0).battery
       : energy === undefined ? end?.battery_Wh ?? start.battery_Wh : micro(start.battery_Wh - energy);
+  const pickMap = (key) => {
+    const v = end && Object.hasOwn(end, key) ? end[key] : start[key];
+    return v && typeof v === 'object' && Object.keys(v).length ? v : undefined;
+  };
+  const stock = pickMap('stock'), ore = pickMap('ore');
   const finish = end || energy !== undefined || rest.aux || rest.power?.efficiency
-    ? { pos: end?.pos ?? start.pos, heading: end?.heading ?? start.heading, battery_Wh: battery, soil: end?.soil ?? start.soil }
+    ? {
+      pos: end?.pos ?? start.pos, heading: end?.heading ?? start.heading, battery_Wh: battery, soil: end?.soil ?? start.soil,
+      ...(stock && { stock }), ...(ore && { ore }),
+    }
     : start;
   const s = { kind, t0, t1, start, end: finish, ...rest };
   if (legs) s.legs = legs.map(([ms, x, z, heading, spent]) => [ms, x, z, heading, micro(start.battery_Wh - spent)]);
@@ -267,8 +311,12 @@ function driveState(segment, t) {
   const [from, x, z, , battery] = legs[lo - 1] ?? [0, ...start.pos, start.heading, start.battery_Wh];
   const [to, endX, endZ, heading, endBattery] = legs[lo];
   const f = (elapsed - from) / (to - from);
-  return { pos: [x + f * (endX - x), z + f * (endZ - z)], heading,
-    battery_Wh: battery + f * (endBattery - battery), soil: start.soil };
+  return {
+    pos: [x + f * (endX - x), z + f * (endZ - z)], heading,
+    battery_Wh: battery + f * (endBattery - battery), soil: start.soil,
+    ...(start.stock && { stock: start.stock }),
+    ...(start.ore && { ore: start.ore }),
+  };
 }
 
 export function afterPause(segment, checkpoint, to, state) {
@@ -298,6 +346,8 @@ function interpolate(thing, plan, i, active, t) {
       : active.aux ? idleFlow(start.battery_Wh, active.aux, t - t0).battery
         : start.battery_Wh + f * (end.battery_Wh - start.battery_Wh),
     soil: start.soil,
+    ...(start.stock && { stock: start.stock }),
+    ...(start.ore && { ore: start.ore }),
   };
 }
 

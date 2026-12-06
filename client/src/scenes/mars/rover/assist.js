@@ -22,35 +22,41 @@
 //   4. in the air it does nothing, and lands with the wheels straight.
 // It slows the machine; it does not stop it. Held at a cliff edge the driver
 // still goes over, at walking pace.
+//
+// Tuned to stay out of the way of ordinary driving: it uses most of what the
+// machine can take before it tips or slides, lets the suspension work over
+// rough ground, and keeps its stops for real edges and slopes. Asked the
+// other way while moving it brakes as hard as is safe, then backs up.
 import { MARS } from '../../../../../shared/constants.js';
 import { MOTOR } from '../../../../../shared/materials.js';
-import { ROLLING_RESISTANCE } from './model.js';
+import { MAX_STEER, ROLLING_RESISTANCE, steerLayout } from './model.js';
 
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
-const MAX_STEER = 0.55;           // rad at full lock, as in physics.js
-const CRAWL = 0.55;               // m/s: the slowest it is ever told to go
+const CRAWL = 0.9;                // m/s: the slowest it is ever told to go
 const NEAR_STEP = 0.5;            // m between samples on the lattice
 const NEAR_REACH = 12;            // m read at full detail
 const STONE_REACH = 26;           // m ahead it looks for stones
 const FAR_REACH = 70;             // m read at 4 m detail, as far as braking needs
 
 export const ASSIST_DEFAULTS = {
-  lateral: 0.42,                  // share of the tipping or sliding limit used for cornering
-  turnShare: 0.6,                 // a turn is slowed for until this share of the asked curvature can be had
-  kink: 0.8,                      // share of the vertical speed the suspension droop can follow
-  dip: 1.6,                       // the same for a rise (compression), which is kinder than a drop
-  brake: 1.0,                     // m/s^2 it counts on when planning to slow
-  cruise: 9,                      // m/s: never asked to go faster, however smooth the ground
-  tiltFrom: 0.25, tiltTo: 0.5,    // slope as a share of what tips it: full speed below, a crawl above
-  bump: 0.8,                      // stones ridden over: how hard a knock is taken
-  drop: 1.2,                      // a fall of this many wheel radii, steeper than 45 degrees, is not driven into
-  tiltStop: 0.5,                  // nor a slope this near the angle it goes over at
-  hold: 0.65,                     // nor one steeper than this share of what its grip holds
+  lateral: 0.7,                   // share of the tipping or sliding limit used for cornering
+  turnShare: 0.85,                // a turn is slowed for until this share of the asked curvature can be had
+  kink: 1.5,                      // share of the vertical speed the suspension droop can follow
+  dip: 3,                         // the same for a rise (compression), which is kinder than a drop
+  brake: 1.4,                     // m/s^2 it counts on when planning to slow
+  stop: 2.2,                      // m/s^2 at most when the driver asks the other way while moving
+  coast: 0.8,                     // m/s^2 at most when the driver lets go
+  cruise: 12,                     // m/s: never asked to go faster, however smooth the ground
+  tiltFrom: 0.45, tiltTo: 0.8,    // slope as a share of what tips it: full speed below, a crawl above
+  bump: 1.6,                      // stones ridden over: how hard a knock is taken
+  drop: 2,                        // a fall of this many wheel radii, steeper than 45 degrees, is not driven into
+  tiltStop: 0.8,                  // nor a slope this near the angle it goes over at
+  hold: 0.9,                      // nor one steeper than this share of what its grip holds
   margin: 0.7,                    // m it stops short of such a thing
-  axle: 0.6,                      // share of the acceleration that would lift an axle it will use
+  axle: 0.75,                     // share of the acceleration that would lift an axle it will use
 };
 
-export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeight = 0, tune = {} }) {
+export function createAssist({ stats, wheels, terrain, layout, minRadius = 0.2, rideHeight = 0, tune = {} }) {
   if (!wheels.length) return null;
   const P = { ...ASSIST_DEFAULTS, ...tune };
   const g = MARS.g;
@@ -59,6 +65,8 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
   const base = Math.max(0.4, x1 - x0), track = Math.max(0.3, z1 - z0);
   const radius = Math.min(...wheels.map((w) => w.spec.part.radius)), travel = Math.min(...wheels.map((w) => w.travel));
   const steerable = wheels.some((w) => w.spec.part.steer);
+  // The lever the steering works on (physics.js steers by the same layout).
+  const lever = (layout ?? steerLayout(wheels.map((w) => ({ x: w.spec.position.x, z: w.spec.position.z, steer: !!w.spec.part.steer })))).lever;
   // Centre of mass over the plane the wheels stand on, and inside their rectangle.
   const floor = Math.min(...wheels.map((w) => w.spec.position.y - w.spec.part.radius));
   const comH = Math.max(0.05, stats.com[1] - floor);
@@ -95,7 +103,7 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
   let scanX = 0, scanZ = 0, scanDX = 1, scanDZ = 0;
   let hold = 0.6, stopAt = Infinity, stopWhy = '', nearStop = Infinity, farStop = Infinity, nearStopWhy = '', farStopWhy = '';
   // Stopped at a hazard: 0 no, 1 held there, 2 the driver has let go, 3 asked again: let it through.
-  let held = 0, passUntil = 0, passX = 0, passZ = 0, clock = 0;
+  let held = 0, passUntil = 0, passX = 0, passZ = 0, clock = 0, heldFor = 0, stall = 0;
 
   /** The speed allowed now, for a limit of `v` met `d` metres ahead. */
   let brake = P.brake;
@@ -236,7 +244,8 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
       const mu = s.grip > 0 ? s.grip : 0.6;
       hold = mu;
       const ay = P.lateral * g * Math.min(mu, ssf) * Math.max(0.2, Math.cos(info.roll) - Math.abs(Math.sin(info.roll)) / ssf);
-      const curve = Math.tan(MAX_STEER * Math.abs(steer)) / base;
+      // On tracks a full stick asks for a turn about as tight as a car's at full lock.
+      const curve = steerable ? Math.tan(MAX_STEER * Math.abs(steer)) / lever : 0.35 * Math.abs(steer);
       const turnLimit = curve > 1e-3 ? Math.max(1.6, Math.sqrt(ay / (P.turnShare * curve))) : Infinity;
       // ---- where it stands now
       const pitchNow = Math.asin(clamp(dir * s.forward.y, -1, 1));
@@ -252,7 +261,7 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
       // ---- things it will not drive into unasked. The coarse reading only slows it for
       // them; the fine one, once it is in reach, says where to stop.
       clock += 1 / 60;
-      const pressed = throttle * dir > 0.05;
+      const pressed = throttle * dir > 0.05, opposed = throttle * dir < -0.05;
       let halt = Infinity, haltWhy = '';
       if (nearStop < Infinity) { halt = nearStop - P.margin; haltWhy = nearStopWhy; }
       else if (farStop < Infinity && farStop > NEAR_REACH - 1) { halt = farStop - NEAR_REACH * 0.5; haltWhy = farStopWhy; }
@@ -261,11 +270,13 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
       if (halt < Infinity && !passing) {
         const v = Math.sqrt(2 * brake * Math.max(0, halt));
         if (v < limit) { limit = v; why = 'stop: ' + haltWhy; }
-        // Held at it. Letting go and asking again is the driver's word that it is meant.
+        // Held at it. Letting go and asking again is the driver's word that it is meant;
+        // so is holding the throttle on against it for a moment and a half.
         if (halt < 0.6 && speed < 0.3) {
+          heldFor = held === 1 && pressed ? heldFor + 1 / 60 : 0;
           if (held === 0 && pressed) held = 1;
           else if (held === 1 && !pressed) held = 2;
-          else if (held === 2 && pressed) { held = 3; passUntil = clock + 10; passX = s.position.x; passZ = s.position.z; }
+          else if ((held === 2 && pressed) || heldFor > 1.5) { held = 3; heldFor = 0; passUntil = clock + 10; passX = s.position.x; passZ = s.position.z; }
         }
       } else if (held === 1 || held === 2) { if (halt === Infinity) held = 0; }
       info.limit = limit; info.reason = why; info.held = held === 1 || held === 2;
@@ -281,26 +292,33 @@ export function createAssist({ stats, wheels, terrain, minRadius = 0.2, rideHeig
       const driveMax = Math.max(0.3, P.axle * g * (Math.tan(pitchUp) * level - slope));
       let want;
       if (pressed) want = clamp(2.5 * (limit - v), -Math.min(brakeMax, 2 * P.brake), Math.min(driveMax, 4));
-      else want = v > 0.35 ? -Math.min(brakeMax, 1.6 * P.brake) : 0;       // let go: come to rest, as hard as is safe
+      // Asked the other way: brake as hard as asked and as is safe. Let go: come to rest gently.
+      else want = v > 0.35 ? -Math.min(brakeMax, opposed ? P.stop * Math.abs(throttle) : P.coast) : 0;
       // What the wheels must push with for that, against rolling drag and the slope.
       const drag = (ROLLING_RESISTANCE * level + slope) * g;
       const force = (s.mass || stats.mass_kg) * (want + (v > 0.1 ? drag : Math.max(0, drag)));
       let cmd = force * Math.max(launch, Math.abs(vf)) / (motorW * MOTOR.efficiency);
+      // What it works out is what level ground asks. Against a stone, a ledge or soft
+      // ground it is not enough: held on the throttle and going nowhere, it gives more,
+      // up to all the driver asks for.
+      if (pressed && limit > 0.3 && v < Math.min(limit, 1.2) * 0.5) stall = Math.min(1, stall + 0.9 / 60);
+      else stall = Math.max(0, stall - 1.5 / 60);
       if (pressed) {
-        cmd = clamp(cmd, -1, Math.abs(throttle));
+        cmd = clamp(Math.max(cmd, stall), -1, Math.abs(throttle));
         // Stopped where it should stay: hand over to the parking brake.
         if (limit < 0.05 && v < 0.3) cmd = 0;
         else if (cmd === 0) cmd = 0.001;
         out.throttle = cmd * dir;
       } else if (v > 0.35 && motorW > 0) out.throttle = clamp(cmd, -1, 0.3) * dir || 0.001 * dir;
-      else out.throttle = 0;
+      // Slow enough: the asked reverse is passed on, and the next step's direction is the new one.
+      else out.throttle = opposed ? throttle : 0;
 
       // ---- steering: no more than the lateral limit at this speed
       if (steerable) {
         const vv = Math.max(Math.abs(vf), 0.5);
-        const lock = Math.max(0.05, Math.atan(base * ay / (vv * vv)) / MAX_STEER);
+        const lock = Math.max(0.05, Math.atan(lever * ay / (vv * vv)) / MAX_STEER);
         out.steer = clamp(steer, -lock, lock);
-      } else out.steer = steer * clamp(4 / (vf * vf + 1e-6), 0.1, 1);
+      } else out.steer = steer * clamp(25 / (vf * vf + 1e-6), 0.5, 1);
 
       // ---- going over: let go and steer into the roll
       // (Turning toward the low side throws the body back the other way, forward or in reverse.)

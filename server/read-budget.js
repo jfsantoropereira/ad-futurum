@@ -73,8 +73,8 @@ const MAX_GROUPS = 100000;
 // (Snapshot pages are shared and cached: the engine limits how many it builds, not how many it hands out.)
 // Reads from the database (designs, lists, manifests, validation) have no
 // ceiling: the budget above charges them what they cost, and that bounds them.
-export const READ_CEILING = { snapshot: 2000, tiles: 100, changes: 60, scan: 40, things: 60, machine: 200, land: 100, stream: 50, streamCatchup: 100,
-  energy: 200, balances: 200 };
+export const READ_CEILING = { snapshot: 2000, tiles: 100, voxels: 100, changes: 60, scan: 40, things: 60, machine: 200, land: 100, stream: 50, streamCatchup: 100,
+  energy: 200, balances: 200, minerals: 60 };
 // The part of a kind's ceiling one address group may take in a second.
 export const CEILING_SHARE = 0.25;
 // The part a group may take in a second whatever the others have taken: a ceiling the

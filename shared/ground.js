@@ -16,7 +16,34 @@
 // without changing anything; merge() applies that. Two bites whose `reads`
 // boxes are disjoint give the same ground in either order, which is what lets
 // machines of a crew work side by side.
+import {
+  addOre, bulkDensityOf, defaultFractionsForMaterial, defaultOreForSoil, emptyOre,
+  MINERAL_KEYS, normalizeFractions, oreFractions, oreFromVolume, sanitizeOre, takeOreShare,
+} from './resources.js';
 import { cutAs, GROUND, SINTER, soilDensity, volumeOf } from './sim/soil.js';
+
+const NK = MINERAL_KEYS.length;
+function sameFractions(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  for (let i = 0; i < NK; i++) {
+    const k = MINERAL_KEYS[i];
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}
+function blendTwoFractions(fA, volA, fB, volB) {
+  if (!fA || !(volA > 1e-12)) return fB;
+  if (!fB || !(volB > 1e-12)) return fA;
+  if (sameFractions(fA, fB)) return fA;
+  const mA = volA * bulkDensityOf(fA), mB = volB * bulkDensityOf(fB);
+  const raw = {};
+  for (let i = 0; i < NK; i++) {
+    const k = MINERAL_KEYS[i];
+    raw[k] = mA * fA[k] + mB * fB[k];
+  }
+  return normalizeFractions(raw);
+}
 
 export const CELL_M = 0.25;
 export const TILE_CELLS = 32;
@@ -91,6 +118,7 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     ? { node: (gx, gz) => terrain(gx * CELL_M, gz * CELL_M), material: (gx, gz) => baseMaterial(gx * CELL_M, gz * CELL_M) }
     : terrain;
   const virgin = source.node, materialOf = source.material;
+  const minerals = source.minerals && typeof source.minerals.sampleAt === 'function' ? source.minerals : null;
   const tiles = new Map();
   const listeners = new Set();
   const tileAt = (tx, tz) => {
@@ -108,6 +136,11 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       lastStamp = mutations;
     }
     return lastTile?.cells.get((gz - tz * TILE_CELLS) * TILE_CELLS + gx - tx * TILE_CELLS);
+  };
+  const spoilAtNode = (gx, gz) => {
+    const tx = Math.floor(gx / TILE_CELLS), tz = Math.floor(gz / TILE_CELLS);
+    const tile = tx === lastTx && tz === lastTz && lastStamp === mutations ? lastTile : tileAt(tx, tz);
+    return tile?.spoil?.get((gz - tz * TILE_CELLS) * TILE_CELLS + gx - tx * TILE_CELLS) ?? null;
   };
   const node = (gx, gz) => virgin(gx, gz) + (layers(gx, gz)?.[0] ?? 0);
   function interpolate(x, z, nodeAt) {
@@ -132,7 +165,16 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     return cell ? surfaceMaterial(base, cell) : base;
   }
 
-  function replace({ tx, tz, cells, loose, surface }) {
+  /** Recorded spoil mineral fractions at (x, z), or null if no dumped/placed spoil lies there. */
+  function spoilAt(x, z) {
+    const gx = nodeOf(x), gz = nodeOf(z);
+    const cell = layers(gx, gz);
+    if (!cell || cell[1] + (cell[2] ?? 0) <= 1e-8) return null;
+    const f = spoilAtNode(gx, gz);
+    return f ? { ...f } : null;
+  }
+
+  function replace({ tx, tz, cells, loose, surface, spoil }) {
     const data = new Map();
     for (let i = 0; i < cells.length; i += 3) data.set(cells[i], [cells[i + 1], cells[i + 2]]);
     for (let i = 0; i < (loose?.length ?? 0); i += 2) data.get(loose[i])[2] = loose[i + 1];
@@ -143,7 +185,17 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       cell[4] = surface[i + 2];
       cell[5] = surface[i + 3];
     }
-    tiles.set(tileKey(tx, tz), { tx, tz, cells: data });
+    let spoilMap;
+    if (spoil?.length) {
+      spoilMap = new Map();
+      const stride = 1 + NK;
+      for (let i = 0; i < spoil.length; i += stride) {
+        const idx = spoil[i], frac = {};
+        for (let k = 0; k < NK; k++) frac[MINERAL_KEYS[k]] = spoil[i + 1 + k];
+        spoilMap.set(idx, normalizeFractions(frac));
+      }
+    }
+    tiles.set(tileKey(tx, tz), spoilMap?.size ? { tx, tz, cells: data, spoil: spoilMap } : { tx, tz, cells: data });
     mutations++;
   }
   for (const tile of seed) replace(tile);
@@ -192,6 +244,7 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       // The lowest delta a node may be taken to, and the steepest face its own material stands at.
       floor: new Float64Array(count), hold: new Float64Array(count),
       level: new Float64Array(count), kind: new Uint8Array(count), thick: new Float64Array(count),
+      baseMat: new Array(count), spoil: new Array(count), originalSpoil: new Array(count),
       original: new Array(count), work: count,
       // Box of nodes whose values the result depends on, in window indices.
       r0: w, r1: -1, s0: h, s1: -1,
@@ -200,7 +253,9 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       const o = j * w + i, gx = gx0 + i, gz = gz0 + j;
       const material = materialOf(gx, gz), props = GROUND[material];
       win.base[o] = virgin(gx, gz);
+      win.baseMat[o] = material;
       const cell = win.original[o] = layers(gx, gz);
+      win.originalSpoil[o] = win.spoil[o] = cell ? spoilAtNode(gx, gz) : null;
       win.dustBase[o] = material === 'dust' ? DUST_M : 0;
       win.floor[o] = props.soil ? -Infinity : 0;
       win.hold[o] = material === 'dust' ? GROUND.regolith.hold : props.hold;
@@ -226,13 +281,60 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     if (j > win.s1) win.s1 = j;
   };
 
+  function sampleNativeFractions(win, o, depth_m, material) {
+    if (!minerals) return defaultFractionsForMaterial(material);
+    const i = o % win.w, j = (o - i) / win.w;
+    return minerals.sampleAt((win.gx0 + i) * CELL_M, (win.gz0 + j) * CELL_M, depth_m, material).fractions;
+  }
+
+  function blendSpoil(win, o, prevSurf, addedFrac, addedVol) {
+    if (!(prevSurf > 1e-8)) return addedFrac;
+    const existing = win.spoil[o] ?? sampleNativeFractions(win, o, 0, win.dust[o] > 1e-8 ? 'dust' : 'loose');
+    return blendTwoFractions(existing, prevSurf, addedFrac, addedVol);
+  }
+
   /** Take `amount` off the top of a node: dust first, then loose soil, then the ground itself. Returns the dust taken. */
   function take(win, o, amount) {
     const fine = Math.min(win.dust[o], amount);
     win.delta[o] -= amount;
     win.dust[o] -= fine;
     win.loose[o] = Math.max(0, win.loose[o] - (amount - fine));
+    if (win.dust[o] + win.loose[o] <= 1e-8) win.spoil[o] = null;
     return fine;
+  }
+
+  /** Like take(), and also computes exact mineral ore removed layer by layer (spoil/dust, loose, native). */
+  function takeWithOre(win, o, amount) {
+    const deltaBefore = win.delta[o];
+    const spoilFrac = win.spoil[o];
+    const fine = Math.min(win.dust[o], amount);
+    const rem = amount - fine;
+    const looseTaken = Math.min(win.loose[o], rem);
+    const nativeTaken = rem - looseTaken;
+    let ore = emptyOre();
+    if (spoilFrac) {
+      if (fine + looseTaken > 1e-12) {
+        ore = addOre(ore, oreFromVolume((fine + looseTaken) * CELL_AREA, spoilFrac));
+      }
+    } else {
+      if (fine > 1e-12) {
+        ore = addOre(ore, oreFromVolume(fine * CELL_AREA, sampleNativeFractions(win, o, 0, 'dust')));
+      }
+      if (looseTaken > 1e-12) {
+        ore = addOre(ore, oreFromVolume(looseTaken * CELL_AREA, sampleNativeFractions(win, o, Math.max(0, -(deltaBefore - fine)), 'loose')));
+      }
+    }
+    if (nativeTaken > 1e-12) {
+      const deltaNativeTop = deltaBefore - fine - looseTaken;
+      const midDepth = Math.max(0, -deltaNativeTop) + nativeTaken / 2;
+      const nativeMat = win.baseMat[o] === 'dust' ? 'regolith' : win.baseMat[o];
+      ore = addOre(ore, oreFromVolume(nativeTaken * CELL_AREA, sampleNativeFractions(win, o, midDepth, nativeMat)));
+    }
+    win.delta[o] -= amount;
+    win.dust[o] -= fine;
+    win.loose[o] = Math.max(0, win.loose[o] - rem);
+    if (win.dust[o] + win.loose[o] <= 1e-8) win.spoil[o] = null;
+    return { fine, ore };
   }
 
   // Soil comes to rest. Each pass looks only at the nodes around those the last
@@ -267,7 +369,23 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
             const limit = Math.max(stands, diff > 0 ? native : -native);
             const amount = Math.min((Math.abs(diff) - limit) * 0.5, delta[a] - floor[a]);
             if (!(amount > 0)) continue;
+            const spoilA = win.spoil[a], spoilB = win.spoil[b];
+            const surfB = dust[b] + loose[b];
+            let movedFrac = null;
+            if (spoilA || spoilB) {
+              const surfA = dust[a] + loose[a];
+              const fromSpoil = spoilA ? Math.min(surfA, amount) : 0;
+              const fromNative = amount - fromSpoil;
+              if (spoilA && !(fromNative > 1e-12)) {
+                movedFrac = spoilA;
+              } else {
+                const nativeMat = win.baseMat[a] === 'dust' ? (dust[a] > 1e-8 ? 'dust' : 'regolith') : win.baseMat[a];
+                const nativeFrac = sampleNativeFractions(win, a, Math.max(0, -(delta[a] - fromSpoil) + fromNative / 2), nativeMat);
+                movedFrac = fromSpoil > 1e-12 ? blendTwoFractions(spoilA, fromSpoil, nativeFrac, fromNative) : nativeFrac;
+              }
+            }
             const fine = take(win, a, amount);
+            if (movedFrac) win.spoil[b] = blendSpoil(win, b, surfB, movedFrac, amount);
             delta[b] += amount;
             dust[b] += fine;
             loose[b] += amount - fine;
@@ -289,27 +407,33 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
   // [tx, tz, index, cell or null] for merge(). A graded mark is dropped where
   // the surface has left it.
   function close(win, result) {
-    const { gx0, gz0, w, h, delta, dust, loose, dustBase, level, kind, thick, original } = win;
-    const cells = [];
+    const { gx0, gz0, w, h, delta, dust, loose, dustBase, level, kind, thick, original, spoil: winSpoil, originalSpoil } = win;
+    const cells = [], spoil = [];
     for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
       const o = j * w + i, cell = original[o];
       if (kind[o] === GRADED && Math.abs(delta[o] - level[o]) > MARK_M) kind[o] = 0;
-      if (delta[o] === (cell?.[0] ?? 0) && dust[o] === (cell?.[1] ?? dustBase[o]) && loose[o] === (cell?.[2] ?? 0) &&
-        kind[o] === (cell?.[4] ?? 0) && (!kind[o] || level[o] === cell[3] && thick[o] === (cell[5] ?? 0))) continue;
+      if (dust[o] + loose[o] <= 1e-8) winSpoil[o] = null;
+      const cellChanged = !(delta[o] === (cell?.[0] ?? 0) && dust[o] === (cell?.[1] ?? dustBase[o]) && loose[o] === (cell?.[2] ?? 0) &&
+        kind[o] === (cell?.[4] ?? 0) && (!kind[o] || level[o] === cell[3] && thick[o] === (cell[5] ?? 0)));
+      const spoilChanged = !sameFractions(winSpoil[o], originalSpoil[o]);
+      if (!cellChanged && !spoilChanged) continue;
       const gx = gx0 + i, gz = gz0 + j;
       const tx = Math.floor(gx / TILE_CELLS), tz = Math.floor(gz / TILE_CELLS);
       const idx = (gz - tz * TILE_CELLS) * TILE_CELLS + gx - tx * TILE_CELLS;
-      const blank = delta[o] === 0 && dust[o] === dustBase[o] && loose[o] === 0 && !kind[o];
-      const data = blank ? null : kind[o] ? [delta[o], dust[o], loose[o], level[o], kind[o], thick[o]]
-        : loose[o] ? [delta[o], dust[o], loose[o]] : [delta[o], dust[o]];
-      cells.push(tx, tz, idx, data);
+      if (cellChanged) {
+        const blank = delta[o] === 0 && dust[o] === dustBase[o] && loose[o] === 0 && !kind[o];
+        const data = blank ? null : kind[o] ? [delta[o], dust[o], loose[o], level[o], kind[o], thick[o]]
+          : loose[o] ? [delta[o], dust[o], loose[o]] : [delta[o], dust[o]];
+        cells.push(tx, tz, idx, data);
+      }
+      if (spoilChanged) spoil.push(tx, tz, idx, winSpoil[o]);
       touch(win, i, j);
     }
     const reads = win.r1 < win.r0 ? null : [
       (gx0 + Math.max(0, win.r0 - 1)) * CELL_M, (gz0 + Math.max(0, win.s0 - 1)) * CELL_M,
       (gx0 + Math.min(w - 1, win.r1 + 1)) * CELL_M, (gz0 + Math.min(h - 1, win.s1 + 1)) * CELL_M,
     ];
-    return { cells, bounds: win.bounds, reads: reads ?? win.bounds, work: win.work, ...result };
+    return { cells, ...(spoil.length && { spoil }), bounds: win.bounds, reads: reads ?? win.bounds, work: win.work, ...result };
   }
   const nothing = (win, extra) => ({ cells: [], soil: [0, 0], volume_m3: 0, bounds: win.bounds, reads: win.bounds, work: win.work, ...extra });
 
@@ -357,15 +481,19 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     if (!(total > 0)) return nothing(win);
     const scale = Math.min(1, (bite.cap_m3 ?? Infinity) / (total * CELL_AREA));
     const soil = [0, 0];
+    let ore = emptyOre();
     for (let n = 0; n < cuts.length; n += 2) {
-      const taken = cuts[n + 1] * scale, fine = take(win, cuts[n], taken);
+      const taken = cuts[n + 1] * scale;
+      const { fine, ore: nodeOre } = takeWithOre(win, cuts[n], taken);
       soil[0] += fine * CELL_AREA;
       soil[1] += (taken - fine) * CELL_AREA;
+      ore = addOre(ore, nodeOre);
     }
     touch(win, i0, j0);
     touch(win, i1, j1);
     relax(win, i0, i1, j0, j1);
-    return close(win, { soil, volume_m3: volumeOf(soil) });
+    const vol = volumeOf(soil), cleanOre = vol > 0 ? sanitizeOre(ore) : null;
+    return close(win, { soil, volume_m3: vol, ...(cleanOre && { ore: cleanOre }) });
   }
 
   // ---- Dump: raise the surface to a cone at repose ---------------------------
@@ -406,9 +534,14 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       else hi = mid;
     }
     const crown = (lo + hi) / 2, scale = placed / volumeAt(crown), fine = bite.soil[0] / offered;
+    const offeredOre = sanitizeOre(bite.ore) ?? (minerals ? sanitizeOre(defaultOreForSoil(bite.soil)) : null);
+    const placedRatio = placed >= offered - 1e-12 ? 1 : placed / offered;
+    const placedOre = offeredOre ? sanitizeOre(takeOreShare(offeredOre, placedRatio).taken) : null;
+    const dumpedFractions = placedOre ? oreFractions(placedOre) : null;
     for (let o = 0; o < count; o++) {
       const amount = Math.max(0, crown - distances[o] - (base[o] + delta[o])) * scale;
       if (!(amount > 0)) continue;
+      if (dumpedFractions) win.spoil[o] = blendSpoil(win, o, dust[o] + loose[o], dumpedFractions, amount);
       delta[o] += amount;
       dust[o] += amount * fine;
       loose[o] += amount * (1 - fine);
@@ -417,7 +550,7 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     touch(win, 0, 0);
     touch(win, w - 1, h - 1);
     const soil = [placed * fine, placed - placed * fine];
-    return close(win, { soil, volume_m3: placed });
+    return close(win, { soil, volume_m3: placed, ...(placedOre && { ore: placedOre }) });
   }
 
   // Nodes of a lane: a strip `radius` either side of the line from [x, z] to
@@ -449,6 +582,10 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     const [px, pz, h0, sx, sz] = bite.plane, tol = bite.tol;
     const rows = lane(win, bite);
     const carry = [bite.carry[0], bite.carry[1]];
+    const trackSpoil = Boolean(bite.carry_ore || minerals);
+    let carryOre = sanitizeOre(bite.carry_ore)
+      ?? (volumeOf(bite.carry) > 0 ? sanitizeOre(defaultOreForSoil(bite.carry)) : null)
+      ?? emptyOre();
     let room = bite.room, cut = 0, fill = 0, i0 = w, i1 = -1, j0 = win.h, j1 = -1;
     const targetAt = (o) => {
       const i = o % w, j = (o - i) / w;
@@ -478,9 +615,10 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
           if (!(over > tol)) continue;
           const amount = Math.min(over, bite.depth, delta[o] - floor[o]) * share;
           if (!(amount > 1e-9)) continue;
-          const fine = take(win, o, amount);
+          const { fine, ore: nodeOre } = takeWithOre(win, o, amount);
           carry[0] += fine * CELL_AREA;
           carry[1] += (amount - fine) * CELL_AREA;
+          carryOre = addOre(carryOre, nodeOre);
           room -= amount * CELL_AREA;
           cut += amount * CELL_AREA;
           mark(o);
@@ -489,17 +627,22 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       const held = carry[0] + carry[1];
       if (low > 1e-9 && held > 1e-9) {
         const share = Math.min(1, held / (low * CELL_AREA)), fine = carry[0] / held;
+        const used = Math.min(held, low * CELL_AREA * share);
+        const fillShare = used >= held - 1e-12 ? 1 : used / held;
+        const { taken: fillOre, remaining: remOre } = takeOreShare(carryOre, fillShare);
+        const fillFractions = trackSpoil ? oreFractions(fillOre) : null;
+        carryOre = remOre;
         for (const o of row) {
           const under = targetAt(o) - (base[o] + delta[o]);
           if (!(under > tol)) continue;
           const amount = under * share;
+          if (fillFractions) win.spoil[o] = blendSpoil(win, o, dust[o] + loose[o], fillFractions, amount);
           delta[o] += amount;
           dust[o] += amount * fine;
           loose[o] += amount * (1 - fine);
           fill += amount * CELL_AREA;
           mark(o);
         }
-        const used = Math.min(held, low * CELL_AREA * share);
         carry[0] -= used * fine;
         carry[1] -= used * (1 - fine);
         room += used;
@@ -522,7 +665,8 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       level[o] = delta[o];
     }
     const soil = [carry[0] - bite.carry[0], carry[1] - bite.carry[1]];
-    return close(win, { soil, volume_m3: volumeOf(soil), cut_m3: cut, fill_m3: fill, graded, carry_retained: carryRetained });
+    const ore_end = volumeOf(carry) > 1e-12 ? sanitizeOre(carryOre) : null;
+    return close(win, { soil, volume_m3: volumeOf(soil), cut_m3: cut, fill_m3: fill, graded, carry_retained: carryRetained, ore_end });
   }
 
   // ---- Pave: sinter the top of a lane into a slab ---------------------------
@@ -649,6 +793,7 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       if (!(total > 0)) return { cells: [], soil, volume_m3: 0, bounds: [minX, minZ, maxX, maxZ], reads: [minX, minZ, maxX, maxZ], work: count };
       const scale = dig ? Math.min(1, (bite.cap_m3 ?? Infinity) / (total * CELL_AREA)) : 1;
       let i0 = w, i1 = -1, j0 = h, j1 = -1;
+      let digOre = dig ? emptyOre() : null;
       for (let i = 0; i < cuts.length; i += 2) {
         const o = cuts[i], amount = cuts[i + 1];
         const ci = o % w, cj = (o - ci) / w;
@@ -658,6 +803,25 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
         if (cj > j1) j1 = cj;
         if (dig) {
           const taken = amount * scale, fine = Math.min(dust[o], taken);
+          const gx = gx0 + ci, gz = gz0 + cj;
+          const spoilFrac = original[o] ? spoilAtNode(gx, gz) : null;
+          if (spoilFrac) {
+            digOre = addOre(digOre, oreFromVolume(taken * CELL_AREA, spoilFrac));
+          } else {
+            const x = gx * CELL_M, z = gz * CELL_M;
+            const mat = materialOf(gx, gz);
+            if (fine > 1e-12) {
+              const f = minerals ? minerals.sampleAt(x, z, 0, 'dust').fractions : defaultFractionsForMaterial('dust');
+              digOre = addOre(digOre, oreFromVolume(fine * CELL_AREA, f));
+            }
+            const rest = taken - fine;
+            if (rest > 1e-12) {
+              const midDepth = Math.max(0, -(delta[o] - fine)) + rest / 2;
+              const nativeMat = mat === 'dust' ? 'regolith' : mat;
+              const f = minerals ? minerals.sampleAt(x, z, midDepth, nativeMat).fractions : defaultFractionsForMaterial(nativeMat);
+              digOre = addOre(digOre, oreFromVolume(rest * CELL_AREA, f));
+            }
+          }
           delta[o] -= taken;
           dust[o] -= fine;
           soil[0] += fine * CELL_AREA;
@@ -705,6 +869,10 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
         }
         if (moved < 2e-5) break;
       }
+      if (dig) {
+        const cleanOre = volumeOf(soil) > 0 ? sanitizeOre(digOre) : null;
+        if (cleanOre) bite._legacyOre = cleanOre;
+      }
     }
 
     const cells = [];
@@ -719,7 +887,8 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
       if (data && cell?.[4]) data = [delta[o], dust[o], cell[2] ?? 0, cell[3], cell[4], cell[5]];
       cells.push(tx, tz, idx, data);
     }
-    return { cells, soil, volume_m3: volumeOf(soil), bounds: [minX, minZ, maxX, maxZ],
+    const vol = volumeOf(soil), cleanOre = bite._legacyOre ?? null;
+    return { cells, soil, volume_m3: vol, ...(cleanOre && { ore: cleanOre }), bounds: [minX, minZ, maxX, maxZ],
       reads: [minX, minZ, maxX, maxZ], work: 4 * count };
   }
 
@@ -729,20 +898,42 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
   function merge(edit) {
     mutations++;
     const before = [], after = new Map();
-    for (let i = 0; i < edit.cells.length; i += 4) {
-      const tx = edit.cells[i], tz = edit.cells[i + 1], k = tileKey(tx, tz);
+    const ensure = (tx, tz) => {
+      const k = tileKey(tx, tz);
       let tile = after.get(k);
       if (!tile) {
         const old = tileAt(tx, tz);
         before.push(tiles.has(k) ? tiles.get(k) : { tx, tz, cells: null });
-        tile = { tx, tz, cells: new Map(old?.cells) };
+        tile = { tx, tz, cells: new Map(old?.cells), ...(old?.spoil?.size && { spoil: new Map(old.spoil) }) };
         after.set(k, tile);
         tiles.set(k, tile);
       }
+      return tile;
+    };
+    for (let i = 0; i < edit.cells.length; i += 4) {
+      const tile = ensure(edit.cells[i], edit.cells[i + 1]);
       if (edit.cells[i + 3]) tile.cells.set(edit.cells[i + 2], edit.cells[i + 3]);
-      else tile.cells.delete(edit.cells[i + 2]);
+      else {
+        tile.cells.delete(edit.cells[i + 2]);
+        tile.spoil?.delete(edit.cells[i + 2]);
+      }
     }
-    if (!parent) for (const [k, tile] of after) if (!tile.cells.size) tiles.delete(k);
+    if (edit.spoil?.length) {
+      for (let i = 0; i < edit.spoil.length; i += 4) {
+        const tile = ensure(edit.spoil[i], edit.spoil[i + 1]);
+        const frac = edit.spoil[i + 3];
+        if (frac) {
+          tile.spoil ??= new Map();
+          tile.spoil.set(edit.spoil[i + 2], frac);
+        } else {
+          tile.spoil?.delete(edit.spoil[i + 2]);
+        }
+      }
+    }
+    for (const [k, tile] of after) {
+      if (tile.spoil && !tile.spoil.size) delete tile.spoil;
+      if (!parent && !tile.cells.size) tiles.delete(k);
+    }
     if (after.size && edit.bounds) for (const fn of listeners) fn(...edit.bounds);
     return { before, after: [...after.values()] };
   }
@@ -763,7 +954,7 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
   }
 
   return {
-    heightAt, materialAt, spread, prepare, commit: merge, apply, merge, restore, cell: CELL_M,
+    heightAt, materialAt, spoilAt, spread, prepare, commit: merge, apply, merge, restore, cell: CELL_M,
     sampleGrid(cx, cz, count, spacing = CELL_M, out = new Float32Array(count * count)) {
       const half = (count - 1) * spacing / 2;
       for (let j = 0; j < count; j++) for (let i = 0; i < count; i++) {
@@ -784,8 +975,8 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
     },
     dig(x, z, radius, depth) {
       const material = materialAt(x, z);
-      const { volume_m3, soil } = depth > 0 ? apply({ kind: 'dig', x, z, radius, depth }) : { volume_m3: 0, soil: [0, 0] };
-      return { volume_m3, material, soil };
+      const { volume_m3, soil, ore } = depth > 0 ? apply({ kind: 'dig', x, z, radius, depth }) : { volume_m3: 0, soil: [0, 0] };
+      return { volume_m3, material, soil, ...(volume_m3 > 0 && ore && { ore }) };
     },
     dump(x, z, volume) {
       const soil = Array.isArray(volume) ? volume : [0, volume];
@@ -798,15 +989,29 @@ export function createGround(terrain, baseMaterial = baseRegolith, seed = [], pa
 // A tile on the wire and in storage: `cells` holds sorted triples
 // [index, delta_m, dust_m]; `loose` pairs [index, loose_m] and `surface`
 // quads [index, level_m, kind, thick_m] are present only where a node has them.
-export function encodeTile({ tx, tz, cells }) {
-  const data = [], loose = [], surface = [];
+// `spoil` holds sorted (1 + NK)-tuples [index, f0..f6] only where dumped/placed spoil lies.
+export function encodeTile({ tx, tz, cells, spoil }) {
+  const data = [], loose = [], surface = [], spoilData = [];
   for (const idx of [...cells.keys()].sort((a, b) => a - b)) {
     const cell = cells.get(idx);
     data.push(idx, cell[0], cell[1]);
     if (cell[2]) loose.push(idx, cell[2]);
     if (cell[4]) surface.push(idx, cell[3], cell[4], cell[5] ?? 0);
   }
-  return { tx, tz, cells: data, ...(loose.length && { loose }), ...(surface.length && { surface }) };
+  if (spoil?.size) {
+    for (const idx of [...spoil.keys()].sort((a, b) => a - b)) {
+      const f = spoil.get(idx);
+      if (!f) continue;
+      spoilData.push(idx);
+      for (let k = 0; k < NK; k++) spoilData.push(f[MINERAL_KEYS[k]]);
+    }
+  }
+  return {
+    tx, tz, cells: data,
+    ...(loose.length && { loose }),
+    ...(surface.length && { surface }),
+    ...(spoilData.length && { spoil: spoilData }),
+  };
 }
 
 export function applyBite(ground, bite) {

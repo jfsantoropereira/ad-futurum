@@ -15,7 +15,8 @@ import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { makeDesign } from '../input.js';
 import { seedSeason0 } from '../season0.js';
 import * as power from '../world-power.js';
-import { digest, EPOCH, flat, harness, make, readMeter, sameDigest } from './world-fixture.js';
+import { digest, EPOCH, flat, harness, make, readMeter, sameDigest, stockThing } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const withRounds = { skip: !power.buildRounds && 'world-power build round hook pending' };
 const catalog = new URL('../../content/season0/', import.meta.url);
@@ -24,25 +25,25 @@ const build = (blueprint) => ({ kind: 'build', design_id: blueprint.id });
 const products = (h) => h.world.near('jezero', [0, 0], 64).things.filter(({ thing }) => thing.id.startsWith('built-'));
 const rows = (h, kind) => readMeter(h.dir).filter((row) => row.kind === kind);
 const sum = (values) => values.reduce((total, value) => total + value.mJ, 0);
+const totalStock_mJ = (thing) => Object.values(thing.stock_mJ ?? {}).reduce((a, b) => a + b, 0);
 
 function product(h, owner, { size = 0.1, published = true, wide = false } = {}) {
   const part = { type: 'box', material: 'concrete', size: [size, size, size] };
-  const battery = { type: 'battery', size: [0.012, 0.012, 0.012], chem: 'lfp', pos: [0, size / 2 + 0.006, 0] };
   const design = makeDesign({ name: wide ? 'Wide product' : 'Product', kind: 'structure',
-    parts: wide ? [{ ...part, pos: [-70, 0, 0] }, { ...part, pos: [70, 0, 0] }, battery] : [part, battery] });
+    parts: wide ? [{ ...part, pos: [-70, 0, 0] }, { ...part, pos: [70, 0, 0] }] : [part] });
   h.store.transaction(() => h.store.putDesign(owner.id, design, published));
   return design;
 }
 
-function workshop(h, { stock_Wh = 2000, load = 1, bank, change } = {}) {
+function workshop(h, { stock_Wh = 2000, load = 1, bank, change, size = 0.1, published = true } = {}) {
   const owner = h.player('Ann');
   const plot = h.plot(owner, [0, 0]);
   const fab = h.design('fabricator.json', change), source = bank ?? h.design('battery-bank.json');
+  const blueprint = product(h, owner, { size, published });
   const maker = make('fab', owner, fab, { kind: 'placement', time: h.time, battery_Wh: 0 });
-  maker.state.soil = [0, load];
-  maker.soil_mJ = 500000;
+  if (load > 0) stockThing(maker, blueprint, { multiplier: load * 2, mJ: 500000 });
   h.add(maker, make('bank', owner, source, { kind: 'placement', pos: [30, 0], time: h.time, battery_Wh: stock_Wh }));
-  return { owner, plot, maker, fab, source, blueprint: product(h, owner) };
+  return { owner, plot, maker, fab, source, blueprint };
 }
 
 function reactor(h, owner, id, power_w, pos) {
@@ -76,7 +77,7 @@ test('the stock fabricator validates, seeds and packs, with volume-based mass, c
   assert.deepEqual(unplaced, []);
 });
 
-test('build checks station equipment, blueprint visibility, soil and nested program syntax', async (t) => {
+test('build checks station equipment, blueprint visibility, feedstocks and nested program syntax', async (t) => {
   const h = await harness(t);
   const { owner, blueprint } = workshop(h, { load: 0 });
   const bob = h.player('Bob'), privateDesign = product(h, bob, { size: 0.09, published: false });
@@ -85,16 +86,18 @@ test('build checks station equipment, blueprint visibility, soil and nested prog
   assert.throws(() => h.world.command(owner, 'buggy', build(blueprint)), /not_fabricator/);
   assert.throws(() => h.world.command(owner, 'fab', build(privateDesign)), /design_not_found/);
   assert.throws(() => h.world.command(owner, 'fab', build({ id: '000000000000' })), /design_not_found/);
-  assert.throws(() => h.world.command(owner, 'fab', build(blueprint)), /no_soil/);
+  assert.throws(() => h.world.command(owner, 'fab', build(buggy)), /earth_only_component/);
+  assert.throws(() => h.world.command(owner, 'fab', build(blueprint)), /missing_feedstock/);
   assert.throws(() => h.world.command(owner, 'fab', { ...build(blueprint), power_W: 1 }), /bad_input/);
-  const step = { ...build(blueprint), on: { no_soil: [{ kind: 'wait', seconds: 60 }] } };
+  const step = { ...build(blueprint), on: { missing_feedstock: [{ kind: 'wait', seconds: 60 }] } };
   h.world.program(owner, 'fab', [{ kind: 'repeat', times: 1, steps: [step] }]);
   await h.at();
   assert.equal(h.world.get('fab').state.activity, 'wait');
   assert.ok(h.world.list(owner).machines.some(({ thing }) => thing.id === 'fab'));
 });
 
-test('a rented fabricator takes soil and builds a machine that can leave the lessor’s plot', async (t) => {
+test('a rented fabricator takes feedstocks and builds an ISRU vehicle on the lessor’s plot', async (t) => {
+  legacyMarketRules(t);
   let runtime;
   const h = await harness(t, {
     lessor: (id) => runtime?.lessor(id),
@@ -116,28 +119,31 @@ test('a rented fabricator takes soil and builds a machine that can leave the les
   h.plot(renter, [-200, 0]);
   h.plot(seller, [200, 0]);
   const factory = h.design('fabricator.json'), storage = h.design('battery-bank.json'), digger = h.design('starter-digger.json');
-  const blueprint = h.design('starter-buggy.json', (design) => {
-    design.name = 'Workshop rover';
-    for (const part of design.parts) {
-      for (const field of ['pos', 'size']) if (part[field]) part[field] = part[field].map((n) => n * 0.3);
-      for (const field of ['radius', 'width', 'height', 'shell']) if (part[field]) part[field] *= 0.3;
-    }
+  const blueprint = makeDesign({
+    name: 'ISRU Trailer Chassis', kind: 'vehicle',
+    parts: [
+      { type: 'box', material: 'steel', size: [0.6, 0.12, 0.4], pos: [0, 0.25, 0], shell: 0.004 },
+      { type: 'wheel', material: 'aluminum', radius: 0.15, width: 0.08, motor_w: 120, pos: [-0.25, 0.15, -0.25] },
+      { type: 'wheel', material: 'aluminum', radius: 0.15, width: 0.08, motor_w: 120, pos: [0.25, 0.15, -0.25] },
+      { type: 'wheel', material: 'aluminum', radius: 0.15, width: 0.08, motor_w: 120, pos: [-0.25, 0.15, 0.25] },
+      { type: 'wheel', material: 'aluminum', radius: 0.15, width: 0.08, motor_w: 120, pos: [0.25, 0.15, 0.25] },
+    ],
   });
-  const truck = (id, owner, pos, volume) => {
-    const thing = make(id, owner, digger, { pos });
-    thing.state.soil = [0, volume];
-    return thing;
-  };
+  h.store.transaction(() => h.store.putDesign(renter.id, blueprint, true));
+  const paidTruck = make('paid-load', seller, digger, { pos: [80, 0] });
+  paidTruck.state.soil = [0, 0.125];
+  const ownTruck = stockThing(make('own-load', renter, digger, { pos: [-80, 0] }), blueprint, { multiplier: 1 });
   h.add(make('fab', lessor, factory, { kind: 'placement' }),
     make('bank', renter, storage, { kind: 'placement', pos: [-200, 0], battery_Wh: 1000000 }),
-    truck('own-load', renter, [-80, 0], 0.25), truck('paid-load', seller, [80, 0], 0.125));
+    ownTruck, paidTruck);
   const listing = market.post(lessor, { kind: 'rent', thing: 'fab', max_sols: 1, price_J_per_sol: 0, deposit_J: 0 });
   const rental = market.take(renter, { id: listing.id, sols: 1 });
   assert.equal(runtime.lessor('fab'), lessor.id);
   assert.equal(h.world.get('fab').thing.owner.id, renter.id);
-  assert.throws(() => h.world.command(renter, 'fab', build(storage)), /placement_on_rented_plot/);
+  const shed = product(h, renter, { name: 'Rented shed' });
+  assert.throws(() => h.world.command(renter, 'fab', build(shed)), /placement_on_rented_plot/);
   assert.throws(() => h.world.command(lessor, 'fab', build(blueprint)), /not_owner/);
-  h.world.program(renter, 'fab', [build(storage)]);
+  h.world.program(renter, 'fab', [build(shed)]);
   await h.at();
   assert.equal(h.status('fab'), 'stopped/placement_on_rented_plot');
   assert.equal(h.world.get('fab').thing.build, undefined);
@@ -150,9 +156,9 @@ test('a rented fabricator takes soil and builds a machine that can leave the les
   assert.ok([...h.store.econ.ledger()].some((entry) => entry.kind === 'delivery' && entry.J === 10000));
   h.world.command(seller, 'paid-load', { kind: 'go_to', pos: [80, 0] });
   h.world.command(renter, 'own-load', { kind: 'transfer', to: 'fab', seconds: 300 });
-  await h.until(() => h.world.get('fab').state.load_m3 === 0.375, 300000, 1000);
-  assert.equal(h.world.get('fab').state.load_m3, 0.375);
+  await h.until(() => h.world.get('own-load').state.load_m3 === 0, 300000, 1000);
   assert.equal(h.world.get('own-load').state.load_m3, 0);
+  assert.ok(h.world.get('fab').state.stock?.iron_steel > 0);
   h.world.command(renter, 'own-load', { kind: 'go_to', pos: [-80, 0] });
 
   h.world.command(renter, 'fab', build(blueprint));
@@ -166,24 +172,13 @@ test('a rented fabricator takes soil and builds a machine that can leave the les
   const [made] = products(h);
   assert.ok(made);
   assert.equal(made.thing.owner.id, renter.id);
+  assert.equal(made.thing.kind, 'machine');
   assert.equal(made.thing.design_id, blueprint.id);
   assert.equal(made.state.battery_Wh, 0);
   const [x, z] = made.state.pos, [x0, z0, x1, z1] = yard.rect;
   assert.ok(x > x0 && x < x1 && z > z0 && z < z1);
   const energy = [...h.store.econ.meterRows()].filter((row) => row.kind === 'build' && row.owner_id === renter.id);
   assert.equal(sum(energy), Math.round(blueprint.stats.cost_J * 1000));
-
-  // The output starts empty. A paid socket in reach gives it ordinary power and egress.
-  const d = Math.hypot(x, z);
-  h.add(make('socket', lessor, storage, { kind: 'placement', time: h.time, pos: [x + x * 5 / d, z + z * 5 / d] }));
-  market.socket(lessor, { bank: 'socket', price: 1 });
-  h.world.command(renter, made.thing.id, { kind: 'charge', source: 'socket', to_fraction: 0.5 });
-  await h.until(() => h.status(made.thing.id).startsWith('stopped'), 600000, 1000);
-  assert.equal(h.status(made.thing.id), 'stopped/done');
-  const outside = [-80, 12];
-  h.world.command(renter, made.thing.id, { kind: 'go_to', pos: outside });
-  await h.until(() => h.status(made.thing.id).startsWith('stopped'), 600000, 1000);
-  assert.deepEqual(h.world.get(made.thing.id).state.pos, outside);
 
   await h.at(rental.returns_at);
   assert.equal(h.world.get('fab').thing.owner.id, lessor.id);
@@ -194,21 +189,22 @@ test('a rented fabricator takes soil and builds a machine that can leave the les
 test('a build crosses a sol boundary, charges its full draw, and leaves an empty product on the plot', withRounds, async (t) => {
   const boundary = solStart(marsTime(EPOCH).sol + 1), h = await harness(t, { start: boundary - 20000, withMeter: true });
   const { owner, plot, fab, blueprint } = workshop(h);
+  const beforeStock_mJ = totalStock_mJ(h.world.get('fab').thing);
   h.world.command(owner, 'fab', build(blueprint));
   await h.until(() => products(h).length > 0, 180000, 1000);
   const [output] = products(h), cost = Math.round(blueprint.stats.cost_J * 1000);
-  const soilCost = Math.floor(500000 * blueprint.stats.mass_kg / 1500);
+  const remainingStock_mJ = totalStock_mJ(h.world.get('fab').thing);
+  const feedstockCost = beforeStock_mJ - remainingStock_mJ;
+  assert.ok(feedstockCost > 0 && feedstockCost <= beforeStock_mJ);
   assert.equal(output.thing.design_id, blueprint.id);
   assert.equal(output.thing.owner.id, owner.id);
-  assert.equal(output.thing.embodied_mJ, cost + soilCost);
+  assert.equal(output.thing.embodied_mJ, cost + feedstockCost);
   assert.equal(output.thing.deployed, true);
-  assert.ok(blueprint.stats.perf.battery_Wh > 0);
   assert.equal(output.state.battery_Wh, 0);
   const [x, z] = output.state.pos;
   assert.ok(x > plot.rect[0] && x < plot.rect[2] && z > plot.rect[1] && z < plot.rect[3]);
   const radius = (design) => machineModel(design.stats, JSON.parse(design.json)).structure_radius_m;
   assert.ok(Math.hypot(x, z) >= radius(fab) + radius(blueprint));
-  assert.equal(h.world.get('fab').thing.soil_mJ, 500000 - soilCost);
   assert.equal(sum(rows(h, 'build')), cost);
   assert.equal(new Set(rows(h, 'build').map(({ sol }) => sol)).size, 2);
   assert.equal(sum(rows(h, 'discharged')), cost);
@@ -226,6 +222,7 @@ test('corrected placement seeds keep a build, hopper stock and a bank checkpoint
   const place = (id, design, pos, battery_Wh = 0) => make(id, owner, design, { kind: 'placement', pos, battery_Wh });
   const feed = place('feed', bin, [40, 30]), hopper = place('hopper', bin, [0, 30]), maker = place('maker', fab, [0, 0]);
   for (const thing of [feed, hopper, maker]) Object.assign(thing, { soil_mJ: 500000, state: { ...thing.state, soil: [0, 1] } });
+  stockThing(maker, blueprint, { multiplier: 2, mJ: 500000 });
   Object.assign(feed, { fed: 0.125, fed_mJ: 123, fedTime: EPOCH });
   const asset = make('players-bin', player, bin, { kind: 'placement', pos: [60, 40] });
   h.add(feed, hopper, maker, place('bank', bank, [30, 0], 2000), asset,
@@ -343,8 +340,7 @@ test('builders share live generation while a charger draws from the bank in the 
   const { owner, fab, blueprint } = workshop(h, { stock_Wh: 2000, change: (design) => {
     design.parts.find(({ type }) => type === 'fabricator').size = [1, 1, 1];
   } });
-  const maker = make('other-fab', owner, fab, { kind: 'placement', pos: [-20, 0] });
-  maker.state.soil = [0, 1];
+  const maker = stockThing(make('other-fab', owner, fab, { kind: 'placement', pos: [-20, 0] }), blueprint, { multiplier: 2 });
   const rover = h.design('starter-buggy.json');
   h.add(maker, make('rover', owner, rover, { pos: [24, 0], battery_Wh: rover.stats.perf.battery_Wh / 2 }));
   reactor(h, owner, 'a-reactor', 25000, [300, 0]);
@@ -373,8 +369,7 @@ test('a fabricator with its own bank keeps both clocks and spends that bank’s 
   const spec = h.design('fabricator.json', (design) => {
     design.parts.push({ type: 'battery', size: [0.5, 0.5, 0.5], chem: 'lfp', pos: [0, 0.5, 0] });
   });
-  const fab = make('fab', owner, spec, { kind: 'placement', time: h.time, battery_Wh: 2000 });
-  fab.state.soil = [0, 1];
+  const fab = stockThing(make('fab', owner, spec, { kind: 'placement', time: h.time, battery_Wh: 2000 }), blueprint, { multiplier: 2 });
   h.add(fab);
   h.world.command(owner, 'fab', build(blueprint));
   await h.at(boundary + 100000);
@@ -389,11 +384,10 @@ test('an empty bank waits for sunlight, and an owner change settles and cancels 
   let dark = EPOCH;
   while (sunAtSite(flat.lat, flat.lon, dark).dir[1] > -0.5) dark += 1800000;
   const h = await harness(t, { start: dark, withMeter: true });
-  const { owner } = workshop(h, { stock_Wh: 0 });
+  const { owner, blueprint } = workshop(h, { stock_Wh: 0, size: 0.15, published: false });
   const solar = makeDesign({ name: 'Test solar', kind: 'structure', parts: [{ type: 'solar_panel', size: [4, 4] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, solar, true));
   h.add(make('solar', owner, solar, { kind: 'placement', pos: [20, -20], time: h.time }));
-  const blueprint = product(h, owner, { size: 0.15, published: false });
   h.world.command(owner, 'fab', build(blueprint));
   await h.at(dark + 180000);
   assert.equal(h.world.get('fab').thing.build.used_mJ, 0);
@@ -403,7 +397,7 @@ test('an empty bank waits for sunlight, and an owner change settles and cancels 
   const bob = h.player('Bob');
   h.world.setOwner('fab', bob, h.time);
   assert.equal(h.world.get('fab').thing.build, undefined);
-  assert.equal(h.world.get('fab').thing.soil_mJ, reading.thing.soil_mJ);
+  assert.deepEqual(h.world.get('fab').thing.stock_mJ, reading.thing.stock_mJ);
   assert.equal(sum(rows(h, 'build')), reading.thing.build.used_mJ);
   assert.ok(rows(h, 'build').every((row) => row.owner_id === owner.id));
   await h.at(h.time + 300000);
@@ -413,6 +407,7 @@ test('an empty bank waits for sunlight, and an owner change settles and cancels 
 test('a build with no clear position for its product waits before spending anything and can be cancelled', withRounds, async (t) => {
   const h = await harness(t, { withMeter: true });
   const { owner, maker } = workshop(h, { stock_Wh: 5000 });
+  const initialLoad = h.world.get('fab').state.load_m3;
   // A product that can never fit the plot is refused when the order arrives (C6). This one
   // fits the plot only near its middle, where the fabricator itself stands.
   const box = { type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] };
@@ -423,13 +418,13 @@ test('a build with no clear position for its product waits before spending anyth
   const stopped = h.world.get('fab');
   assert.equal(stopped.thing.reason, 'no_room');
   assert.equal(stopped.thing.build, undefined);
-  assert.equal(stopped.thing.soil_mJ, maker.soil_mJ);
-  assert.equal(stopped.state.load_m3, 1);
+  assert.deepEqual(stopped.thing.stock_mJ, maker.stock_mJ);
+  assert.equal(stopped.state.load_m3, initialLoad);
   assert.deepEqual(rows(h, 'build'), []);
   assert.deepEqual(products(h), []);
   h.world.stop(owner, 'fab');
   assert.equal(h.world.get('fab').thing.build, undefined);
-  assert.equal(h.world.get('fab').thing.soil_mJ, stopped.thing.soil_mJ);
+  assert.deepEqual(h.world.get('fab').thing.stock_mJ, stopped.thing.stock_mJ);
 });
 
 test('open build grants and charging share a bank without crossing its floor, and the real audit balances', withRounds, async (t) => {

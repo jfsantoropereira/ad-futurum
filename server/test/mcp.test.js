@@ -166,9 +166,9 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     'design_preview', 'design_publish', 'design_unpublish', 'design_delete', 'ships_list', 'manifest_get', 'manifest_add',
     'manifest_remove', 'manifest_set_mode', 'site_choose', 'world_status',
     // The engine's default mode is founder: its reading tools, and none that give orders.
-    'site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_things', 'land_get',
+    'site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_minerals', 'site_things', 'land_get',
     // The economy's reads.
-    'site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'balance_get', 'site_ledger', 'site_gifts',
+    'site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'site_leaderboard', 'balance_get', 'site_ledger', 'site_gifts',
     'site_books',
   ].sort());
   const call = async (name, args = {}) => {

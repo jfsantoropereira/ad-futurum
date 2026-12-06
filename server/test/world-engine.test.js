@@ -16,6 +16,7 @@ import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { quotePrice } from '../econ/money.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { deliveryOffer, digest, EPOCH, forever, harness, make, readDeliveries, readMeter, sameDigest, soilBalance, temp } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 // Two owners and FOUNDER: diggers sharing a quarry and a pile, charging from
 // their owner's bank, a digger loading a hauler, a shuttle, and idle machines.
@@ -590,6 +591,7 @@ test('a refused soil invoice keeps its original order and both hoppers across a 
 
 for (const rental of [false, true]) {
   test(`a held bank recovers its charge under the old owners after a ${rental ? 'rental return' : 'gift'}`, async (t) => {
+    legacyMarketRules(t);
     t.mock.method(console, 'error', () => {});
     let runtime, poison = true, attempts = 0;
     const h = await harness(t, {

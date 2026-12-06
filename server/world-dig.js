@@ -19,12 +19,23 @@
 // outwards to its radius and no further. Large heaps are `stockpile` steps
 // (world-works.js).
 import { biteBounds, CELL_M, MAX_BITE_RADIUS_M, REPOSE_DEG } from '../shared/ground.js';
-import { digPerformance, EPS, GROUND, hopperSpace, slopeLimit, SOILS, volumeOf } from '../shared/sim/model.js';
+import { addOre, emptyOre, sanitizeOre, subtractOre, takeOreShare } from '../shared/resources.js';
+import { digPerformance, EPS, GROUND, hopperSpace, massOf, slopeLimit, SOILS, stateOre, volumeOf } from '../shared/sim/model.js';
 import { ENTRY_SIDES, PROGRAM_LIMITS } from '../shared/sim/program.js';
 import { distance } from '../shared/sim/route.js';
 import { cutAs } from '../shared/sim/soil.js';
 import { publicState } from '../shared/sim/state.js';
 import { drive, headingTo, legs, minDuration, radiusOf, segment, unloadCost } from './world-actions.js';
+
+function withOre(state, ore) {
+  const clean = sanitizeOre(ore);
+  if (clean) return { ...state, ore: clean };
+  if ('ore' in state) {
+    const { ore: _drop, ...rest } = state;
+    return rest;
+  }
+  return state;
+}
 
 // A ramp is cut at this share of the grade the machine climbs with a full hopper.
 const RAMP_SHARE = 0.8;
@@ -207,7 +218,10 @@ export function* dig(site, thing, model, step, t) {
     return yield* leave(then);
   }
 
-  const space = hopperSpace(model, publicState(state));
+  // Disaggregated ore stores embodied energy in stock_mJ rather than soil_mJ;
+  // do not mix fresh bulk soil on top of it until the ore has been unloaded.
+  const hasDisaggregatedOre = volumeOf(state.soil) <= EPS && Boolean(sanitizeOre(state.ore));
+  const space = hasDisaggregatedOre ? 0 : hopperSpace(model, publicState(state));
   if (space <= EPS) {
     return yield* leave(step.on_full === 'next' && volumeOf(state.soil) > EPS ? { advance: true } : { stop: 'full' });
   }
@@ -321,13 +335,16 @@ export function* dig(site, thing, model, step, t) {
     if (standing === 'passing' || standing === 'yield') { wait(box, t + 2000); continue; }
     if (standing) { hindered = true; passed.lanes_occupied++; continue; }
     // The pass carries the machine along the lane to where it stands for the
-    // end of the strip. It must be able to stand all that way with a full hopper.
+    // end of the strip. With variable-density ore loads, check both full-hopper
+    // and current-load edges (including `stand`) so steep bench cuts are benched
+    // cleanly rather than stalling `dig_blocked` at the lane mouth.
     const mouth = plan.point(lanes[j], -reach);
-    if (!(loaded.edge(mouth, plan.point(lanes[j], run.to - reach)) > 0)) {
-      if (!strip || !(loaded.edge(mouth, stand) > 0)) { benched = true; passed.lanes_too_steep++; continue; }
+    const drivable = (toPos) => loaded.edge(mouth, toPos) > 0 && (loadKg === model.hopper_kg || test.edge(mouth, toPos) > 0);
+    if (!drivable(stand)) { benched = true; passed.lanes_too_steep++; continue; }
+    if (strip && !drivable(plan.point(lanes[j], run.to - reach))) {
       // Only part of the way: take the strip as far as the ground carries it.
       let reachable = run.from;
-      while (reachable + 1 < run.to && loaded.edge(mouth, plan.point(lanes[j], reachable + 1 - reach)) > 0) {
+      while (reachable + 1 < run.to && drivable(plan.point(lanes[j], reachable + 1 - reach))) {
         reachable += 1;
         if (reachable % 3 === 0) yield;
       }
@@ -384,19 +401,33 @@ export function* dig(site, thing, model, step, t) {
 
   // At the strip. Cut it in one pass, or as much of it as the hopper takes.
   yield;
+  const massRoom = Math.max(0, model.hopper_kg - loadKg);
+  const editMass = (e) => massOf(e.soil, e.ore);
   let edit = site.prepare(bite);
-  if (edit.volume_m3 > space) {
+  if (edit.volume_m3 > space || editMass(edit) > massRoom + EPS) {
     yield;
-    // More than the hopper holds: a shorter strip, capped at the room left.
-    const cap = space;
+    // More than the hopper holds by volume or mass: a shorter strip, capped at the room left.
+    const ratio = Math.min(
+      edit.volume_m3 > 0 ? space / edit.volume_m3 : 1,
+      editMass(edit) > 0 ? massRoom / editMass(edit) : 1,
+    );
+    let cap = Math.max(0, Math.min(space, edit.volume_m3 * ratio));
     if (chosen.strip) {
-      const length = Math.max(CELL_M, Math.floor((run.to - run.from) * space / edit.volume_m3 / CELL_M) * CELL_M);
+      const length = Math.max(CELL_M, Math.floor((run.to - run.from) * ratio / CELL_M) * CELL_M);
       const to = plan.point(c, run.from + length);
       const { spread_m, ...shorter } = bite;
       bite = ground.spread({ ...shorter, x2: to[0], z2: to[1], cap_m3: cap });
       if (!site.land.mayWork(owner, biteBounds(bite))) return { stop: 'no_rights', detail: rightsDetail(biteBounds(bite)) };
     } else bite = { ...bite, cap_m3: cap };
     edit = site.prepare(bite);
+    // Refine cap_m3 when spatial/depth mineral density variation leaves mass off target.
+    for (let k = 0; k < 3 && edit.volume_m3 > EPS; k++) {
+      const em = editMass(edit);
+      if (em <= massRoom + EPS && (edit.volume_m3 < cap - EPS || massRoom - em <= 1e-6)) break;
+      cap = Math.max(0, Math.min(space, edit.volume_m3 * (massRoom / em)));
+      bite = { ...bite, cap_m3: cap };
+      edit = site.prepare(bite);
+    }
   }
   if (edit.volume_m3 <= EPS) {
     work.shut = { ...work.shut, [j]: { cause: 'nothing_left' } };
@@ -416,10 +447,11 @@ export function* dig(site, thing, model, step, t) {
   }
   const end = plan.point(c, run.from + length - reach);
   Object.assign(work, { lane: (j + 1) % lanes.length, phase: 'back', dug: true, travel: 0, route: null, shut: null });
-  return { current: segment('dig', t, duration, state, {
+  const nextOre = edit.ore ? addOre(stateOre(state) ?? emptyOre(), edit.ore) : state.ore ?? null;
+  return { current: segment('dig', t, duration, state, withOre({
     ...state, pos: length ? end : state.pos, heading: plan.heading, battery_Wh: state.battery_Wh - energy,
     soil: state.soil.map((v, i) => v + edit.soil[i]),
-  }, { bite }), edit };
+  }, nextOre), { bite }), edit };
 }
 
 export function* dump(site, thing, model, step, t) {
@@ -430,9 +462,12 @@ export function* dump(site, thing, model, step, t) {
   const reach = radiusOf(thing, model) + 1.3;
   const share = Math.min(1, DUMP_BITE_M3 / volume);
   const soil = state.soil.map((v) => v * share);
+  const currentOre = stateOre(state);
+  const split = currentOre ? takeOreShare(currentOre, share) : null;
+  const biteOre = split ? sanitizeOre(split.taken) : null;
   const work = thing.work ??= {};
   const pile = (x, z) => ground.heightAt(x, z) - ground.virginHeightAt(x, z);
-  const { seconds } = unloadCost(model, soil);
+  const { seconds } = unloadCost(model, soil, biteOre);
   const lands = t + minDuration(seconds);
 
   const BEARINGS = Math.max(12, Math.min(72, Math.ceil(2 * Math.PI * radius / BEARING_M)));
@@ -494,7 +529,7 @@ export function* dump(site, thing, model, step, t) {
     const move = yield* drive(site, thing, model, q, t, true);
     return move.stop === 'no_path' || move.stop === 'no_entry' ? shut(noWay(q, move)) : move;
   }
-  const bite = ground.spread({ kind: 'dump', rule: 2, x: p[0], z: p[1], soil });
+  const bite = ground.spread({ kind: 'dump', rule: 2, x: p[0], z: p[1], soil, ...(biteOre && { ore: biteOre }) });
   const box = biteBounds(bite);
   if (!site.land.mayWork(owner, box)) return shut({ cause: 'off_your_land' });
   // Look again now that the load is about to tip: someone may have come to
@@ -507,13 +542,17 @@ export function* dump(site, thing, model, step, t) {
   if (taken) return { wait: 'reserved', box: taken.box, until: taken.until };
   const edit = site.prepare(bite);
   if (edit.volume_m3 <= EPS) return shut({ cause: 'nothing_left' });
-  const cost = unloadCost(model, edit.soil);
+  const cost = unloadCost(model, edit.soil, edit.ore);
   if (state.battery_Wh < cost.energy) return { stop: 'no_charge' };
   thing.work = { full: work.full };
-  return { current: segment('dump', t, lands - t, state, {
+  const nextSoil = state.soil.map((v, i) => Math.max(0, v - edit.soil[i]));
+  const nextOre = !currentOre || volumeOf(nextSoil) <= 1e-12 ? null
+    : edit.ore && biteOre ? addOre(split.remaining, subtractOre(biteOre, edit.ore))
+    : takeOreShare(currentOre, Math.min(1, edit.volume_m3 / volume)).remaining;
+  return { current: segment('dump', t, lands - t, state, withOre({
     ...state, heading: headingTo(state.pos, p), battery_Wh: state.battery_Wh - cost.energy,
-    soil: state.soil.map((v, i) => Math.max(0, v - edit.soil[i])),
-  }, { bite }), edit };
+    soil: nextSoil,
+  }, nextOre), { bite }), edit };
 }
 
 export const DIG_LIMITS = { ramp_share: RAMP_SHARE, dump_bite_m3: DUMP_BITE_M3, repose_tan: TAN };

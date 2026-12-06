@@ -16,12 +16,13 @@ import { METER_KINDS, USE_KINDS } from './store.js';
 import { ownerId } from './writes.js';
 import { linkLimit, postingLimit } from './grid.js';
 import { makeWallet } from './wallet.js';
+import { composeNetWorth, EMPTY_ASSETS, ownerAssetValuation, siteAssetValuations } from './assets.js';
 
 export const COMMODITY_BOOKS = new Set(['orders', 'deliveries']);
 const MARKET_BOOKS = ['offers', 'rentals', 'loans', 'orders', 'sockets', 'trades', 'deliveries', 'holdings', 'reactors'];
 
 /** Rows a page: sols of energy, owners with an account, recharges. */
-export const ECON_PAGE = { sols: 8, balances: 50, recharges: 50, ledger: 50, gifts: 50, market: 50 };
+export const ECON_PAGE = { sols: 8, balances: 50, leaderboard: 50, recharges: 50, ledger: 50, gifts: 50, market: 50 };
 const ACCOUNT_FIELDS = ['balance_J', 'bank_J', 'title_J', 'held_J', 'available_J', 'spendable_J'];
 const EMPTY_ACCOUNT = Object.fromEntries(ACCOUNT_FIELDS.map((field) => [field, 0]));
 const LIVE_MS = 1000;
@@ -158,17 +159,34 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
     let entry = banks.get(site);
     if (stage.mode !== 'open' && entry && seq === entry.seq && t >= entry.at && t - entry.at < LIVE_MS) return entry;
     const founder = econ.founder(), commons = econ.publicOwner(), energy = stage.bankEnergy(site, t);
+    const exclude = new Set([founder, commons].filter(Boolean));
     const titles = econ.titles(site).map(({ owner_id }) => owner_id), pending = wallet.reservations(site, t);
+    const { byOwner: assets, participants: assetParticipants } = siteAssetValuations(econ, stage, site, t, { exclude });
     const rows = new Map();
-    let total_mJ = 0;
+    const participants = new Set(assetParticipants);
+    let total_mJ = 0, total_net_worth_mJ = 0, total_net_worth_J = 0;
     // Sum the exact balances before rounding any one owner's display.
     for (const id of [...new Set([...energy.keys(), ...titles, ...pending.keys()])].sort()) {
-      if (id === founder || id === commons) continue;
+      if (exclude.has(id)) continue;
+      participants.add(id);
       const account = wallet.funds(site, id, t, { energy, pending, checkGrants: true });
-      rows.set(id, showMoney(account, ACCOUNT_FIELDS));
+      const shown = showMoney(account, ACCOUNT_FIELDS);
+      const enriched = { ...shown, ...composeNetWorth(shown, assets.get(id) ?? EMPTY_ASSETS) };
+      rows.set(id, enriched);
       total_mJ += millis(account.balance_J);
+      total_net_worth_mJ += enriched.net_worth_mJ;
+      total_net_worth_J += enriched.net_worth_J;
     }
-    entry = { at: t, seq, rows, ids: [...rows.keys()], total_mJ, total_J: Math.floor(joules(total_mJ)) };
+    const emptyShown = showMoney(EMPTY_ACCOUNT, ACCOUNT_FIELDS);
+    const rowFor = (id) => {
+      if (rows.has(id)) return rows.get(id);
+      const ownerAssets = exclude.has(id)
+        ? ownerAssetValuation(econ, stage, site, id, t)
+        : (assets.get(id) ?? EMPTY_ASSETS);
+      return { ...emptyShown, ...composeNetWorth(emptyShown, ownerAssets) };
+    };
+    entry = { at: t, seq, rows, ids: [...rows.keys()], participants, rowFor,
+      total_mJ, total_J: Math.floor(joules(total_mJ)), total_net_worth_mJ, total_net_worth_J };
     banks.set(site, entry);
     return entry;
   }
@@ -253,11 +271,60 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
       const start = after ? entry.ids.findIndex((id) => id > after) : 0;
       const page = start < 0 ? [] : entry.ids.slice(start, start + ECON_PAGE.balances);
       return { site, time: entry.at, count: entry.ids.length, total_J: entry.total_J, total_mJ: entry.total_mJ,
+        total_net_worth_J: entry.total_net_worth_J, total_net_worth_mJ: entry.total_net_worth_mJ,
         balances: page.map((id) => ({ owner: econ.player(id) ?? { id, name: null }, ...entry.rows.get(id) })),
         after: start >= 0 && start + ECON_PAGE.balances < entry.ids.length ? page.at(-1) : null };
     },
+    /** All non-reserved players at a site ranked by true net_worth_J descending. */
+    leaderboard(siteId, after) {
+      const site = siteOf(siteId), entry = accounts(site);
+      const offset = cursor(after, 0);
+      const ranked = [];
+      let total_net_worth_J = 0, total_net_worth_mJ = 0;
+      for (const id of entry.participants) {
+        const info = econ.player(id);
+        if (info?.name === 'FOUNDER' || info?.name === 'PUBLIC') continue;
+        const row = entry.rowFor(id);
+        total_net_worth_J += row.net_worth_J;
+        total_net_worth_mJ += row.net_worth_mJ;
+        ranked.push({
+          player: id,
+          name: info?.name ?? null,
+          net_worth_J: row.net_worth_J,
+          net_worth_mJ: row.net_worth_mJ,
+          liquid_bank_J: row.liquid_bank_J,
+          liquid_bank_mJ: row.liquid_bank_mJ,
+          title_J: row.title_J,
+          title_mJ: row.title_mJ,
+          escrow_J: row.escrow_J,
+          escrow_mJ: row.escrow_mJ,
+          assets_embodied_J: row.assets_embodied_J,
+          assets_embodied_mJ: row.assets_embodied_mJ,
+          assets_breakdown: row.assets_breakdown,
+        });
+      }
+      ranked.sort((a, b) =>
+        (b.net_worth_mJ - a.net_worth_mJ) ||
+        (b.net_worth_J - a.net_worth_J) ||
+        (a.player < b.player ? -1 : a.player > b.player ? 1 : 0),
+      );
+      const page = ranked.slice(offset, offset + ECON_PAGE.leaderboard).map((row, idx) => ({
+        rank: offset + idx + 1,
+        ...row,
+      }));
+      return {
+        site,
+        time: entry.at,
+        count: ranked.length,
+        total_net_worth_J,
+        total_net_worth_mJ,
+        leaderboard: page,
+        after: offset + ECON_PAGE.leaderboard < ranked.length ? page.at(-1).rank : null,
+      };
+    },
     /** One owner's account at each site. `viewer` is the caller, for the owner "me". */
     balance(owner, viewer) {
+      if (!has('bankEnergy')) refuse(404, 'economy_off');
       // Asked for nobody in particular, a signed-in caller means their own.
       if (owner === undefined && viewer) owner = 'me';
       if (owner === 'me') owner = viewer?.id ?? refuse(401, 'auth_required');
@@ -267,10 +334,16 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
       // Your own banks are listed with your balance, so you need not page your holdings to find them.
       // (For another owner the holdings book has them.)
       const own = viewer?.id === found.id && has('banks');
+      const t = stage.time();
       return { owner: { id: found.id, name: found.name }, balances: sites.map((site) => {
-        const entry = accounts(site);
-        return { site, time: entry.at, ...(entry.rows.get(found.id) ?? showMoney(EMPTY_ACCOUNT, ACCOUNT_FIELDS)),
-          ...(own && { banks: ownBanks(site, found.id, entry) }) };
+        const energy = stage.bankEnergy(site, t);
+        const pending = wallet.reservations(site, t);
+        const account = wallet.funds(site, found.id, t, { energy, pending, checkGrants: true });
+        const shown = showMoney(account, ACCOUNT_FIELDS);
+        const ownerAssets = ownerAssetValuation(econ, stage, site, found.id, t);
+        const enriched = { ...shown, ...composeNetWorth(shown, ownerAssets) };
+        return { site, time: t, ...enriched,
+          ...(own && { banks: ownBanks(site, found.id, { at: t }) }) };
       }) };
     },
     books(siteId) {
@@ -317,14 +390,26 @@ export function makeEconReads({ econ, stage, sites = SITES, market }) {
         if (after !== undefined && (typeof after !== 'string' || !thingId(after))) refuse(400, 'bad_input');
         rows = econ.market.holdings(site, owner.id, after ?? '', limit + 1).map(({ id }) => market.viewHolding(id, time));
         const holdings = rows.slice(0, limit);
-        const balance = accounts(site).rows.get(owner.id) ?? showMoney(EMPTY_ACCOUNT, ACCOUNT_FIELDS);
+        const balance = accounts(site).rowFor(owner.id);
         const slots = {
           links: { used: econ.market.linkCount(owner.id, site), limit: linkLimit(econ.market, owner.id, site) },
           postings: { used: econ.market.postingCount(owner.id, site, time), limit: postingLimit(econ.market, owner.id, site) },
         };
-        return { site, time, owner, holdings, balance, slots, plots: econ.market.plots(owner.id, site),
+        return {
+          site, time, owner, holdings, balance,
+          net_worth_J: balance.net_worth_J,
+          net_worth_mJ: balance.net_worth_mJ,
+          liquid_bank_J: balance.liquid_bank_J,
+          liquid_bank_mJ: balance.liquid_bank_mJ,
+          escrow_J: balance.escrow_J,
+          escrow_mJ: balance.escrow_mJ,
+          assets_embodied_J: balance.assets_embodied_J,
+          assets_embodied_mJ: balance.assets_embodied_mJ,
+          assets_breakdown: balance.assets_breakdown,
+          slots, plots: econ.market.plots(owner.id, site),
           promises: econ.market.ownerPromises(site, owner.id, time).map((row) => namePlayers(market.view(row, time), nameOf)),
-          gifts: econ.ownerGifts(site, owner.id, time).map((row) => namePlayers(row, nameOf)), after: rows.length > limit ? holdings.at(-1).id : null };
+          gifts: econ.ownerGifts(site, owner.id, time).map((row) => namePlayers(row, nameOf)), after: rows.length > limit ? holdings.at(-1).id : null,
+        };
       } else {
         const before = cursor(after, Number.MAX_SAFE_INTEGER);
         if (book === 'trades') {

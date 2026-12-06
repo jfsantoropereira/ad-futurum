@@ -18,13 +18,24 @@
 //            Sintered ground is marked paved and counts as road.
 import { biteBounds, CELL_M, MAX_BITE_RADIUS_M, REPOSE_DEG } from '../shared/ground.js';
 import { MARS } from '../shared/constants.js';
-import { digPerformance, driveRates, EPS, GROUND, hopperSpace, massOf, volumeOf } from '../shared/sim/model.js';
+import { sanitizeOre, subtractOre, takeOreShare } from '../shared/resources.js';
+import { digPerformance, driveRates, EPS, GROUND, hopperSpace, massOf, stateOre, volumeOf } from '../shared/sim/model.js';
 import { distance } from '../shared/sim/route.js';
 import { SINTER } from '../shared/sim/soil.js';
 import { publicState } from '../shared/sim/state.js';
 import { drive, headingTo, minDuration, radiusOf, segment, UNLOAD_S_PER_M3 } from './world-actions.js';
 import { cutRoom, stripSoil } from './world-dig.js';
 import { inPolygon } from './world-land.js';
+
+function withOre(state, ore) {
+  const clean = sanitizeOre(ore);
+  if (clean) return { ...state, ore: clean };
+  if ('ore' in state) {
+    const { ore: _drop, ...rest } = state;
+    return rest;
+  }
+  return state;
+}
 
 const TAN = Math.tan(REPOSE_DEG * Math.PI / 180);
 const NEAR_M = 0.05;
@@ -127,11 +138,13 @@ export function* stockpile(site, thing, model, step, t) {
     if (k === lift) open.push({ i, head });
   }
   if (!open.length) return { stop: 'dump_full' };
+  const currentOre = stateOre(state);
   let busy = null, chosen = null;
   for (const { i, head } of open) {
     const base = ground.virginHeightAt(head.pos[0], head.pos[1]);
     const top = round(base + Math.min(head.cap, (lift + 1) * WORKS.lift_m));
-    const bite = { kind: 'dump', rule: 2, x: head.pos[0], z: head.pos[1], soil: state.soil, top_m: top,
+    const bite = { kind: 'dump', rule: 2, x: head.pos[0], z: head.pos[1], soil: state.soil,
+      ...(currentOre && { ore: currentOre }), top_m: top,
       spread_m: Math.ceil(coneReach(ground, head.pos, top) * 4) / 4 };
     const box = biteBounds(bite);
     if (!site.land.mayWork(owner, box)) { work.shut = { ...work.shut, [i]: true }; continue; }
@@ -151,7 +164,7 @@ export function* stockpile(site, thing, model, step, t) {
   const seconds = edit.volume_m3 * UNLOAD_S_PER_M3;
   // Tipping, and the stacker's work of lifting the load to the crown.
   const rise = Math.max(1.5, top - ground.heightAt(state.pos[0], state.pos[1]));
-  const energy = Math.max(massOf(edit.soil) * MARS.g * rise / WORKS.stacker_efficiency / 3600,
+  const energy = Math.max(massOf(edit.soil, edit.ore) * MARS.g * rise / WORKS.stacker_efficiency / 3600,
     Math.max(100, model.scoop_W) * seconds / 3600) + model.aux_W * seconds / 3600;
   if (state.battery_Wh < energy) return { stop: 'no_charge' };
   const duration = minDuration(seconds);
@@ -163,10 +176,14 @@ export function* stockpile(site, thing, model, step, t) {
   if (taken === 'plan_boundary') return { wait: taken };
   if (taken) return { wait: 'reserved', box: taken.box, until: taken.until };
   thing.work = {};
-  return { current: segment('dump', t, duration, state, {
+  const nextSoil = state.soil.map((v, k) => Math.max(0, v - edit.soil[k]));
+  const nextOre = !currentOre || volumeOf(nextSoil) <= 1e-12 ? null
+    : edit.ore ? subtractOre(currentOre, edit.ore)
+    : takeOreShare(currentOre, Math.min(1, edit.volume_m3 / volume)).remaining;
+  return { current: segment('dump', t, duration, state, withOre({
     ...state, heading: headingTo(state.pos, chosen.head.pos), battery_Wh: state.battery_Wh - energy,
-    soil: state.soil.map((v, k) => Math.max(0, v - edit.soil[k])),
-  }, { bite }), edit };
+    soil: nextSoil,
+  }, nextOre), { bite }), edit };
 }
 
 // ---- Strips: the geometry grade and sinter share ----------------------------
@@ -210,7 +227,9 @@ export function* grade(site, thing, model, step, t) {
   const target = (x, z) => plane[2] + plane[3] * (x - plane[0]) + plane[4] * (z - plane[1]);
   const reach = Math.min(6, model.scoop_reach_m);
   const work = thing.work ??= { lane: 0, dir: 1, s: 0, graded: false, idle: 0 };
-  const carried = volumeOf(state.soil), room = hopperSpace(model, publicState(state));
+  const carried = volumeOf(state.soil);
+  const hasDisaggregatedOre = carried <= EPS && Boolean(sanitizeOre(state.ore));
+  const room = hasDisaggregatedOre ? 0 : hopperSpace(model, publicState(state));
 
   // What a stretch of a lane still needs: the most to cut, the most to fill, and whether any of it is unmarked.
   const survey = (c, s0, s1) => {
@@ -259,8 +278,10 @@ export function* grade(site, thing, model, step, t) {
     }
     const soil = cutting ? stripSoil(ground, a, b) : null;
     const perf = soil && digPerformance(model, publicState(state).load_kg, Math.min(needs.over, model.cutter.max_depth_m), 2 * r, 0, soil, 1);
+    const carryOre = stateOre(state);
     const bite = { kind: 'grade', rule: 2, x: a[0], z: a[1], x2: b[0], z2: b[1], radius: r,
-      depth: perf ? Math.max(1e-5, Math.floor(perf.depth * 1e5) / 1e5) : 0, plane, tol, carry: state.soil, room: Math.floor(room * 1e6) / 1e6,
+      depth: perf ? Math.max(1e-5, Math.floor(perf.depth * 1e5) / 1e5) : 0, plane, tol, carry: state.soil,
+      ...(carryOre && { carry_ore: carryOre }), room: Math.floor(room * 1e6) / 1e6,
       spread_m: Math.min(12, Math.ceil((r + Math.max(needs.under, perf?.depth ?? 0) / TAN + 0.75) * 4) / 4) };
     const box = biteBounds(bite);
     if (!site.land.mayWork(owner, box)) return { stop: 'no_rights' };
@@ -284,10 +305,12 @@ export function* grade(site, thing, model, step, t) {
     if (taken) { if (!busy || taken.until < busy.until) busy = taken; next(); continue; }
     next();
     Object.assign(work, { graded: true, moved: work.moved || edit.cut_m3 + edit.fill_m3 > 1e-4, travel: 0, route: null });
-    return { current: segment('grade', t, duration, state, {
+    const nextSoil = state.soil.map((v, k) => Math.max(0, v + edit.soil[k]));
+    const nextOre = volumeOf(nextSoil) <= 1e-12 ? null : 'ore_end' in edit ? edit.ore_end : state.ore ?? null;
+    return { current: segment('grade', t, duration, state, withOre({
       ...state, pos: [round(b[0] - d * reach * ux), round(b[1] - d * reach * uz)], heading: headingTo([0, 0], [d * ux, d * uz]),
-      battery_Wh: state.battery_Wh - energy, soil: state.soil.map((v, k) => Math.max(0, v + edit.soil[k])),
-    }, { bite }), edit };
+      battery_Wh: state.battery_Wh - energy, soil: nextSoil,
+    }, nextOre), { bite }), edit };
   }
   if (busy) return { wait: 'reserved', box: busy.box, until: busy.until };
   // Nothing more this machine can do as it is: too full to cut, or nothing to fill with.

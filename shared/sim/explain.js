@@ -2,6 +2,7 @@
 // The validators there stay the rule; this walks the same shapes in the same
 // order and names the first argument at fault, what was expected and the limits.
 // Callers ask only after a validator has refused, and keep the validator's code.
+import { RESOURCES } from '../resources.js';
 import { ENTRY_SIDES, PROGRAM_LIMITS as N, point, STOP_REASONS, thingId } from './program.js';
 import { SLEEP_FRACTION } from './state.js';
 
@@ -23,7 +24,7 @@ export const ACTION_KEYS = {
   sinter: ['kind', 'from', 'to', 'width_m', 'thickness_m'],
   charge: ['kind', 'source', 'to_fraction'],
   discharge: ['kind', 'to', 'to_fraction', 'order'],
-  transfer: ['kind', 'to', 'seconds', 'order'],
+  transfer: ['kind', 'to', 'seconds', 'order', 'resource', 'kg'],
   wait: ['kind', 'seconds'],
   load: ['kind', 'seconds'],
 };
@@ -182,7 +183,19 @@ export function actionProblem(v, at, { deploy = false, minWait = 1, handlers = f
     case 'wait': return rangeProblem(v.seconds, at + '.seconds', [minWait, N.wait_s], { unit: ' s' });
     case 'transfer': return first(() => idProblem(v.to, at + '.to'),
       () => rangeProblem(v.seconds, at + '.seconds', [1, N.wait_s], { unit: ' s (how long to wait for the receiver)' }),
-      () => orderProblem(v.order, at + '.order'));
+      () => orderProblem(v.order, at + '.order'),
+      () => {
+        if (v.resource === undefined) return null;
+        const allowed = ['soil', 'all', ...Object.keys(RESOURCES)];
+        if (typeof v.resource === 'string' && (v.resource === 'soil' || v.resource === 'all' || Object.hasOwn(RESOURCES, v.resource))) return null;
+        return problem(at + '.resource', `unknown resource ${got(v.resource)}; ` + allowedList(allowed, v.resource), { allowed: allowed.join(', ') });
+      },
+      () => {
+        if (v.kg === undefined) return null;
+        if (typeof v.kg !== 'number' || !Number.isFinite(v.kg)) return problem(at + '.kg', `expected a positive mass in kg up to 1e7, got ${got(v.kg)}`, { min_exclusive: 0, max: 1e7 });
+        if (v.kg <= 0 || v.kg > 1e7) return problem(at + '.kg', 'out of range; expected a positive mass in kg up to 1e7', { min_exclusive: 0, max: 1e7, got: v.kg });
+        return null;
+      });
     case 'load': return rangeProblem(v.seconds, at + '.seconds', [1, N.wait_s], { unit: ' s' });
   }
   return null;

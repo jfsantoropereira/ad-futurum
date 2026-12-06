@@ -1,9 +1,11 @@
 // Playtest fixes in the world engine: C3a, C3b, C4, D4, N1 (see PLAYTEST.md).
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { stockVolume_m3 } from '../../shared/resources.js';
 import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { makeDesign } from '../input.js';
-import { deliveryOffer, EPOCH, harness, make, readDeliveries } from './world-fixture.js';
+import { deliveryOffer, EPOCH, harness, make, readDeliveries, stockThing } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1_000_000;
 
@@ -44,6 +46,7 @@ async function liveColony(t, { auto = true } = {}) {
 }
 
 test('C3a: a paid socket charge starts when the clock moves on while the machine is planned', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, payments, run } = await liveColony(t);
   addRover('visitor', buyer, [80, 0]);
   h.world.command(buyer, 'visitor', { kind: 'charge', source: 'socket-bank', to_fraction: 0.8 });
@@ -53,6 +56,7 @@ test('C3a: a paid socket charge starts when the clock moves on while the machine
 });
 
 test('C3a: an owner charging from its own bank is served on the live clock', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, run } = await liveColony(t);
   addRover('own', buyer, [190, 10]);
   h.world.command(buyer, 'own', { kind: 'charge', source: 'buyer-bank', to_fraction: 0.4 });
@@ -62,14 +66,13 @@ test('C3a: an owner charging from its own bank is served on the live clock', asy
 });
 
 test('C3a: a fabricator beside a full bank builds on the live clock', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, run, clock } = await liveColony(t);
-  const fab = make('fab', buyer, h.design('fabricator.json'), { kind: 'placement', pos: [215, 15], time: clock, battery_Wh: 0 });
-  fab.state.soil = [0, 1];
-  fab.soil_mJ = 500000;
-  h.add(fab);
   const part = { type: 'box', material: 'concrete', size: [0.1, 0.1, 0.1] };
   const design = makeDesign({ name: 'Product', kind: 'structure', parts: [part] });
   h.store.transaction(() => h.store.putDesign(buyer.id, design, true));
+  const fab = stockThing(make('fab', buyer, h.design('fabricator.json'), { kind: 'placement', pos: [215, 15], time: clock, battery_Wh: 0 }), design, { multiplier: 2, mJ: 500000 });
+  h.add(fab);
   h.world.command(buyer, 'fab', { kind: 'build', design_id: design.id });
   const built = () => h.world.near(site, [200, 0], 64).things.some(({ thing }) => thing.design_id === design.id);
   await run(built, 300000);
@@ -78,6 +81,7 @@ test('C3a: a fabricator beside a full bank builds on the live clock', async (t) 
 });
 
 test('C3b: the owner stops a machine on someone else\'s plot, charging or driving, and drives it out', async (t) => {
+  legacyMarketRules(t);
   const { h, buyer, addRover, payments } = await liveColony(t, { auto: false });
   const status = (id) => { const { thing } = h.world.get(id); return thing.status + '/' + thing.reason; };
   const inside = (id) => Math.abs(h.world.get(id).state.pos[0]) < 60;
@@ -115,14 +119,15 @@ test('C3b: the owner stops a machine on someone else\'s plot, charging or drivin
 function soilYard(h, { fabSoil = 1 } = {}) {
   const owner = h.player('Ann');
   h.plot(owner, [0, 0]);
-  const fab = make('fab', owner, h.design('fabricator.json'), { kind: 'placement', time: h.time, battery_Wh: 0 });
-  fab.state.soil = [0, fabSoil];
+  const design = makeDesign({ name: 'Block', kind: 'structure', parts: [{ type: 'box', material: 'concrete', size: [0.15, 0.15, 0.15] }] });
+  h.store.transaction(() => h.store.putDesign(owner.id, design, true));
+  const fab = stockThing(make('fab', owner, h.design('fabricator.json'), { kind: 'placement', time: h.time, battery_Wh: 0 }), design, { multiplier: 1, mJ: 500000 });
+  const stockVol = stockVolume_m3(fab.state.stock, { phase: 'solid' });
+  fab.state.soil = [0, Math.max(0, fabSoil - stockVol)];
   fab.soil_mJ = 500000;
   const hauler = make('hauler', owner, h.design('hauler.json'), { pos: [40, 0], time: h.time });
   hauler.state.soil = [0, 1];
   h.add(fab, hauler, make('bank', owner, h.design('battery-bank.json'), { kind: 'placement', pos: [-30, 0], time: h.time, battery_Wh: 5000 }));
-  const design = makeDesign({ name: 'Block', kind: 'structure', parts: [{ type: 'box', material: 'concrete', size: [0.15, 0.15, 0.15] }] });
-  h.store.transaction(() => h.store.putDesign(owner.id, design, true));
   const near = () => Math.hypot(...h.world.get('hauler').state.pos) < 15;
   return { owner, design, near, build: () => h.world.command(owner, 'fab', { kind: 'build', design_id: design.id }),
     give: () => h.world.command(owner, 'hauler', { kind: 'transfer', to: 'fab', seconds: 3600 }) };

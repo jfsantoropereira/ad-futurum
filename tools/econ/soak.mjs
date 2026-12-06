@@ -56,7 +56,7 @@ async function parent() {
   const hourly = (process.env.ADF_BACKUPS || 'backups/hourly');
   const backup = path.resolve(option('backup', path.join(hourly,
     readdirSync(hourly).filter((f) => /^adf-.*\.db$/.test(f)).sort().at(-1))));
-  const data = path.resolve(option('data', '/tmp/adf-market-data/soak'));
+  const data = path.resolve(option('data', '/tmp/adf-data/soak'));
   const sols = Number(option('sols', 5)), kills = baseline ? 0 : Number(option('kills', 2));
   const seed = Number(option('seed', Date.now() % 1e9)), step = Number(option('step-ms', 5000));
   const file = path.join(data, 'adf.db');

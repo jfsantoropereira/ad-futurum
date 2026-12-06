@@ -7,11 +7,15 @@ import { refusal, SITES } from '../input.js';
 import { checkPlotPromise, heldDesign, ownedPlot, performance, placementBank, plotBundle, transferAssets } from './assets.js';
 import { econActions, parcelId, refuse } from './writes.js';
 import { makeWallet } from './wallet.js';
-import { closeOrder, deliveryHold, deliveryTerms, energyDone, energyHold, energyTerms, invoice, MAX_POWER_J, remainingEnergy, remainingGiven, remainingVolume, settleDelivery, settleEnergy, SOIL_TYPES } from './delivery.js';
+import { checkEnergyOrder, checkSoilOrder, closeOrder, deliveryHold, deliveryTerms, energyDone, energyHold, energyTerms, invoice, MAX_POWER_J, orderFilled, remainingEnergy, remainingGiven, remainingVolume, settleDelivery, settleEnergy, SOIL_TYPES } from './delivery.js';
+import { bankMinAsk_mJ, GRID_GUARDRAILS, MARKET_RULES } from '../../shared/constants.js';
 import { recommendedPrice } from './recommendation.js';
-import { GRID_BATCH, gridEnabled, gridNextRound, makeGrid, postingLimit } from './grid.js';
+import { GRID_BATCH, gridEnabled, gridNextRound, makeGrid, minCommercialBankPrice, postingLimit } from './grid.js';
 
 const WEEK = Math.ceil(7 * SOL_MS);
+// Commodity orders that the open-order cap, the cancel cooldown and the
+// zero-fill throttle apply to.
+const ORDER_KINDS = new Set(['energy', 'energy_sell', 'delivery']);
 const attachedWorlds = new WeakSet();
 const whole = (value, min = 0) => Number.isSafeInteger(value) && value >= min;
 const valueType = (value) => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
@@ -105,6 +109,52 @@ export function makeMarket({ econ, stage }) {
   };
   function hasRoom(owner, site, time) {
     if (store.postingCount(owner, site, time) >= postingLimit(store, owner, site)) refuse(409, 'offer_limit');
+  }
+  function orderRoom(owner, site, kind, time) {
+    const { max_open_orders_per_kind: most, cancel_cooldown_ms: cooldown,
+      max_zero_fill_cancels_window: cancels, zero_fill_window_ms: window } = MARKET_RULES;
+    const open = store.openOrders(owner, site, kind, time).length;
+    if (open >= most) {
+      throw refusal(409, 'too_many_open_orders', { field: 'kind', reason: `at most ${most} open ${kind} orders at a site`,
+        detail: { kind, site, open, max: most } });
+    }
+    const last = store.lastCancel(owner, site, kind);
+    if (last !== null && time - last < cooldown) {
+      const wait = cooldown - (time - last);
+      throw refusal(429, 'cancel_cooldown', { field: 'kind', reason: `an unfilled ${kind} order was cancelled here less than ${cooldown / 1000} s ago`,
+        detail: { kind, site, retry_after_ms: wait }, retryAfter: Math.ceil(wait / 1000) });
+    }
+    const { n: recent, oldest } = store.cancelWindow(owner, site, kind, time - window);
+    if (recent >= cancels) {
+      const wait = Math.max(1, (oldest ?? time) + window - time);
+      throw refusal(429, 'order_spam_throttled', { field: 'kind', reason: `${recent} unfilled ${kind} orders cancelled at this site in the last hour`,
+        detail: { kind, site, cancels: recent, max: cancels, window_ms: window, retry_after_ms: wait }, retryAfter: Math.ceil(wait / 1000) });
+    }
+  }
+  function requireMinLifetime(expires, time) {
+    const min = MARKET_RULES.min_order_lifetime_ms;
+    if (min > 0 && expires - time < min) {
+      throw refusal(400, 'order_too_short', { field: 'expires', reason: `order lifetime must be at least ${Math.ceil(min / 1000)} s`,
+        detail: { min_lifetime_ms: min, got_ms: expires - time } });
+    }
+  }
+  // A player's own bid at or above their own ask would trade with itself through the grid.
+  function uncrossed(owner, site, kind, price, time) {
+    const other = kind === 'energy' ? 'energy_sell' : 'energy';
+    const crossed = store.openOrders(owner, site, other, time).find(({ terms }) =>
+      kind === 'energy' ? terms.price_mJ_per_J <= price : terms.price_mJ_per_J >= price);
+    if (crossed) {
+      throw refusal(409, 'crossed_own_spread', { field: 'price_mJ_per_J',
+        reason: kind === 'energy' ? 'at or above your own open energy_sell price' : 'at or below your own open energy bid',
+        detail: { order_id: crossed.id, order_price_mJ_per_J: crossed.terms.price_mJ_per_J, got: price } });
+    }
+  }
+  function socketFloor(item, site, time) {
+    const endpoint = stage.gridEndpoint?.(site, item.thing.id, time);
+    const capacity_Wh = performance(econ, item.thing)?.battery_Wh ?? 0;
+    const soc = endpoint?.kind === 'bank' ? endpoint.soc
+      : capacity_Wh > 0 ? Math.max(0, Math.min(1, item.state.battery_Wh / capacity_Wh)) : 0;
+    return { soc, min: Math.max(GRID_GUARDRAILS.min_socket_price_mJ_per_J, bankMinAsk_mJ(soc)) };
   }
   const design = (id) => {
     const row = store.design(id) ?? refuse(404, 'design_not_found');
@@ -234,9 +284,11 @@ export function makeMarket({ econ, stage }) {
         if (input.J !== undefined) requireWhole(input.J, 'J', { min: 1, max: MAX_POWER_J });
         requireWhole(input.price_mJ_per_J, 'price_mJ_per_J', { min: 0 });
         requireFutureMs(expires, time, 'expires', WEEK);
+        requireMinLifetime(expires, time);
         if (!money(quotePrice((input.J ?? MAX_POWER_J) * 1000, input.price_mJ_per_J))) {
           badInput('price_mJ_per_J', 'total order value (J * price_mJ_per_J) exceeds maximum representable joules');
         }
+        checkEnergyOrder(input);
         terms = grid.sellerTerms(input, time);
         expiration = expires;
         if (terms.source === 'surplus') {
@@ -247,7 +299,14 @@ export function makeMarket({ econ, stage }) {
           [type, key] = ['thing', terms.source];
           site = owns(owner, type, key);
           if (requested !== undefined && requested !== site) refuse(409, 'wrong_site');
-          grid.endpoint(site, key, owner, time, true);
+          const { soc } = grid.endpoint(site, key, owner, time, true);
+          // Stored energy sells above a floor that rises as the bank empties and leaves positive discharge room.
+          const floor = minCommercialBankPrice(soc);
+          if (terms.price_mJ_per_J < floor) {
+            throw refusal(409, 'price_below_soc_floor', { field: 'price_mJ_per_J',
+              reason: `stored energy at this charge sells for at least ${floor} mJ/J`,
+              detail: { min_price_mJ_per_J: floor, soc, got: terms.price_mJ_per_J } });
+          }
         }
       } else if (kind === 'delivery' || kind === 'energy') {
         if (kind === 'energy' && !gridEnabled()) refuse(409, 'grid_off');
@@ -265,8 +324,11 @@ export function makeMarket({ econ, stage }) {
           requireWhole(input.J, 'J', { min: 1, max: MAX_POWER_J });
           requireWhole(input.price_mJ_per_J, 'price_mJ_per_J', { min: 0 });
           requireFutureMs(expires, time, 'expires', WEEK);
+          requireMinLifetime(expires, time);
+          checkEnergyOrder(input);
           try {
             terms = energyTerms({ ...input, bank: key }, time, backed);
+            if (MARKET_RULES.earnest_hold_bps) terms.earnest_bps = MARKET_RULES.earnest_hold_bps;
           } catch (err) {
             if (err?.status === 400 && err?.message === 'bad_input' && err.field === undefined) {
               badInput('price_mJ_per_J', 'total order value exceeds maximum representable joules');
@@ -314,6 +376,8 @@ export function makeMarket({ econ, stage }) {
           }
           requireWhole(input.price_J_per_m3, 'price_J_per_m3', { min: 0 });
           requireFutureMs(expires, time, 'expires', WEEK);
+          requireMinLifetime(expires, time);
+          checkSoilOrder(input);
           try {
             terms = deliveryTerms(input, time);
           } catch (err) {
@@ -362,15 +426,15 @@ export function makeMarket({ econ, stage }) {
       stage.chargePlanning(owner, site, time);
       store.prune(owner, time);
       hasRoom(owner, site, time);
+      if (ORDER_KINDS.has(kind)) orderRoom(owner, site, kind, time);
+      if (kind === 'energy' || kind === 'energy_sell') uncrossed(owner, site, kind, terms.price_mJ_per_J, time);
+      const held_J = kind === 'buy' ? price_J : kind === 'energy' ? energyHold(terms) : kind === 'delivery' ? terms.J : 0;
       if (kind === 'buy' || kind === 'delivery' || kind === 'energy') {
         requireDeadlines();
-        if (kind !== 'energy' || terms.credit_mJ_per_J === undefined || terms.J) {
-          canSpend(owner, site, time, kind === 'buy' ? price_J : terms.J);
-        }
+        canSpend(owner, site, time, held_J);
       }
       const row = store.post(site, kind, owner, time, expiration, type, key, terms);
-      if (kind === 'buy') store.hold(row.id, site, owner, price_J);
-      if (kind === 'delivery' || kind === 'energy') store.hold(row.id, site, owner, terms.J);
+      if (kind === 'buy' || kind === 'delivery' || kind === 'energy') store.hold(row.id, site, owner, held_J);
       return view(row, time);
     });
   }
@@ -558,6 +622,8 @@ export function makeMarket({ econ, stage }) {
       const { owner_id: owner, taker_id: taker, site, terms, due } = row;
       if (econ.plotSites(actor).includes(site)) stage.chargePlanning(actor, site, time);
       else stage.checkMarketWrite(site, time);
+      const zeroFill = input.action === 'cancel' && actor === owner && !taker && ORDER_KINDS.has(row.kind) && !orderFilled(row);
+      if (zeroFill) store.logCancel(owner, site, row.kind, time, Math.max(MARKET_RULES.zero_fill_window_ms, MARKET_RULES.cancel_cooldown_ms));
       if (input.action === 'cancel' && ['energy', 'energy_sell', 'grid_link', 'grid_redeem'].includes(row.kind)) {
         if (actor === owner || row.kind === 'grid_link' && actor === taker) {
           grid.close(site, row, time, { cancel: true });
@@ -607,6 +673,20 @@ export function makeMarket({ econ, stage }) {
         const item = liveThing(input.bank, time);
         if (input.price !== null) working(item.thing);
         if (!bank(item)) refuse(409, 'not_a_bank');
+        if (input.price !== null) {
+          // A socket sells stored energy: priced on the tick, above what a buyer
+          // keeps after the transfer loss, and on the bank's charge curve.
+          const tick = MARKET_RULES.price_tick_mJ_per_J;
+          if (input.price % tick !== 0) {
+            throw refusal(400, 'price_tick', { field: 'price', reason: `must be a multiple of ${tick} mJ/J`,
+              detail: { tick_mJ_per_J: tick, got: input.price } });
+          }
+          const { soc, min } = socketFloor(item, site, time);
+          if (input.price < min) {
+            throw refusal(409, 'price_below_soc_floor', { field: 'price', reason: `stored energy at this charge sells for at least ${min} mJ/J`,
+              detail: { min_price_mJ_per_J: min, soc, got: input.price } });
+          }
+        }
         sameSite(owner, site);
         stage.chargePlanning(owner, site, time);
         return store.setSocket(input.bank, site, owner, input.price);
@@ -737,12 +817,24 @@ export function makeMarketRuntime(econ) {
         [econ.founder(), econ.publicOwner()].includes(owner)) return null;
       const listed = econ.market.socket(id, seller);
       if (!listed) return null;
-      const { price } = listed, pending = wallet.reservations(site, time);
+      const { price } = listed;
+      const tick = MARKET_RULES.price_tick_mJ_per_J;
+      if (tick > 1 && price % tick !== 0) return null;
+      const endpoint = world.gridEndpoint?.(site, id, time);
+      const capacity_Wh = performance(econ, source)?.battery_Wh ?? 0;
+      const soc = endpoint?.kind === 'bank' ? endpoint.soc
+        : capacity_Wh > 0 ? Math.max(0, Math.min(1, (source.state?.battery_Wh ?? 0) / capacity_Wh)) : 0;
+      const floor = Math.max(GRID_GUARDRAILS.min_socket_price_mJ_per_J, bankMinAsk_mJ(soc));
+      if (price < floor) return null;
+      if (GRID_GUARDRAILS.min_reserve_soc > 0 && soc <= GRID_GUARDRAILS.min_reserve_soc) return null;
+      const pending = wallet.reservations(site, time);
       const buyer = wallet.funds(site, owner, time, { pending, checkGrants: true });
       const sellerFunds = wallet.funds(site, seller, time, { pending, checkGrants: true });
       const uncommitted = sellerFunds.spendable_J;
       const payable = price ? Number(BigInt(Math.max(0, millis(buyer.spendable_J))) / BigInt(price)) : uncommitted;
-      const budget_J = Math.floor(Math.min(uncommitted, payable));
+      const reserveCap_J = GRID_GUARDRAILS.min_reserve_soc > 0 && capacity_Wh > 0
+        ? Math.floor(Math.max(0, (soc - GRID_GUARDRAILS.min_reserve_soc) * capacity_Wh * 3600)) : Infinity;
+      const budget_J = Math.floor(Math.min(uncommitted, payable, reserveCap_J));
       return whole(budget_J, 1) ? { budget_J, tag: { kind: 'socket', site, bank: id, from: owner, to: seller, price, budget_J } } : null;
     },
     delivery(giver, bin, time, orderId, soil) {

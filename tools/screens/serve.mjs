@@ -44,7 +44,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
   }
 }
 // --scratch <dir>: where the data, the build and the folder of links live (for a copy of the tree served from elsewhere).
-const scratch = path.resolve(process.argv.includes('--scratch') ? process.argv[process.argv.indexOf('--scratch') + 1] : path.join(root, '../adf-market-data/screens'));
+const scratch = path.resolve(process.argv.includes('--scratch') ? process.argv[process.argv.indexOf('--scratch') + 1] : path.join(root, '../adf-data/screens'));
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : fallback; };
 const port = Number(option('port', 4347));

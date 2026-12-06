@@ -96,6 +96,8 @@ import { smooth, clamp } from '../../../../shared/terrain/field.js';
 import { atan, hypot } from '../../../../shared/terrain/math.js';
 import { createGround, MAX_BITE_RADIUS_M, MAX_BITE_DEPTH_M, MAX_BITE_VOLUME_M3, REPOSE_DEG as GROUND_REPOSE_DEG } from '../../../../shared/ground.js';
 import { lattice } from '../../../../shared/sim/terrain.js';
+import { createVoxelWorld, CHUNK_WORLD_M } from '../../../../shared/voxels.js';
+import { createVoxelRenderer } from './voxels.js';
 
 const LAT = 0.25;                 // finest cell, m
 const N = 32;                     // cells per patch edge
@@ -505,6 +507,23 @@ export async function createTerrain(siteId, opts = {}) {
     uPlan: { value: plan.grid }, uPlanTex: { value: plan.size }, uPlanAxis: { value: plan.axis },
     uCSinter: C(field.polar ? '#5f4c48' : '#6a5148'), uCGlass: C(field.polar ? '#4d3e3d' : '#57433e'),
   });
+  // Stable virgin terrain reference so voxelWorld never goes stale across clearDig() / newGround().
+  const voxelTerrainRef = {
+    virginHeightAt: (x, z) => model.heightAt(x, z),
+    heightAt: (x, z) => model.heightAt(x, z),
+    baseMaterialAt: (x, z) => model.materialAt(x, z),
+    materialAt: (x, z) => model.materialAt(x, z),
+  };
+  const voxelWorld = createVoxelWorld(voxelTerrainRef);
+  const voxelRenderer = createVoxelRenderer({
+    voxelWorld,
+    polar: field.polar,
+    skyUniforms: opts.skyUniforms || null,
+    quality,
+    terrainUniforms: uniforms,
+    terrainRamp: terrainRamp(),
+  });
+  Object.assign(uniforms, voxelRenderer.maskUniforms);
   // rig: a lighting rig from gfx/light.js. With one, the light, shadows and haze
   // come from the shared model; without, the ground is lit by the scene's lights.
   // reads: paint the number of texture reads instead of the ground (for measuring).
@@ -578,10 +597,21 @@ export async function createTerrain(siteId, opts = {}) {
         .replace('#include <common>', `#include <common>
           ${rig ? '' : SKY_GLSL}
           uniform vec4 uLamps[8]; uniform vec4 uWork[4]; uniform float uLampOn; uniform vec3 uCam;
+          uniform sampler2D tVoxMask; uniform vec2 uVoxMaskOrigin; uniform float uVoxLod;
           #define LAMP_REACH ${LAMP_REACH.toFixed(1)}
           ${LAMP_GLSL}
           ${SURFACE_PARS}`)
         .replace('#include <color_fragment>', `
+          if (uVoxLod > 0.0) {
+            vec2 vCol = floor(vShade.xz / 8.0);
+            vec2 vColCtr = (vCol + 0.5) * 8.0;
+            if (length(vColCtr - uCam.xz) < uVoxLod) {
+              vec2 vIdx = vCol - uVoxMaskOrigin;
+              if (vIdx.x >= 0.0 && vIdx.x < 256.0 && vIdx.y >= 0.0 && vIdx.y < 256.0) {
+                if (texture2D(tVoxMask, (vIdx + 0.5) / 256.0).r > 0.5) discard;
+              }
+            }
+          }
           ${SURFACE_MAIN}
           diffuseColor.rgb *= gCol;`)
         .replace('#include <normal_fragment_maps>', `
@@ -637,7 +667,7 @@ export async function createTerrain(siteId, opts = {}) {
             gl_FragColor.rgb = mix(gl_FragColor.rgb, skyColor(normalize(vd)), 1.0 - exp(-fd * fd));
           }`);
     };
-    material.customProgramCacheKey = () => `adf-mars-ground-4-${rig ? 'lit' : 'plain'}-${field.polar ? 'p' : 'e'}-${lite ? 'lite' : 'full'}${plan ? '-plan' : ''}${reads ? '-reads' : ''}`;
+    material.customProgramCacheKey = () => `adf-mars-ground-5-${rig ? 'lit' : 'plain'}-${field.polar ? 'p' : 'e'}-${lite ? 'lite' : 'full'}${plan ? '-plan' : ''}${reads ? '-reads' : ''}`;
     return material;
   };
   let material = makeMaterial(null);
@@ -646,7 +676,7 @@ export async function createTerrain(siteId, opts = {}) {
   mesh.frustumCulled = false;
   mesh.name = 'terrain';
   const group = new THREE.Group();
-  group.add(mesh, rocks.group);
+  group.add(mesh, rocks.group, voxelRenderer.group);
 
   // ---- selection
   const frustum = new THREE.Frustum(), projView = new THREE.Matrix4();
@@ -797,6 +827,78 @@ export async function createTerrain(siteId, opts = {}) {
     keptAt = performance.now();
     return true;
   }
+  const authoritativeVoxelCols = new Set();
+  const serverChunkRevs = new Map();
+  function applyVoxelChunks(chunks, options = {}) {
+    const list = Array.isArray(chunks) ? chunks : [];
+    const { replaceBox = null, forceReplace = false } = options || {};
+    if (!list.length && !replaceBox) return;
+    const toLoad = [];
+    const incomingKeys = new Set();
+    const touchedCols = new Set();
+    for (const c of list) {
+      if (!c || !Number.isFinite(c.cx) || !Number.isFinite(c.cy) || !Number.isFinite(c.cz)) continue;
+      const k = `${c.cx},${c.cy},${c.cz}`;
+      incomingKeys.add(k);
+      const heldRev = serverChunkRevs.get(k);
+      if (Number.isFinite(c.rev) && heldRev !== undefined && c.rev < heldRev) continue;
+      toLoad.push(c);
+    }
+    if (Array.isArray(replaceBox) && replaceBox.length === 4) {
+      const existing = voxelWorld.chunksInBox(replaceBox[0], replaceBox[1], replaceBox[2], replaceBox[3]);
+      for (const ch of existing) {
+        if (!incomingKeys.has(ch.key)) {
+          toLoad.push({ cx: ch.cx, cy: ch.cy, cz: ch.cz, data: null });
+          if (forceReplace) serverChunkRevs.delete(ch.key);
+          touchedCols.add(`${ch.cx},${ch.cz}`);
+        }
+      }
+    }
+    if (!toLoad.length) return;
+    try {
+      voxelWorld.loadChunks(toLoad);
+    } catch {
+      for (const c of toLoad) {
+        try { voxelWorld.loadChunk(c); } catch { /* skip malformed chunk */ }
+      }
+    }
+    for (const c of toLoad) {
+      const k = `${c.cx},${c.cy},${c.cz}`;
+      const ck = `${c.cx},${c.cz}`;
+      touchedCols.add(ck);
+      if (Number.isFinite(c.rev)) {
+        serverChunkRevs.set(k, c.rev);
+      } else if (!voxelWorld.getChunk(c.cx, c.cy, c.cz)) {
+        serverChunkRevs.delete(k);
+      }
+    }
+    for (const ck of touchedCols) {
+      const [cx, cz] = ck.split(',').map(Number);
+      if (voxelWorld.hasEditsInColumn(cx, cz)) authoritativeVoxelCols.add(ck);
+      else authoritativeVoxelCols.delete(ck);
+    }
+  }
+  function syncVoxelBite(bite) {
+    if (!bite) return;
+    voxelWorld.applyBite(bite, ground);
+  }
+  function dropVoxelColumns(cols) {
+    if (!Array.isArray(cols) || !cols.length) return;
+    const clears = [];
+    for (const col of cols) {
+      if (!col) continue;
+      const cx = col.cx ?? col.tx, cz = col.cz ?? col.tz;
+      if (!Number.isFinite(cx) || !Number.isFinite(cz)) continue;
+      authoritativeVoxelCols.delete(`${cx},${cz}`);
+      const list = voxelWorld.chunksInBox(cx * CHUNK_WORLD_M, cz * CHUNK_WORLD_M, (cx + 1) * CHUNK_WORLD_M - 0.01, (cz + 1) * CHUNK_WORLD_M - 0.01);
+      for (const ch of list) {
+        serverChunkRevs.delete(ch.key);
+        clears.push({ cx: ch.cx, cy: ch.cy, cz: ch.cz, data: null });
+      }
+    }
+    if (clears.length) voxelWorld.loadChunks(clears);
+  }
+
   function digAt(x, z, radius, depth) {
     // The engine's limits on one bite (shared/ground.js): its planner never asks for more, so neither does the range.
     radius = Math.min(Math.max(radius, LAT * 0.75), MAX_BITE_RADIUS_M); depth = Math.min(Math.max(0, depth), MAX_BITE_DEPTH_M);
@@ -805,7 +907,9 @@ export async function createTerrain(siteId, opts = {}) {
     // (how far this bite's slump can run: the engine's own figure, shared/ground.js spread())
     const dug = Math.max(0, model.heightAt(x, z) - heightAt(x, z));
     if (kept(x, z, radius + (depth + dug) / TAN_REPOSE + 0.75)) return { volume_m3: 0, material, soil: [0, 0], refused: 'kept' };
-    const edit = ground.apply({ kind: 'dig', rule: 2, x, z, radius, depth, cap_m3: MAX_BITE_VOLUME_M3 });
+    const bite = { kind: 'dig', rule: 2, x, z, radius, depth, cap_m3: MAX_BITE_VOLUME_M3 };
+    const edit = ground.apply(bite);
+    if (edit.volume_m3 > 0) voxelWorld.applyBite(bite, ground);
     return { volume_m3: edit.volume_m3, material, soil: edit.soil };
   }
   /** Tips soil at (x, z). Returns the volume that found no room (the cone may not pass the rim of its window). */
@@ -817,7 +921,9 @@ export async function createTerrain(siteId, opts = {}) {
     // A load too big for one cone goes down as several, each beside the last.
     for (let k = 0; k < 6 && left > 1e-9; k++) {
       const a = k * 2.399963, r = k ? 0.9 * Math.sqrt(k) : 0;
-      const edit = ground.apply({ kind: 'dump', rule: 2, x: x + Math.cos(a) * r, z: z + Math.sin(a) * r, soil: [0, left] });
+      const bite = { kind: 'dump', rule: 2, x: x + Math.cos(a) * r, z: z + Math.sin(a) * r, soil: [0, left] };
+      const edit = ground.apply(bite);
+      if (edit.volume_m3 > 0) voxelWorld.applyBite(bite, ground);
       left -= edit.volume_m3;
     }
     return Math.max(0, left);
@@ -849,13 +955,16 @@ export async function createTerrain(siteId, opts = {}) {
   function setTiles(tiles) {
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     const w = 32 * LAT;
+    const syncTiles = [];
     for (const t of tiles) {
       ground.replace(t);
       const d = digTile(t.tx * 32, t.tz * 32);
       d.fill(0);
       for (let i = 0; i < t.cells.length; i += 3) d[t.cells[i]] = t.cells[i + 1];
       x0 = Math.min(x0, t.tx * w); z0 = Math.min(z0, t.tz * w); x1 = Math.max(x1, t.tx * w + w); z1 = Math.max(z1, t.tz * w + w);
+      if (!authoritativeVoxelCols.has(`${t.tx},${t.tz}`)) syncTiles.push(t);
     }
+    if (syncTiles.length) voxelWorld.syncFromGroundTiles(syncTiles, ground);
     if (x1 > x0) changed(x0 - 1, z0 - 1, x1 + 1, z1 + 1);
   }
 
@@ -874,6 +983,9 @@ export async function createTerrain(siteId, opts = {}) {
 
   /** Puts back all ground that was dug or piled, and the stones that went with it. */
   function clearDig() {
+    authoritativeVoxelCols.clear();
+    serverChunkRevs.clear();
+    if (voxelWorld.stats().chunks > 0) voxelWorld.clear();
     if (!dig.size) return;
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     const w = 32 * LAT;
@@ -957,6 +1069,7 @@ export async function createTerrain(siteId, opts = {}) {
     rocks.update(cameraPosition, eye.h, firstView);
     const t2 = performance.now();
     work(t0 + budget, budget);
+    voxelRenderer.update(cameraPosition, camera);
     if (noOverlay && frame % 20 === 1) hideOverlay();
     stats.nodes = inst; stats.verts = inst * (N / 2 + 1) * (N / 2 + 1); stats.tris = inst * N * N / 2;
     stats.pending = missing + (job ? 1 : 0) + (lag > lagNeed + 0.02 * eye.h + 0.25 ? 1 : 0) + rocks.pending;
@@ -1026,6 +1139,8 @@ export async function createTerrain(siteId, opts = {}) {
   return {
     group, meta, cell: LAT, reposeDeg: REPOSE_DEG, stats, _field: field, _uniforms: uniforms,
     model, layout: model.layout, plan,
+    voxels: voxelWorld, voxelRenderer,
+    get voxelStats() { return voxelRenderer.stats; },
     size: Math.round(2 * Math.min(field.dataLim, 40000)),
     heightAt, heightOnce, normalAt, materialAt, heightApprox, rocksNear: rocks.near,
     /** The engine's ground this terrain digs with (shared/ground.js): layers, marks, bites. Replaced by clearDig(). */
@@ -1034,6 +1149,7 @@ export async function createTerrain(siteId, opts = {}) {
     features: field.cfg.buttes.map((b) => ({ name: b.name, x: b.x, z: b.z, r: b.r, h: b.h })),
     iceDistance: field.iceDist,
     dig: digAt, dump: dumpAt, clearDig, setTiles, dropTiles,
+    applyVoxelChunks, syncVoxelBite, dropVoxelColumns,
     /** When dig() or dump() last refused because the place is the founder's (performance.now()), 0 if never. */
     get keptAt() { return keptAt; },
     /** Whether (x, z) is ground the range may not dig or tip on. */
@@ -1067,6 +1183,7 @@ export async function createTerrain(siteId, opts = {}) {
       if (rig === litRig) return;
       litRig = rig;
       rocks.setLighting(rig);
+      voxelRenderer.setLighting(rig);
       applyMaterials();
     },
     get quality() { return quality; },
@@ -1078,6 +1195,7 @@ export async function createTerrain(siteId, opts = {}) {
       uniforms.uWind.value.w = Q.aniso;
       if (renderer) setSurfaceQuality(Q.aniso);
       rocks.setQuality(q);
+      voxelRenderer.setQuality(q);
       applyMaterials();
       trimTiles();
       snap = true;
@@ -1089,8 +1207,8 @@ export async function createTerrain(siteId, opts = {}) {
     countReads(camera = camRef) {
       const size = renderer.getDrawingBufferSize(new THREE.Vector2()), w = size.x, h = size.y;
       const rt = new THREE.WebGLRenderTarget(w, h, { type: THREE.UnsignedByteType, colorSpace: THREE.NoColorSpace });
-      const m = makeMaterial(null, true), keep = mesh.material, prev = renderer.getRenderTarget(), rv = rocks.group.visible, parent = group.parent;
-      mesh.material = m; rocks.group.visible = false;
+      const m = makeMaterial(null, true), keep = mesh.material, prev = renderer.getRenderTarget(), rv = rocks.group.visible, vv = voxelRenderer.group.visible, parent = group.parent;
+      mesh.material = m; rocks.group.visible = false; voxelRenderer.group.visible = false;
       const sc = new THREE.Scene();
       sc.add(group);
       renderer.setRenderTarget(rt); renderer.clear(true, true, true);
@@ -1099,7 +1217,7 @@ export async function createTerrain(siteId, opts = {}) {
       renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
       renderer.setRenderTarget(prev);
       if (parent) parent.add(group); else sc.remove(group);
-      mesh.material = keep; rocks.group.visible = rv; m.dispose(); rt.dispose();
+      mesh.material = keep; rocks.group.visible = rv; voxelRenderer.group.visible = vv; m.dispose(); rt.dispose();
       let sum = 0, n = 0, max = 0;
       const hist = new Array(17).fill(0);
       for (let i = 0; i < px.length; i += 4) if (px[i + 1] > 128) { const r = Math.round(px[i] / 255 * 16); sum += r; n++; if (r > max) max = r; hist[r]++; }
@@ -1108,7 +1226,7 @@ export async function createTerrain(siteId, opts = {}) {
     dispose() {
       dropJob();
       litMaterial?.dispose();
-      geo.dispose(); material.dispose(); atlas.dispose(); stage.dispose(); rocks.dispose(); plan?.dispose();
+      geo.dispose(); material.dispose(); atlas.dispose(); stage.dispose(); rocks.dispose(); voxelRenderer.dispose(); plan?.dispose();
       nodes.clear(); tops.length = 0; tiles.clear(); listeners.clear();
     },
   };

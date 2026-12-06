@@ -5,9 +5,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { computeDesign, computePart, DESIGN_STATS_VERSION, expandParts, partHalfExtents } from '../shared/design.js';
 import { marsTime, solStart } from '../shared/marstime.js';
 import { biteBounds, CELL_M, createGround, encodeTile } from '../shared/ground.js';
+import { addOre, isMineralKey, MINERAL_KEYS, MINERALS, oreFromSoil, sanitizeOre, stockMass_kg, subtractOre, takeOreShare } from '../shared/resources.js';
+import { createSiteMineralMap } from '../shared/terrain/minerals.js';
 import { lattice, LATTICE_M, terrainProvider } from '../shared/sim/terrain.js';
+import { createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
 import { Heap } from '../shared/sim/heap.js';
-import { EPS, hopperSpace, machineModel, soilDensity, volumeOf } from '../shared/sim/model.js';
+import { driveRates, EPS, hopperSpace, machineModel, massOf, soilDensity, volumeOf } from '../shared/sim/model.js';
 import { point, PROGRAM_LIMITS, thingId, validAction } from '../shared/sim/program.js';
 import { distance, intersectsCircle } from '../shared/sim/route.js';
 import { activeTimes, afterPause, chargeReading, checkpointAt, depositReading, fullPlan, idleAt, idleDemand, idleSegment, millijoules, MJ_PER_WH, packPlan, planIndex, publicState, stateAt, unpackPlan } from '../shared/sim/state.js';
@@ -15,18 +18,30 @@ import { ApiError, refusal, SITES } from './input.js';
 import { LANDING } from './landing.js';
 import { blockedRoute, deliveryQuote, nearestSource, refusingParcel, routeDetail, FOOTING_PAD_M, footingRadius, hitsBox, mayStand, planAction, protectedIn, radiusOf, segment, standingVisit, stepVisit, visitQueue } from './world-actions.js';
 import { applyGridBuild, buildAction, buildAt, buildMeter, fabricatorPlot, isFabricator, productSpot, startBuild } from './world-fab.js';
+import { isRefinery, refineAction, refineAt, refineMeter, startRefine } from './world-refine.js';
 import { Land, LAND, loadSiteAreas, loadSiteFeeds, parcelView, segmentMeetsRect } from './world-land.js';
 import { worldMode } from './world-mode.js';
 import { chargeRecord, energyDeliveryRecord, machineMeter, sourceMeter } from './world-meter.js';
-import { bankSupply, buildRounds, dischargeRoom, energyAt, isBank, isGenerator, legSources, legacyBankEnergy, solSpans, trackPower, untrackPower } from './world-power.js';
+import { bankSupply, buildRounds, dischargeRoom, energyAt, generatorOutput, isBank, isGenerator, legSources, legacyBankEnergy, PUBLIC_MODEL, publicRules, solSpans, trackPower, untrackPower } from './world-power.js';
+import { resolveRateScale, scalePowerModel } from './world-rates.js';
 import { gridOwner } from './grid-config.js';
-import { commandProblem, fallback, finishAction, instruction, targetProblem, validBuild, validEscapeDig, validateWorldProgram, worldProgramProblem } from './world-program.js';
+import { commandProblem, fallback, finishAction, instruction, targetProblem, validBuild, validEscapeDig, validRefine, validateWorldProgram, worldProgramProblem } from './world-program.js';
 import { Reach } from './world-reach.js';
 import { makeScanner, SCAN_ANY, scanGrid } from './world-scan.js';
 import { BUDGET, Scheduler } from './world-sched.js';
 import { bounds, GRID, Occupancy, overlaps, Space } from './world-space.js';
 import { slowSchedulerSteps } from './world-timing.js';
 import { FOUNDER_STREAM, makeStream } from './world-stream.js';
+
+function withOre(state, ore) {
+  const clean = sanitizeOre(ore);
+  if (clean) return { ...state, ore: clean };
+  if ('ore' in state) {
+    const { ore: _drop, ...rest } = state;
+    return rest;
+  }
+  return state;
+}
 
 const MAX_EVENTS = 64;
 const socketTerms = (tag) => {
@@ -92,8 +107,88 @@ const join = (a, b) => a ? [
   Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3]),
 ] : b;
 const last = (plan) => plan?.at(-1);
+
+// What one voxel edit or read may cover: span, voxels, vertical band around surface, and chunk caps.
+export const VOXEL_LIMITS = {
+  span_m: 32, voxels: 4096, radius_m: 1024, height_m: 10000,
+  min_below_m: 64, max_above_m: 32, max_chunks_edit: 27, max_chunks_read: 512, max_site_chunks: 16384,
+};
+const PLACEABLE = Object.keys(VOXEL_MAT).filter((name) => VOXEL_MAT[name] >= 2).map((name) => name.toLowerCase());
+const VOXEL_SHAPES = ['box', 'sphere', 'cylinder', 'strip', 'cone', 'voxels'];
+
+// A voxel shape as sent, checked and copied field by field, and the box it
+// covers: [x0, y0, z0, x1, y1, z1] in metres.
+function voxelSpec(given, op) {
+  if (!given || typeof given !== 'object' || Array.isArray(given)) badInput('spec', 'expected an object with a shape');
+  const shape = given.shape;
+  if (!VOXEL_SHAPES.includes(shape)) badInput('spec.shape', 'expected one of ' + VOXEL_SHAPES.join(', '));
+  const num = (key, positive = false) => {
+    const v = given[key];
+    if (!Number.isFinite(v) || (positive ? v <= 0 : false)) badInput('spec.' + key, positive ? 'expected a number above 0' : 'expected a number');
+    return v;
+  };
+  const triple = (key) => {
+    const v = given[key];
+    if (!Array.isArray(v) || v.length !== 3 || !v.every(Number.isFinite)) badInput('spec.' + key, 'expected [x, y, z] in metres');
+    return [...v];
+  };
+  const material = (name, field) => {
+    if (typeof name !== 'string' || !PLACEABLE.includes(name.toLowerCase())) badInput(field, 'expected one of ' + PLACEABLE.join(', '));
+    return name.toLowerCase();
+  };
+  const spec = { shape };
+  let box;
+  if (shape === 'box') {
+    const a = triple('min'), b = triple('max');
+    Object.assign(spec, { min: a, max: b });
+    box = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2]), Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+  } else if (shape === 'sphere') {
+    const c = triple('center'), r = num('radius', true);
+    Object.assign(spec, { center: c, radius: r });
+    box = [c[0] - r, c[1] - r, c[2] - r, c[0] + r, c[1] + r, c[2] + r];
+  } else if (shape === 'cylinder' || shape === 'strip') {
+    const x = num('x'), z = num('z'), r = num('radius', true), y0 = num('y0'), y1 = num('y1');
+    const x2 = shape === 'strip' ? num('x2') : x, z2 = shape === 'strip' ? num('z2') : z;
+    Object.assign(spec, { x, z, radius: r, y0, y1 }, shape === 'strip' && { x2, z2 });
+    box = [Math.min(x, x2) - r, Math.min(y0, y1), Math.min(z, z2) - r, Math.max(x, x2) + r, Math.max(y0, y1), Math.max(z, z2) + r];
+  } else if (shape === 'cone') {
+    const x = num('x'), z = num('z'), baseY = num('baseY'), r = num('radius', true), height = num('height', true);
+    Object.assign(spec, { x, z, baseY, radius: r, height });
+    box = [x - r, baseY, z - r, x + r, baseY + height, z + r];
+  } else {
+    const list = given.list;
+    if (!Array.isArray(list) || !list.length || list.length > VOXEL_LIMITS.voxels) {
+      badInput('spec.list', `expected 1 to ${VOXEL_LIMITS.voxels} entries of [vx, vy, vz] or [vx, vy, vz, material]`);
+    }
+    spec.list = list.map((entry, i) => {
+      if (!Array.isArray(entry) || entry.length < 3 || entry.length > 4 || !entry.slice(0, 3).every(Number.isSafeInteger)) {
+        badInput(`spec.list[${i}]`, 'expected [vx, vy, vz] or [vx, vy, vz, material], voxel indices');
+      }
+      const out = entry.slice(0, 3);
+      if (entry.length === 4 && op === 'place') out.push(material(entry[3], `spec.list[${i}][3]`));
+      return out;
+    });
+    box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const [vx, vy, vz] of spec.list) {
+      box = [Math.min(box[0], vx * VOXEL_M), Math.min(box[1], vy * VOXEL_M), Math.min(box[2], vz * VOXEL_M),
+        Math.max(box[3], (vx + 1) * VOXEL_M), Math.max(box[4], (vy + 1) * VOXEL_M), Math.max(box[5], (vz + 1) * VOXEL_M)];
+    }
+  }
+  if (op === 'place') {
+    spec.material = given.material === undefined ? 'regolith' : material(given.material, 'spec.material');
+    if (given.overwrite !== undefined && typeof given.overwrite !== 'boolean') badInput('spec.overwrite', 'expected true or false');
+    spec.overwrite = given.overwrite === true;
+  }
+  const limit = [PROGRAM_LIMITS.coordinate_m, VOXEL_LIMITS.height_m, PROGRAM_LIMITS.coordinate_m];
+  for (let k = 0; k < 3; k++) {
+    if (Math.abs(box[k]) > limit[k] || Math.abs(box[k + 3]) > limit[k]) badInput('spec', `extends past ±${limit[k]} m`);
+    if (box[k + 3] - box[k] > VOXEL_LIMITS.span_m) badInput('spec', `spans more than ${VOXEL_LIMITS.span_m} m`, { max: VOXEL_LIMITS.span_m });
+  }
+  return { spec, box };
+}
 const inertModel = { radius_m: 3, structure_radius_m: 3, stowed_radius_m: 3,
-  battery_Wh: 0, charge_W: 0, solar_W: 0, reactor_W: 0, hopper_m3: 0, fabricator_W: 0 };
+  battery_Wh: 0, charge_W: 0, solar_W: 0, reactor_W: 0, hopper_m3: 0, fabricator_W: 0,
+  refinery_W: 0, apparatus: null, tank_m3: 0 };
 
 // Old stats can already have been replaced. A formerly valid design's parts
 // still describe its footprint and the power hardware behind its saved plan.
@@ -127,6 +222,22 @@ const bitesThrough = (thing, t) => (thing.plan ?? []).filter((s) => s.bite && s.
 const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'idle', 'discharge']);
 const batteryDraw = (rows) => rows.reduce((sum, { kind, mJ }) => sum + (BATTERY_DRAW.has(kind) ? mJ : 0), 0);
 const costShare = (mJ, moved, held) => moved <= 0 ? 0 : held - moved <= EPS ? mJ : Math.floor(mJ * (moved / held));
+function apportionPending(total, weights) {
+  const rows = Object.entries(weights).filter(([, w]) => Number.isFinite(w) && w > 0);
+  if (!rows.length || !(total > 0)) return {};
+  const sumW = rows.reduce((s, [, w]) => s + w, 0);
+  const [largest] = rows.reduce((best, r) => r[1] > best[1] ? r : best);
+  const out = {};
+  let given = 0;
+  for (const [k, w] of rows) {
+    if (k === largest) continue;
+    const share = Math.floor(total * (w / sumW));
+    if (share > 0) { out[k] = share; given += share; }
+  }
+  const rem = total - given;
+  if (rem > 0) out[largest] = rem;
+  return out;
+}
 const wires = new WeakMap(), rows = new WeakMap();
 // Strip commercial tags (order/socket metadata) from public plans and live segments
 // while preserving the physical power fields needed for client simulation.
@@ -167,10 +278,15 @@ function view(thing, time, live = false) {
     owner: { id: thing.owner.id, name: thing.owner.name }, design_id: thing.design_id, deployed: thing.deployed,
     ...((thing.designHold?.bank || thing.booksHold?.bank) && { frozen_bank: true }),
     soil_mJ: thing.soil_mJ ?? 0, ...(thing.kind === 'machine' && { pending_mJ: thing.pending_mJ ?? 0 }),
+    ...(thing.stock_mJ && Object.keys(thing.stock_mJ).length && { stock_mJ: thing.stock_mJ }),
     ...(thing.embodied_mJ !== undefined && { embodied_mJ: thing.embodied_mJ }),
     ...(thing.fabricator_W && { fabricator_W: thing.fabricator_W }),
     ...(thing.fabrication && { build: { design_id: thing.fabrication.design_id, started: thing.fabrication.started,
       total_mJ: thing.fabrication.total_mJ, used_mJ: buildAt(thing, time).used_mJ } }),
+    ...(thing.refinery_W && { refinery_W: thing.refinery_W }),
+    ...(thing.refining && { refining: { recipe: thing.refining.recipe, apparatus: thing.refining.apparatus,
+      batches: thing.refining.batches, started: thing.refining.started,
+      total_mJ: thing.refining.total_mJ, used_mJ: refineAt(thing, time).used_mJ } }),
     state: thing.state, plan: wireOf(thing), plan_seq: thing.plan_seq ?? null, reservation: thing.lease ?? null,
     ...(live && { current: publicSegment(current), next: publicSegment(plan[i + 1] ?? null) }),
     ...(thing.gap && { gap: thing.gap }),
@@ -196,6 +312,10 @@ export function newThing({ id, site, owner, design_id, name, pos, heading = 0,
   return {
     id, site, owner, design_id, name, kind, deployed, ...(seeded && { seed: seedKey(program) }),
     state: { pos: pos.map((x) => x || 0), heading: heading || 0, battery_Wh, soil: [0, 0] },
+    // The energy a thing came with (a landing's charge, a layout's fill, nothing when fabricated):
+    // the books' battery and bank spans start a thing made since their mark from this.
+    born_mJ: millijoules(battery_Wh ?? 0),
+    born_owner_id: owner.id,
     soil_mJ: 0, ...(kind === 'machine' && { pending_mJ: 0 }),
     ...(embodied_mJ !== undefined && { embodied_mJ }),
     program, pc: 0, loops: {}, work: null, reason: null, due: program ? time : null,
@@ -206,7 +326,7 @@ export function newThing({ id, site, owner, design_id, name, pos, heading = 0,
 // ADF_WORLD=off: the rest of the game runs without the machine engine.
 function disabledWorld() {
   const off = () => refuse(404, 'world_off');
-  return new Proxy({ enabled: false, mode: 'off', devPlacement: false, close() {}, wake() {}, runTurn: () => false, time: () => new Date().getTime() },
+  return new Proxy({ enabled: false, mode: 'off', devPlacement: false, rateScale: 1, close() {}, wake() {}, runTurn: () => false, time: () => new Date().getTime() },
     { get: (target, key) => key in target ? target[key] : typeof key === 'string' && key !== 'then' ? off : undefined });
 }
 
@@ -216,6 +336,9 @@ export async function makeWorld(store, providers, {
   landingAt: reservedLanding = null,
   mode = worldMode(), enabled = mode !== 'off',
   devPlacement = process.env.ADF_DEV_PLACE === '1' && mode === 'open',
+  rateScale = resolveRateScale(process.env.ADF_RATE_SCALE, 1),
+  // The PUBLIC reactor rules to run under (world_sites.public_model; null is the legacy rules). Tests only.
+  publicModel = PUBLIC_MODEL,
   land: landConfig = LAND, budget = BUDGET, areas = loadSiteAreas(SITES), feeds = loadSiteFeeds(SITES), streamLimits,
   // What to do with a site stored on other ground than the provider now gives: nothing
   // (it refuses world access), or 'reset' (see the terrain check below). Only ever set on purpose.
@@ -223,6 +346,8 @@ export async function makeWorld(store, providers, {
 } = {}) {
   if (!enabled || mode === 'off') return disabledWorld();
   if (mode !== 'founder' && mode !== 'open') throw new Error('invalid world mode');
+  if (!Number.isFinite(rateScale) || rateScale <= 0) throw new Error('invalid rateScale');
+  let activeRateScale = rateScale;
   const db = store.stage;
   const founder = store.ensureFounder().id;
   const models = new Map(), sites = new Map(), things = new Map(), rejected = new Set();
@@ -313,9 +438,9 @@ export async function makeWorld(store, providers, {
     if (result) return result;
     const design = db.design(id);
     const stats = db.designStats(id, DESIGN_STATS_VERSION) ?? computeDesign(design);
-    if (stats?.ok) result = { current: machineModel(stats, design) };
+    if (stats?.ok) result = { current: scalePowerModel(machineModel(stats, design), activeRateScale) };
     else {
-      const old = db.designStats(id), prior = old?.ok ? machineModel(old, design) : oldPowerModel(design);
+      const old = db.designStats(id), prior = scalePowerModel(old?.ok ? machineModel(old, design) : oldPowerModel(design), activeRateScale);
       const { radius_m, structure_radius_m, stowed_radius_m } = prior;
       result = { prior, parked: { ...inertModel, radius_m, structure_radius_m, stowed_radius_m } };
     }
@@ -433,7 +558,7 @@ export async function makeWorld(store, providers, {
       roster.bankCapacity = capacity.at(-1);
     }
     if (generator) {
-      if (add) roster.generators.set(thing.id, { solar: spec.solar_W, reactor: spec.reactor_W });
+      if (add) roster.generators.set(thing.id, generatorOutput(thing, spec, site.publicRules));
       else roster.generators.delete(thing.id);
       roster.production = null;
       roster.gross.clear();
@@ -668,8 +793,10 @@ export async function makeWorld(store, providers, {
     }
     if (previous?.fabrication) keyed(site.fabricating, previous.owner.id, id);
     if (thing?.fabrication) keyed(site.fabricating, thing.owner.id, id, thing);
-    if ((previous?.kind === 'machine' || previous?.fabricator_W) && previous.program) keyed(site.programs, previous.owner.id, id);
-    if ((thing?.kind === 'machine' || thing?.fabricator_W) && thing.program && !thing.designHold) keyed(site.programs, thing.owner.id, id, thing);
+    if (previous?.refining) keyed(site.refining, previous.owner.id, id);
+    if (thing?.refining) keyed(site.refining, thing.owner.id, id, thing);
+    if ((previous?.kind === 'machine' || previous?.fabricator_W || previous?.refinery_W) && previous.program) keyed(site.programs, previous.owner.id, id);
+    if ((thing?.kind === 'machine' || thing?.fabricator_W || thing?.refinery_W) && thing.program && !thing.designHold) keyed(site.programs, thing.owner.id, id, thing);
     if (previous?.lease) site.edits.remove(id);
     if (thing?.lease) site.edits.add(id, thing.lease, id);
     if (previous?.wait?.box) site.waiters.remove(id);
@@ -736,7 +863,7 @@ export async function makeWorld(store, providers, {
   for (const [id, given] of providers) {
     // The one way the engine reads the site's own ground: see shared/sim/terrain.js.
     const provider = terrainProvider(given), { name, version } = provider;
-    let saved = db.site(id, name, version);
+    let saved = db.site(id, name, version, rateScale, publicModel);
     if (saved.provider !== name || saved.version !== version) {
       // Every stored edit is a difference from the ground the site was stored on. On other
       // ground they mean nothing, so the site stays shut unless it is told, on purpose, to
@@ -751,22 +878,28 @@ export async function makeWorld(store, providers, {
       const report = store.stageTransaction(() => db.rebase(id, name, version, boot));
       console.warn('world terrain re-based for %s: %s@%s -> %s@%s; dropped %d ground tiles and %d logged bites; %d of %d things lost their plans (they stand where those plans began, keep their programs and plan again)',
         id, saved.provider, saved.version, name, version, report.tiles, report.bites, report.plans, report.things);
-      saved = db.site(id, name, version);
+      saved = db.site(id, name, version, rateScale, publicModel);
     }
-    const ground = createGround(lattice(provider));
+    const savedRateScale = saved.rate_scale ?? 1, savedPublicModel = saved.public_model ?? null;
+    activeRateScale = savedRateScale;
+    models.clear();
+    const minerals = provider.minerals ?? createSiteMineralMap(id);
+    const ground = createGround({ ...lattice(provider), minerals });
     const meterStart = saved.meter_start ?? saved.meter_time ?? gap?.from ?? Math.min(boot, landingAt ?? boot, nextTimer()?.time ?? boot);
     const site = {
-      id, founder, provider, owed: (owner, time) => owed(owner, id, time), socket, lessor, delivery, energyDelivery, programs: new Map(), terrain: { name, version, bounds: provider.bounds }, ground, model, things: new Map(), at: -Infinity,
+      id, founder, provider, minerals, owed: (owner, time) => owed(owner, id, time), socket, lessor, delivery, energyDelivery, programs: new Map(), terrain: { name, version, bounds: provider.bounds }, ground, model, things: new Map(), at: -Infinity,
       // Placements that take soil in and use it up, by ID: cubic metres a millisecond.
       feeds: new Map([...(feeds?.get(id) ?? [])].map(([key, kgPerHour]) => [key, kgPerHour / soilDensity('regolith') / 3600000])),
       lapses: new Heap((a, b) => a.time < b.time || a.time === b.time && a.id < b.id),
       meterStart, nextMeter: solStart(marsTime(saved.meter_time ?? meterStart).sol + 1), sun: new Map(),
+      // Until the switch below, the site settles under the PUBLIC rules it was stored with.
+      publicModel: savedPublicModel, publicRules: publicRules(savedPublicModel),
       floor: saved.floor, through: db.checkpoint(id), seq: db.sequence(id),
       space: new Space(), positions: new Space(), wideFootings: new Space(), roads: new Space(), occupancy: new Occupancy(),
       revision: 0, pauses, edits: new Space(), waiters: new Space(),
       requests: new Map(), rounds: new Map(), charging: new Map(), power: new Map(),
       chargeRates: new Map(), generationRates: new Map(), givers: new Map(),
-      powerSettled: new Map(), frozenBanks: new Map(), fabricating: new Map(), powerRevision: 0,
+      powerSettled: new Map(), frozenBanks: new Map(), fabricating: new Map(), refining: new Map(), powerRevision: 0,
       powerVersion: () => site.powerRevision + ':' + marketRevision,
       land: new Land(id, founder, landConfig), dirty: new Map(), logged: new Map(),
       groundRevision: 0, routeCutRevision: 0, recentEdits: [], recentParcels: [], log: { seq: [], box: [], head: 0 },
@@ -807,7 +940,7 @@ export async function makeWorld(store, providers, {
           }
           return { solar: 0, reactor: 0 };
         }
-        return { solar: spec.solar_W, reactor: spec.reactor_W };
+        return generatorOutput(source, spec, site.publicRules);
       },
     };
     site.overlapsLease = (holder, box) => overlapsLease(site, holder, box);
@@ -856,6 +989,29 @@ export async function makeWorld(store, providers, {
       }
       logBites(site, seq, [...touched], -Infinity);
       site.through = { seq: Math.max(site.through.seq, seq), time: Math.max(site.through.time, time ?? 0) };
+      await pause();
+    }
+    // The 3D layer over the ground: tunnels, overhangs, walls. Stored chunks are
+    // loaded as they are. A site stored before this layer existed has edited
+    // ground and no chunks: its chunks are made from the ground once, and kept.
+    site.voxels = createVoxelWorld(ground);
+    site.voxelCache = new Map();
+    const storedVoxels = db.voxels(id);
+    const corrupt = [];
+    for (const row of storedVoxels) {
+      try {
+        site.voxels.loadChunk({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: row.data });
+        site.voxelCache.set(`${row.cx},${row.cy},${row.cz}`, { rev: row.rev, b64: rleToBase64(row.data) });
+      } catch (err) {
+        console.warn('world voxels: dropping corrupt chunk %s (%d,%d,%d): %s', id, row.cx, row.cy, row.cz, err.message);
+        corrupt.push({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: null });
+      }
+    }
+    if (corrupt.length) store.stageTransaction(() => db.writeVoxels(id, corrupt));
+    if (!storedVoxels.length && ground.tileRefs().length) {
+      const synced = site.voxels.syncFromGroundTiles(ground.tileRefs(), ground);
+      const rows = voxelRows(site, synced.touchedChunks, db.sequence(id)).rows;
+      if (rows.length) store.stageTransaction(() => db.writeVoxels(id, rows));
       await pause();
     }
     const legacyFloor = db.legacyFloor(id);
@@ -909,7 +1065,71 @@ export async function makeWorld(store, providers, {
       if (loaded.booksHold || Boolean(valid) !== Boolean(loaded.designHold)) continue;
       transact(() => reconcileDesign(site, site.things.get(loaded.id), time, valid));
     }
+    if (savedRateScale !== rateScale || savedPublicModel !== publicModel) {
+      // Close active power legs and settle every power source through a common timestamp
+      // under the old rate scale and PUBLIC rules before switching, so generated === stored +
+      // store_loss + curtailed + direct stays exact, no thing can start a new power leg
+      // before settled source powerTime, and active builds / charges immediately re-plan
+      // at the new rate.
+      let minDue = Infinity;
+      for (const thing of site.things.values()) {
+        if (!thing.designHold && !thing.booksHold && thing.due !== null && thing.due < minDue) minDue = thing.due;
+      }
+      const floor = Math.max(latest, db.latestTime(), db.latestPowerTime());
+      const transitionTime = Math.max(floor, Math.min(boot, landingAt ?? Infinity, nextTimer()?.time ?? Infinity, site.nextMeter, minDue));
+      transact(() => {
+        const active = new Set();
+        for (const [thingId, thing] of site.things) {
+          if (thing.designHold || thing.booksHold) continue;
+          if (last(thing.plan)?.power) active.add(thingId);
+        }
+        if (active.size) closePowerLegs(site, active, transitionTime);
+        for (const thing of [...site.things.values()]) {
+          if (thing.designHold || thing.booksHold || thing.due === null || thing.due >= transitionTime) continue;
+          saveCheckpoint(site, thing, { ...thing, due: transitionTime });
+        }
+        const sourceIds = [...powerSources(site)].map(({ id: sourceId }) => sourceId);
+        for (const sourceId of sourceIds) settleSource(site, site.things.get(sourceId), transitionTime);
+        site.powerSettled.clear();
+        // A held leg is settled when its meter recovers, under the rules it was planned with.
+        if (savedPublicModel !== publicModel) {
+          for (const thing of [...site.things.values()]) {
+            if (thing.booksHold && !('publicModel' in thing.booksHold)) {
+              saveCheckpoint(site, thing, { ...thing, booksHold: { ...thing.booksHold, publicModel: savedPublicModel } });
+            }
+          }
+        }
+        activeRateScale = rateScale;
+        usePublic(site, publicModel);
+        models.clear();
+        turn.undo.push(() => {
+          activeRateScale = savedRateScale;
+          usePublic(site, savedPublicModel);
+          models.clear();
+          site.power.clear();
+          site.rounds.clear();
+          site.powerSettled.clear();
+          for (const thing of site.things.values()) powerMember(site, thing, true);
+        });
+        site.power.clear();
+        site.rounds.clear();
+        for (const thing of site.things.values()) powerMember(site, thing, true);
+        site.powerRevision++;
+        for (const thing of [...site.things.values()]) {
+          if (thing.designHold) continue;
+          const spec = model(thing.design_id);
+          const fabW = isFabricator(thing, spec) ? spec.fabricator_W : undefined;
+          const refW = isRefinery(thing, spec) ? spec.refinery_W : undefined;
+          if (fabW !== thing.fabricator_W || refW !== thing.refinery_W) {
+            saveCheckpoint(site, thing, { ...thing, fabricator_W: fabW, refinery_W: refW });
+          }
+        }
+        db.siteRateScale(site.id, rateScale, publicModel);
+      });
+    }
   }
+  activeRateScale = rateScale;
+  models.clear();
   loading = false;
   for (const id of sites.keys()) for (const { owner, tag } of db.budgets(id)) sched.restore(owner, id, tag);
 
@@ -920,7 +1140,7 @@ export async function makeWorld(store, providers, {
   function reconcileBoot() {
     for (const site of sites.values()) {
       for (const thing of [...site.things.values()]) {
-        if (thing.designHold || thing.booksHold || thing.kind !== 'machine' && !thing.fabricator_W || thing.owner.id === founder) continue;
+        if (thing.designHold || thing.booksHold || thing.kind !== 'machine' && !thing.fabricator_W && !thing.refinery_W || thing.owner.id === founder) continue;
         if (mode === 'founder' && !thing.held) transact(() => hold(site, thing, boot));
         else if (mode === 'open' && thing.held) {
           transact(() => write(site, boot, { ...thing, held: undefined, reason: null, due: thing.program ? boot : null }));
@@ -1097,6 +1317,61 @@ export async function makeWorld(store, providers, {
     }
   }
 
+  // ---- Voxels ----------------------------------------------------------------
+  // A chunk's rev is the sequence number of the event that last changed it, so
+  // it is the same after a restart and a client can order what it is sent.
+  function voxelRows(site, keys, rev) {
+    const rows = [], deltas = [];
+    const list = keys.map((key) => key.split(',').map(Number))
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+    for (const [cx, cy, cz] of list) {
+      const key = `${cx},${cy},${cz}`;
+      const chunk = site.voxels.getChunk(cx, cy, cz);
+      if (!chunk) {
+        site.voxelCache?.delete(key);
+        rows.push({ cx, cy, cz, rev, rle: null });
+        deltas.push({ cx, cy, cz, rev, b64: null });
+        continue;
+      }
+      chunk.rev = rev;
+      const rle = encodeChunkRLE(chunk.data);
+      const b64 = rleToBase64(rle);
+      site.voxelCache?.set(key, { rev, b64 });
+      rows.push({ cx, cy, cz, rev, rle });
+      deltas.push({ cx, cy, cz, rev, b64 });
+    }
+    return { rows, deltas };
+  }
+
+  // Keep the chunks of every column a change in `box` ([x0, z0, x1, z1]) can
+  // reach, so a turn that fails puts them back as they were.
+  function guardVoxels(site, box) {
+    const pad = 2 * VOXEL_M, area = [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
+    const before = new Map();
+    for (const c of site.voxels.chunksInBox(...area)) before.set(c.key, { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, data: c.data.slice() });
+    turn.undo.push(() => {
+      for (const c of site.voxels.chunksInBox(...area)) {
+        site.voxelCache?.delete(c.key);
+        if (!before.has(c.key)) site.voxels.loadChunk({ cx: c.cx, cy: c.cy, cz: c.cz });
+      }
+      for (const old of before.values()) {
+        site.voxelCache?.delete(`${old.cx},${old.cy},${old.cz}`);
+        site.voxels.loadChunk(old);
+      }
+    });
+  }
+
+  // The ground a bite can change, as shared/voxels.js works it out.
+  function biteArea(bite) {
+    try {
+      const b = biteBounds(bite);
+      if (b.every(Number.isFinite)) return b;
+    } catch { /* no soil or spread: its own reach */ }
+    const m = (bite.radius ?? 1) + (bite.depth ?? 0) / Math.tan(34 * Math.PI / 180) + 0.75;
+    const x2 = bite.x2 ?? bite.x, z2 = bite.z2 ?? bite.z;
+    return [Math.min(bite.x, x2) - m, Math.min(bite.z, z2) - m, Math.max(bite.x, x2) + m, Math.max(bite.z, z2) + m];
+  }
+
   function publish(site, time, event, id, internal) {
     const seq = db.event(site.id, time, event, id, internal);
     turn.frames.push([site.id, seq, time, db.lastEvent, event.box ?? null]);
@@ -1142,6 +1417,11 @@ export async function makeWorld(store, providers, {
     }
   }
 
+  function usePublic(site, publicModel) {
+    site.publicModel = publicModel;
+    site.publicRules = publicRules(publicModel);
+  }
+
   function saveCheckpoint(site, prior, thing) {
     db.writeThing(thing, false);
     turn.undo.push(() => updateThing(site, prior.id, prior));
@@ -1156,8 +1436,8 @@ export async function makeWorld(store, providers, {
     const battery_Wh = sourceMeter(site, source, time, rows);
     const settled = { ...source, powerTime: time,
       ...(bank && { state: { ...source.state, battery_Wh } }) };
-    // A fabricator can also store or generate power while its plan advances.
-    if (source.kind === 'machine' || source.fabricator_W) {
+    // A fabricator or refinery can also store or generate power while its plan advances.
+    if (source.kind === 'machine' || source.fabricator_W || source.refinery_W) {
       settled.generationTime = time;
       settled.powerTime = source.powerTime;
     }
@@ -1307,8 +1587,12 @@ export async function makeWorld(store, providers, {
       return { kind: 'fabricator', owner: thing.owner.id, watts: spec.fabricator_W,
         room_mJ: build ? build.total_mJ - progress.used_mJ : 0, ready: build?.started ?? time };
     }
-    if (isBank(thing, spec)) return { kind: 'bank', owner: thing.owner.id, watts: spec.charge_W,
-      room_mJ: dischargeRoom(site, thing, spec, time), free_mJ: bankSupply(site, thing, time, Infinity).physical };
+    if (isBank(thing, spec)) {
+      const free_mJ = bankSupply(site, thing, time, Infinity).physical, capacity_mJ = Math.floor(spec.battery_Wh * 3_600_000);
+      return { kind: 'bank', owner: thing.owner.id, watts: spec.charge_W,
+        room_mJ: dischargeRoom(site, thing, spec, time), free_mJ, capacity_mJ,
+        soc: capacity_mJ > 0 ? Math.max(0, Math.min(1, free_mJ / capacity_mJ)) : 0 };
+    }
     return null;
   }
 
@@ -1320,13 +1604,14 @@ export async function makeWorld(store, providers, {
   function gridPowerIds(siteId, owner) {
     const site = siteFor(siteId), roster = site.power.get(owner);
     return [...new Set([...roster?.banks.keys() ?? [], ...roster?.generators.keys() ?? [],
-      ...site.fabricating.get(owner)?.keys() ?? []])].sort(compareIds);
+      ...site.fabricating.get(owner)?.keys() ?? [], ...site.refining.get(owner)?.keys() ?? []])].sort(compareIds);
   }
 
   function settleGridPowerSource(siteId, id, time) {
     const site = siteFor(siteId), source = settleSource(site, site.things.get(id), time);
     const rows = [];
     if (source?.fabrication) buildMeter(site, source, Math.min(time, cutoffOf(source)), rows);
+    if (source?.refining) refineMeter(site, source, Math.min(time, cutoffOf(source)), rows);
     return rows;
   }
 
@@ -1334,9 +1619,12 @@ export async function makeWorld(store, providers, {
     const site = siteFor(siteId);
     const rows = [];
     for (const source of powerSources(site, owners)) settleSource(site, source, time);
-    // Open builds still occupy the port. Their rows settle with the build.
+    // Open builds and refining jobs still occupy the port. Their rows settle with the job.
     for (const owner of owners) for (const thing of site.fabricating.get(owner)?.values() ?? []) {
       buildMeter(site, thing, Math.min(time, cutoffOf(thing)), rows);
+    }
+    for (const owner of owners) for (const thing of site.refining.get(owner)?.values() ?? []) {
+      refineMeter(site, thing, Math.min(time, cutoffOf(thing)), rows);
     }
     return rows;
   }
@@ -1433,7 +1721,7 @@ export async function makeWorld(store, providers, {
         const original = site.things.get(id);
         drafts.delete(id);
         const saved = Object.fromEntries(Object.keys(original).sort().map((key) => [key, original[key]]));
-        const booksHold = { root: root.id, at, original: saved, bank: bankDeltas.has(id),
+        const booksHold = { root: root.id, at, original: saved, bank: bankDeltas.has(id), publicModel: site.publicModel,
           ...(bankDeltas.has(id) && { bankDelta_mJ: bankDeltas.get(id) }),
           ...(id === root.id && { settlement: hold }) };
         write(site, at, { ...stopped(original, 'books_error'), booksHold }, { cut: original.powerTime, holdBooks: true });
@@ -1451,6 +1739,12 @@ export async function makeWorld(store, providers, {
     const site = siteFor(current.site), held = [...books.values()].filter((thing) => thing.booksHold.root === root);
     const { settlement } = current.booksHold;
     const cut = settlement.time;
+    // The held leg settles under the PUBLIC rules it was planned with; everything after it under today's.
+    const live = site.publicModel, heldModel = 'publicModel' in current.booksHold ? current.booksHold.publicModel : live;
+    const asHeld = (fn) => {
+      usePublic(site, heldModel);
+      try { return fn(); } finally { usePublic(site, live); }
+    };
     try {
       transact(() => {
         const owners = new Set(held.flatMap(({ owner, booksHold }) => [owner.id, booksHold.original.owner.id]));
@@ -1467,12 +1761,14 @@ export async function makeWorld(store, providers, {
           updateThing(site, thing.id, original);
         }
         const original = site.things.get(root);
-        if (settlement.source && !settlement.receiver) settleSource(site, original, cut);
-        else {
-          const closed = finish(site, original, cut);
-          const ready = original.terminal ? stopped(closed.thing, original.terminal, original.terminal_detail) : closed.thing;
-          write(site, time, { ...ready, due: ready.program ? time : null }, { ...closed, cut });
-        }
+        asHeld(() => {
+          if (settlement.source && !settlement.receiver) settleSource(site, original, cut);
+          else {
+            const closed = finish(site, original, cut);
+            const ready = original.terminal ? stopped(closed.thing, original.terminal, original.terminal_detail) : closed.thing;
+            write(site, time, { ...ready, due: ready.program ? time : null }, { ...closed, cut });
+          }
+        });
         if (retry.index !== retry.batches.length) throw new Error('held meter batch missing');
         const bankMoves = [];
         for (const { id, owner, state, booksHold } of held) {
@@ -1581,8 +1877,11 @@ export async function makeWorld(store, providers, {
     if (thing) {
       if (thing.kind === 'placement') {
         const spec = model(thing.design_id);
-        if (!thing.designHold) thing.fabricator_W = isFabricator(thing, spec) ? spec.fabricator_W : undefined;
-        const source = thing.fabricator_W && !thing.designHold && !thing.booksHold && !prior?.designHold && site.things.get(thing.id);
+        if (!thing.designHold) {
+          thing.fabricator_W = isFabricator(thing, spec) ? spec.fabricator_W : undefined;
+          thing.refinery_W = isRefinery(thing, spec) ? spec.refinery_W : undefined;
+        }
+        const source = (thing.fabricator_W || thing.refinery_W) && !thing.designHold && !thing.booksHold && !prior?.designHold && site.things.get(thing.id);
         if (source && (isBank(thing, spec) || isGenerator(thing, spec))) {
           thing.generationTime = source.generationTime ?? source.powerTime;
           if (isBank(thing, spec)) thing.state = { ...thing.state, battery_Wh: source.state.battery_Wh };
@@ -1610,27 +1909,42 @@ export async function makeWorld(store, providers, {
     // The snapshot's row is kept without the rental, which can end without a write; the change carries it.
     if (thing) rows.set(thing, JSON.stringify(changed[0]));
     for (const [i, item] of (thing ? [thing, ...others] : others).entries()) rental(site, item, changed[i]);
-    publish(site, time, {
-      v: 2, things: changed, ...(box && { box }),
-      ...(prior?.plan_seq != null && { prev: { plan_seq: prior.plan_seq, end: cut } }),
-      ...(energy && { energy }), ...(removed && { removed }),
-    }, id, Object.keys(planTags).length ? { tags: planTags } : undefined);
+    // The bites go into the ground, and the voxels follow it, before the event
+    // is written: the event carries the chunks they changed.
+    const touched = new Set();
+    let area = null, voxels = null;
     if (bites?.length) {
       if (site.stale) rebuildLive(site);
       // Bites already applied to the live ground are folded in as they were made.
       const record = site.applied.get(id)?.seq === prior?.plan_seq ? site.applied.get(id) : null;
       const edits = record?.edits.slice(0, bites.length) ?? [];
       while (edits.length < bites.length) edits.push(applyBite(site, id, prior?.plan_seq, bites[edits.length]));
-      const touched = new Set();
-      let area = null;
       for (const edit of edits) {
         const { before, after } = site.ground.merge(edit);
         restored.push(before);
         for (const tile of after) touched.add(tile.tx + ':' + tile.tz);
         if (edit.bounds) area = join(area, edit.bounds);
       }
+      let syncBox = area;
+      for (const bite of bites) syncBox = join(syncBox, biteArea(bite));
+      if (syncBox) {
+        guardVoxels(site, syncBox);
+        const result = site.voxels.syncBounds(syncBox[0], syncBox[1], syncBox[2], syncBox[3], site.ground);
+        if (result.touchedChunks.length) {
+          voxels = voxelRows(site, result.touchedChunks, seq);
+          if (result.bounds) box = join(box, [result.bounds[0], result.bounds[2], result.bounds[3], result.bounds[5]]);
+        }
+      }
+    }
+    publish(site, time, {
+      v: 2, things: changed, ...(box && { box }),
+      ...(prior?.plan_seq != null && { prev: { plan_seq: prior.plan_seq, end: cut } }),
+      ...(energy && { energy }), ...(removed && { removed }), ...(voxels && { voxels: voxels.deltas }),
+    }, id, Object.keys(planTags).length ? { tags: planTags } : undefined);
+    if (bites?.length) {
       const stamp = bites.at(-1).time;
       db.logBites(site.id, seq, stamp, bites.map(({ time: _t, thing_id: _id, ...bite }) => bite));
+      if (voxels) db.writeVoxels(site.id, voxels.rows);
       logBites(site, seq, [...touched], time);
       site.through = { seq, time: Math.max(site.through.time, stamp) };
       // What the bites did for the owner's claims is saved with them.
@@ -1658,7 +1972,7 @@ export async function makeWorld(store, providers, {
     // unload, written alongside it) is over: it may take soil now, or have room for it.
     for (const bin of thing ? [thing, ...others] : others) {
       if (!site.givers.has(bin.id)) continue;
-      const binFree = bin.kind === 'placement' && !bin.program && !bin.fabrication && !bin.plan?.[planIndex(bin.plan, time)];
+      const binFree = bin.kind === 'placement' && !bin.program && !bin.fabrication && !bin.refining && !bin.plan?.[planIndex(bin.plan, time)];
       if (!binFree && !(last(bin.plan)?.kind === 'load' && !last(bin.plan).take)) continue;
       for (const giver of [...site.givers.get(bin.id).values()].sort((a, b) => compareIds(a.id, b.id))) {
         if (giver.due <= time || giver.plan?.some((s) => s.kind !== 'waiting')) continue;
@@ -1778,7 +2092,7 @@ export async function makeWorld(store, providers, {
     return { ...valid, outcome: reason === 'done' ? valid.outcome : undefined, detail: detail ?? undefined, terminal_detail: undefined, replaced: undefined,
       program: null, due: null, reason, pc: 0, loops: {}, work: null,
       plan: null, lease: null, leaseParts: null, wait: null, terminal: null, resume: null, stall: 0, streak: 0, link: null,
-      visit: undefined, egress: undefined, fabrication: undefined, driveCursors: undefined, routeCut: undefined };
+      visit: undefined, egress: undefined, fabrication: undefined, refining: undefined, driveCursors: undefined, routeCut: undefined };
   }
 
   function waitFor(thing, result, time) {
@@ -1797,6 +2111,8 @@ export async function makeWorld(store, providers, {
     return { reason: result.wait, until, count, since: before?.since ?? time,
       ...(result.box && { box: result.box }), ...(result.source && { source: result.source, target: result.target }),
       ...(result.build_mJ !== undefined && { build_mJ: result.build_mJ }),
+      ...(result.refine_mJ !== undefined && { refine_mJ: result.refine_mJ }),
+      ...(result.refine_W !== undefined && { refine_W: result.refine_W }),
       ...(result.peer && { peer: result.peer }), ...(result.room_m3 !== undefined && { room_m3: result.room_m3 }),
       ...(result.detail && { detail: result.detail }) };
   }
@@ -1807,6 +2123,7 @@ export async function makeWorld(store, providers, {
     const spec = model(original.design_id);
     if (!spec.computer || !spec.linked) return stopped(original, !spec.computer ? 'no_computer' : 'no_link');
     const thing = { ...original, loops: { ...original.loops }, work: original.work && { ...original.work } };
+    let startState = original.state;
     const ground = site.live.fork();
     let t = time, lease = null, candidate, wait = null, terminal = null, terminalDetail, steps = 0, deliver = null;
     const plan = [], leaseParts = [], repeatStarts = new Map();
@@ -1845,7 +2162,7 @@ export async function makeWorld(store, providers, {
       const ins = instruction(thing, spec, t, repeatStarts);
       if (ins.yield) { terminal = 'idle_loop'; break; }
       // Power, and anything that meets another machine, is planned at its own time.
-      if (plan.length && crossing === null && ['charge', 'discharge', 'transfer', 'load', 'build'].includes(ins.step?.kind)) break;
+      if (plan.length && crossing === null && ['charge', 'discharge', 'transfer', 'load', 'build', 'refine'].includes(ins.step?.kind)) break;
       visit = (ins.step && stepVisit(site, thing, ins.step.source ?? ins.step.to, t, ins.step.kind, ins.step.order)) || undefined;
       if (ins.step && !stand(thing.state) && ins.step.kind !== 'go_to') {
         const canCross = visit && (crossing !== null || site.land.mayEnter(thing.owner.id, ...thing.state.pos,
@@ -1872,8 +2189,16 @@ export async function makeWorld(store, providers, {
       kind = ins.step?.kind ?? kind;
       meter.kind = kind;
       let result = ins;
+      if (plan.length && (ins.step?.kind === 'build' || ins.step?.kind === 'refine')) {
+        thing.work = cursor;
+        break;
+      }
       if (ins.step?.kind === 'build') result = yield* buildAction(planning, thing, spec, ins.step, t, segment);
-      else if (ins.step) result = thing.fabricator_W && ins.step.kind !== 'wait'
+      else if (ins.step?.kind === 'refine') {
+        const prevState = thing.state;
+        result = yield* refineAction(planning, thing, spec, ins.step, t, segment);
+        if (!plan.length && thing.state !== prevState) startState = thing.state;
+      } else if (ins.step) result = (thing.fabricator_W || thing.refinery_W) && !['wait', 'transfer'].includes(ins.step.kind)
         ? { stop: 'not_a_machine' } : yield* planAction(planning, thing, spec, ins.step, t, visit);
       if (result.product) {
         finishAction(thing);
@@ -1885,6 +2210,7 @@ export async function makeWorld(store, providers, {
       }
       if (result.stop) {
         if (ins.step?.kind === 'build') thing.fabrication = undefined;
+        if (ins.step?.kind === 'refine') thing.refining = undefined;
         if (!ins.step || !fallback(thing, ins.on, result.stop)) {
           terminal = result.stop;
           terminalDetail = result.detail;
@@ -1965,7 +2291,7 @@ export async function makeWorld(store, providers, {
         ...(typeof terminalDetail?.why === 'string' && terminal !== 'no_entry' && { because_why: terminalDetail.why }) };
       plan.length = crossing;
       while (driveCursors.at(-1)?.t0 >= (last(plan)?.t1 ?? time)) driveCursors.pop();
-      thing.state = last(plan)?.end ?? original.state;
+      thing.state = last(plan)?.end ?? startState;
       thing.visit = undefined;
       terminal = 'no_entry';
       wait = null;
@@ -1978,14 +2304,14 @@ export async function makeWorld(store, providers, {
       }
       wait = waitFor(thing, { wait: 'planning' }, time);
       plan.push(idling(thing, segment('waiting', time, wait.until - time, thing.state, thing.state, { reason: 'planning' })));
-      return { ...thing, state: original.state, plan, lease: null, leaseParts: null, wait, terminal, reason: null, due: wait.until, stall };
+      return { ...thing, state: startState, plan, lease: null, leaseParts: null, wait, terminal, reason: null, due: wait.until, stall };
     }
     if (!plan.length) return stopped(thing, terminal, terminalDetail);
     // A plan of very many short segments still has to account for a minute.
     if (steps >= MAX_PLAN_SEGMENTS && !terminal && t - time < MIN_PLAN_SPAN_MS) {
       plan.push(idling(thing, segment('waiting', t, time + MIN_PLAN_SPAN_MS - t, thing.state, thing.state, { reason: 'throttled' })));
     }
-    return { ...thing, state: original.state, plan, lease, leaseParts: lease ? leaseParts : null,
+    return { ...thing, state: startState, plan, lease, leaseParts: lease ? leaseParts : null,
       driveCursors: driveCursors.length ? driveCursors : undefined, wait, terminal, terminal_detail: terminal ? terminalDetail : undefined, reason: null,
       due: last(plan).t1, stall: plan.some((s) => s.kind !== 'waiting') ? 0 : original.stall ?? 0,
       streak: pure && !wait ? streak + 1 : 0, ...(edits.length && { edits }), ...(retreats.length && { retreats }),
@@ -2028,11 +2354,30 @@ export async function makeWorld(store, providers, {
       const progress = buildAt(original, time);
       thing.fabrication = { ...original.fabrication, used_mJ: progress.used_mJ };
       if (thing.wait?.build_mJ !== undefined) thing.wait = { ...thing.wait, build_mJ: thing.fabrication.total_mJ - progress.used_mJ };
-      thing.state = { ...thing.state, soil: progress.soil };
+      const baseNext = { ...thing.state, soil: progress.soil };
+      if (progress.stock) baseNext.stock = progress.stock;
+      else delete baseNext.stock;
+      thing.state = 'ore' in progress ? withOre(baseNext, progress.ore) : baseNext;
       thing.soil_mJ = progress.soil_mJ;
+      if (progress.stock_mJ) thing.stock_mJ = progress.stock_mJ;
+      else delete thing.stock_mJ;
       buildMeter(site, original, time, meterRows);
     }
-    const charge = time > site.meterStart && last(original.plan)?.kind !== 'build' ? chargeRecord(original, time) : null;
+    if (original.refining) {
+      const progress = refineAt(original, time);
+      thing.refining = { ...original.refining, used_mJ: progress.used_mJ };
+      if (thing.wait?.refine_mJ !== undefined) thing.wait = { ...thing.wait, refine_mJ: thing.refining.total_mJ - progress.used_mJ };
+      const nextState = { ...thing.state };
+      if (progress.ore) nextState.ore = progress.ore;
+      else delete nextState.ore;
+      if (progress.stock) nextState.stock = progress.stock;
+      else delete nextState.stock;
+      thing.state = nextState;
+      if (progress.stock_mJ) thing.stock_mJ = progress.stock_mJ;
+      else delete thing.stock_mJ;
+      refineMeter(site, original, time, meterRows);
+    }
+    const charge = time > site.meterStart && !['build', 'refine'].includes(last(original.plan)?.kind) ? chargeRecord(original, time) : null;
     if (charge) thing.chargeCarry = { source: power.source, time: charge.t1,
       sent_mJ: (power.prefix_mJ ?? 0) + charge.direct_mJ + charge.discharged_mJ };
     const delivery = energyDeliveryRecord(original, time, meterRows);
@@ -2093,32 +2438,147 @@ export async function makeWorld(store, providers, {
     const sends = Boolean(last(original.plan)?.give);
     const giver = sends ? original : peer, bin = sends ? peer : original;
     const giving = sends ? closed : mate, taking = sends ? mate : closed;
-    const give = last(giver.plan), take = last(bin.plan), soil = give?.give?.soil;
-    if (!soil || !take?.take) return closed;
+    const give = last(giver.plan), take = last(bin.plan), payload = give?.give;
+    const soil = payload?.soil, ore = payload?.ore, stock = payload?.stock;
+    if ((!soil && !ore && !stock) || !take?.take) return closed;
     const foreign = giver.owner.id !== bin.owner.id;
     const tag = giver.link.tag;
-    const quote = foreign && deliveryQuote(site, giver, bin, link.until, soil, tag?.id);
+    const quote = foreign && soil && !stock && deliveryQuote(site, giver, bin, link.until, soil, tag?.id);
     if (foreign && (!quote || quote.tag.id !== tag?.id)) {
       if (!fallback(giving.thing, { no_receiver: giver.link.onNoReceiver }, 'no_receiver')) {
         giving.thing = stopped(giving.thing, 'no_receiver', { to: bin.id, ...(tag?.id !== undefined && { order: tag.id }),
           why: 'the order was gone when the load landed (filled, cancelled or expired); the soil stays in the hopper' });
       }
     } else {
-      const soilCost = costShare(giving.thing.soil_mJ, volumeOf(soil), volumeOf(give.start.soil));
-      let pending = giving.thing.pending_mJ;
+      let pending = giving.thing.pending_mJ ?? 0;
       if (sends && time > link.until) {
         const atArrival = [];
         machineMeter(site, giver, link.until, atArrival);
         pending -= batteryDraw(giving.meterRows) - batteryDraw(atArrival);
       }
-      giving.thing.pending_mJ -= pending;
-      giving.thing.soil_mJ -= soilCost;
-      taking.thing.soil_mJ = (taking.thing.soil_mJ ?? 0) + soilCost + pending;
-      // Read from the start so old plans, which put the soil in `end`, settle once too.
-      giving.thing.state = { ...giving.thing.state, soil: give.start.soil.map((v, i) => Math.max(0, v - soil[i])) };
-      taking.thing.state = { ...taking.thing.state, soil: take.start.soil.map((v, i) => v + soil[i]) };
+      if (giving.thing.pending_mJ !== undefined) giving.thing.pending_mJ -= pending;
+      const oreClean = sanitizeOre(ore);
+      const weights = {};
+      if (soil) {
+        const m = massOf(soil, oreClean);
+        if (m > 0) weights._soil = m;
+      } else {
+        for (const [k, kg] of Object.entries(oreClean ?? {})) if (kg > 0) weights[k] = (weights[k] ?? 0) + kg;
+      }
+      for (const [k, kg] of Object.entries(stock ?? {})) if (kg > 0) weights[k] = (weights[k] ?? 0) + kg;
+      const pendingShares = apportionPending(pending, weights);
+
+      let soilCost = 0;
+      let giveState = { ...giving.thing.state };
+      let takeState = { ...taking.thing.state };
+      const giveStock_mJ = { ...(giving.thing.stock_mJ ?? {}) };
+      const takeStock_mJ = { ...(taking.thing.stock_mJ ?? {}) };
+      let stock_mJ_touched = Boolean(stock || (!soil && oreClean));
+
+      if (soil) {
+        soilCost = costShare(giving.thing.soil_mJ ?? 0, volumeOf(soil), volumeOf(give.start.soil));
+        giving.thing.soil_mJ = (giving.thing.soil_mJ ?? 0) - soilCost;
+        const totalSoil_mJ = soilCost + (pendingShares._soil ?? 0);
+        // Read from the start so old plans, which put the soil in `end`, settle once too.
+        const giverEndSoil = give.start.soil.map((v, i) => Math.max(0, v - soil[i]));
+        giveState.soil = giverEndSoil;
+        const giverStartOre = sanitizeOre(give.start.ore);
+        const giverStartVol = volumeOf(give.start.soil);
+        const share = giverStartVol > 0 ? Math.min(1, volumeOf(soil) / giverStartVol) : 1;
+        const split = giverStartOre && !oreClean ? takeOreShare(giverStartOre, share) : null;
+        const movedOre = oreClean ?? (split ? sanitizeOre(split.taken) : null);
+        const giverEndOre = !giverStartOre || volumeOf(giverEndSoil) <= 1e-12 ? null
+          : oreClean ? subtractOre(giverStartOre, oreClean) : split.remaining;
+        if (giverStartOre || oreClean) giveState = withOre(giveState, giverEndOre);
+
+        const takeStartOre = sanitizeOre(take.start.ore);
+        const receiverDisaggregated = volumeOf(take.start.soil) <= EPS && Boolean(takeStartOre);
+        if (receiverDisaggregated) {
+          const incomingOre = movedOre ?? sanitizeOre(oreFromSoil(soil));
+          takeState = withOre(takeState, incomingOre ? addOre(takeStartOre, incomingOre) : takeStartOre);
+          const shares = apportionPending(totalSoil_mJ, incomingOre ?? {});
+          for (const [k, mJ] of Object.entries(shares)) if (mJ > 0) takeStock_mJ[k] = (takeStock_mJ[k] ?? 0) + mJ;
+          stock_mJ_touched = true;
+        } else {
+          taking.thing.soil_mJ = (taking.thing.soil_mJ ?? 0) + totalSoil_mJ;
+          takeState.soil = take.start.soil.map((v, i) => v + soil[i]);
+          if (movedOre || takeStartOre) {
+            const takeBaseOre = takeStartOre ?? (volumeOf(take.start.soil) > 1e-12 ? oreFromSoil(take.start.soil) : null);
+            const incomingOre = movedOre ?? sanitizeOre(oreFromSoil(soil));
+            const takeEndOre = incomingOre ? (takeBaseOre ? addOre(takeBaseOre, incomingOre) : incomingOre) : takeBaseOre;
+            takeState = withOre(takeState, takeEndOre);
+          }
+        }
+      } else if (oreClean) {
+        const giveOre = { ...(give.start.ore ?? {}) };
+        if (volumeOf(give.start.soil) > EPS) {
+          const base = sanitizeOre(giveOre) ?? sanitizeOre(oreFromSoil(give.start.soil)) ?? {};
+          Object.assign(giveOre, base);
+          const conv = apportionPending(giving.thing.soil_mJ ?? 0, base);
+          for (const [k, mJ] of Object.entries(conv)) if (mJ > 0) giveStock_mJ[k] = (giveStock_mJ[k] ?? 0) + mJ;
+          giveState.soil = [0, 0];
+          giving.thing.soil_mJ = 0;
+        }
+        const takeOre = { ...(take.start.ore ?? {}) };
+        if (volumeOf(take.start.soil) > EPS) {
+          const base = sanitizeOre(takeOre) ?? sanitizeOre(oreFromSoil(take.start.soil)) ?? {};
+          Object.assign(takeOre, base);
+          const conv = apportionPending(taking.thing.soil_mJ ?? 0, base);
+          for (const [k, mJ] of Object.entries(conv)) if (mJ > 0) takeStock_mJ[k] = (takeStock_mJ[k] ?? 0) + mJ;
+          takeState.soil = [0, 0];
+          taking.thing.soil_mJ = 0;
+        }
+        for (const [k, kg] of Object.entries(oreClean)) {
+          const held = giveOre[k] ?? 0;
+          const share_mJ = costShare(giveStock_mJ[k] ?? 0, kg, held);
+          const leftKg = held - kg;
+          if (leftKg > EPS) giveOre[k] = leftKg;
+          else delete giveOre[k];
+          takeOre[k] = (takeOre[k] ?? 0) + kg;
+          const left_mJ = (giveStock_mJ[k] ?? 0) - share_mJ;
+          if (left_mJ > 0) giveStock_mJ[k] = left_mJ;
+          else delete giveStock_mJ[k];
+          const add_mJ = share_mJ + (pendingShares[k] ?? 0);
+          if (add_mJ > 0) takeStock_mJ[k] = (takeStock_mJ[k] ?? 0) + add_mJ;
+        }
+        if (Object.keys(giveOre).length) giveState.ore = giveOre;
+        else delete giveState.ore;
+        if (Object.keys(takeOre).length) takeState.ore = takeOre;
+        else delete takeState.ore;
+      }
+
+      if (stock) {
+        const giveStock = { ...(give.start.stock ?? {}) };
+        const takeStock = { ...(take.start.stock ?? {}) };
+        for (const [k, kg] of Object.entries(stock)) {
+          const held = giveStock[k] ?? 0;
+          const share_mJ = costShare(giveStock_mJ[k] ?? 0, kg, held);
+          const leftKg = held - kg;
+          if (leftKg > EPS) giveStock[k] = leftKg;
+          else delete giveStock[k];
+          takeStock[k] = (takeStock[k] ?? 0) + kg;
+          const left_mJ = (giveStock_mJ[k] ?? 0) - share_mJ;
+          if (left_mJ > 0) giveStock_mJ[k] = left_mJ;
+          else delete giveStock_mJ[k];
+          const add_mJ = share_mJ + (pendingShares[k] ?? 0);
+          if (add_mJ > 0) takeStock_mJ[k] = (takeStock_mJ[k] ?? 0) + add_mJ;
+        }
+        if (Object.keys(giveStock).length) giveState.stock = giveStock;
+        else delete giveState.stock;
+        if (Object.keys(takeStock).length) takeState.stock = takeStock;
+        else delete takeState.stock;
+      }
+
+      if (stock_mJ_touched) {
+        if (Object.keys(giveStock_mJ).length) giving.thing.stock_mJ = giveStock_mJ;
+        else delete giving.thing.stock_mJ;
+        if (Object.keys(takeStock_mJ).length) taking.thing.stock_mJ = takeStock_mJ;
+        else delete taking.thing.stock_mJ;
+      }
+      giving.thing.state = giveState;
+      taking.thing.state = takeState;
       if (foreign) closed.deliveries = [{ site: site.id, time: link.until, giver_id: giver.id, giver_owner: giver.owner.id,
-        bin_id: bin.id, bin_owner: bin.owner.id, soil, cost_mJ: soilCost + pending, tag }];
+        bin_id: bin.id, bin_owner: bin.owner.id, soil, cost_mJ: soilCost + (pendingShares._soil ?? 0), tag }];
     }
     if (!sends && time > link.until && site.feeds.has(bin.id)) {
       Object.assign(taking.thing, binAt(site, { ...taking.thing, fedTime: link.until }, time));
@@ -2185,9 +2645,14 @@ export async function makeWorld(store, providers, {
     if (!rate || thing.plan?.length || thing.designHold || thing.booksHold) return { state: held, fed, fed_mJ, soil_mJ };
     const volume = volumeOf(held.soil), used = Math.min(volume, rate * Math.max(0, t - (thing.fedTime ?? t)));
     if (!(used > 0)) return { state: held, fed, fed_mJ, soil_mJ };
-    const left = 1 - used / volume;
+    const usedShare = Math.min(1, used / volume);
+    const left = 1 - usedShare;
     const spent = costShare(soil_mJ, used, volume);
-    return { state: { ...held, soil: held.soil.map((v) => v * left) }, fed: fed + used, fed_mJ: fed_mJ + spent, soil_mJ: soil_mJ - spent };
+    const nextSoil = held.soil.map((v) => v * left);
+    const heldOre = sanitizeOre(held.ore);
+    const nextOre = heldOre && volumeOf(nextSoil) > 1e-12 ? takeOreShare(heldOre, usedShare).remaining : null;
+    const nextState = heldOre || 'ore' in held ? withOre({ ...held, soil: nextSoil }, nextOre) : { ...held, soil: nextSoil };
+    return { state: nextState, fed: fed + used, fed_mJ: fed_mJ + spent, soil_mJ: soil_mJ - spent };
   }
 
   function waitingPlan(original, result, time) {
@@ -2375,14 +2840,19 @@ export async function makeWorld(store, providers, {
       product.kind === 'placement' && buildPlot.owner.id !== owner ||
       !site.clearBuild(product.pos, radiusOf({ ...product, deployed: true }, builtModel),
         product.kind, planTime(job.start), owner, buildPlot.id));
-    if (lostVisit || lostDeposit || lostDelivery || blockedProduct || planned.leaseParts?.some((part) => activeOverlapping(site, part.box, original.id)) ||
+    const stalePower = Boolean(paidLeg?.power) && [...legSources(paidLeg)].some((sourceId) => {
+      const source = site.things.get(sourceId);
+      return source && paidLeg.t0 < (source.generationTime ?? source.powerTime);
+    });
+    if (lostVisit || lostDeposit || lostDelivery || blockedProduct || stalePower || planned.leaseParts?.some((part) => activeOverlapping(site, part.box, original.id)) ||
         draft.check.value || planned.deliver && receiver !== planned.deliver.seen ||
         draft.meter.powerVersion !== undefined && draft.meter.powerVersion !== site.powerVersion()) {
       const tries = draft.tries + 1;
       drafts.delete(original.id);
       if (tries < 3) {
         const time = planTime(job.start);
-        drafts.set(original.id, { original, settled, time, units: draft.units, tries, revision: site.groundRevision, landRevision: site.land.revision, meter: draft.meter, forecast: forecast(site, planningInput(site, input, time), time, draft.meter) });
+        const meter = { work: draft.meter.work };
+        drafts.set(original.id, { original, settled, time, units: draft.units, tries, revision: site.groundRevision, landRevision: site.land.revision, meter, forecast: forecast(site, planningInput(site, input, time), time, meter) });
         return { done: false, units: used };
       }
       planned = waitingPlan(planningInput(site, input, draft.time), { wait: 'reserved' }, draft.time);
@@ -2398,11 +2868,12 @@ export async function makeWorld(store, providers, {
     const round = queued === null ? null : queued > writeTime ? queued : buildRounds.nextRound(writeTime);
     if (writeTime > when && !last(planned.plan)?.power) {
       const shifted = planningInput(site, input, writeTime);
+      const baseState = planned.state === input.state ? shifted.state : { ...planned.state, battery_Wh: shifted.state.battery_Wh };
       if (planned.plan?.length) {
         // A read during a sliced forecast saw the machine still waiting.
         // Publish after that observation, including the idle draw meanwhile.
         const offset = writeTime - when;
-        let state = shifted.state;
+        let state = baseState;
         const plan = [];
         for (const s of planned.plan) {
           const t0 = s.t0 + offset, t1 = round !== null && s.kind === 'waiting' && s.t1 === queued ? Math.max(t0, round) : s.t1 + offset;
@@ -2418,7 +2889,7 @@ export async function makeWorld(store, providers, {
         if (plan.length < planned.plan.length) planned = waitingPlan(shifted, { wait: 'planning' }, writeTime);
         else {
           planned.plan = plan;
-          planned.state = shifted.state;
+          planned.state = baseState;
           planned.due = round !== null ? Math.max(writeTime, round) : planned.due + offset;
           if (planned.driveCursors) planned.driveCursors = planned.driveCursors.map((c) => ({
             ...c, t0: c.t0 + offset, t1: c.t1 + offset,
@@ -2432,7 +2903,7 @@ export async function makeWorld(store, providers, {
           if (planned.leaseParts) planned.leaseParts = planned.leaseParts.map((part) => ({ ...part, until: part.until + offset }));
         }
       } else {
-        planned.state = shifted.state;
+        planned.state = baseState;
         planned.powerTime = writeTime;
       }
     }
@@ -2449,14 +2920,15 @@ export async function makeWorld(store, providers, {
     const others = [...(settled?.others ?? [])];
     const { deliver, edits, retreats: _retreats, product: built, ...row } = planned;
     if (deliver) {
-      // The soil lands in the receiver's hopper as the giver's segment ends.
+      // Cargo lands in the receiver's hopper/tank as the giver's segment ends.
       // A feed bin has used up some of what it held by the time more arrives.
       const peer = site.things.get(deliver.to), bin = binAt(site, peer, writeTime), state = bin.state;
       const before = (peer.plan ?? []).filter((s) => s.t1 <= writeTime);
       const active = peer.plan?.[planIndex(peer.plan, writeTime)];
       if (active?.t0 < writeTime) before.push({ ...active, t1: writeTime, end: state });
+      const takePayload = { from: original.id, ...(deliver.soil && { soil: deliver.soil }), ...(deliver.ore && { ore: deliver.ore }), ...(deliver.stock && { stock: deliver.stock }) };
       const take = idling(peer, segment('load', writeTime, deliver.time - writeTime, state, state,
-        { take: { from: original.id, soil: deliver.soil } }));
+        { take: takePayload }));
       const link = { peer: original.id, until: deliver.time };
       others.push({ ...peer, plan: [...before, take], due: deliver.time, link, wait: null,
         ...(site.feeds.has(peer.id) && { soil_mJ: bin.soil_mJ, fed: bin.fed, fed_mJ: bin.fed_mJ, fedTime: deliver.time }) });
@@ -2790,9 +3262,29 @@ export async function makeWorld(store, providers, {
       const build = buildAt(thing, Math.min(cut, time));
       data.build.used_mJ = build.used_mJ;
       data.soil_mJ = build.soil_mJ;
-      state = { ...state, ...publicState({ ...checkpointAt(projected, time), soil: build.soil }, state.activity) };
+      if (build.stock_mJ) data.stock_mJ = build.stock_mJ;
+      else delete data.stock_mJ;
+      const baseLive = { ...checkpointAt(projected, time), soil: build.soil };
+      if (build.stock) baseLive.stock = build.stock;
+      else delete baseLive.stock;
+      const live = 'ore' in build ? withOre(baseLive, build.ore) : baseLive;
+      const { stock: _s, ore: _o, fluid_m3: _f, ...rest } = state;
+      state = { ...rest, ...publicState(live, state.activity) };
     }
-    if (!thing.designHold && (!thing.program || thing.fabricator_W) &&
+    if (thing.refining) {
+      const ref = refineAt(thing, Math.min(cut, time));
+      data.refining.used_mJ = ref.used_mJ;
+      if (ref.stock_mJ) data.stock_mJ = ref.stock_mJ;
+      else delete data.stock_mJ;
+      const live = { ...checkpointAt(projected, time) };
+      if (ref.ore) live.ore = ref.ore;
+      else delete live.ore;
+      if (ref.stock) live.stock = ref.stock;
+      else delete live.stock;
+      const { stock: _s, ore: _o, fluid_m3: _f, ...rest } = state;
+      state = { ...rest, ...publicState(live, state.activity) };
+    }
+    if (!thing.designHold && (!thing.program || thing.fabricator_W || thing.refinery_W) &&
         (site.charging.has(thing.id) || thing.kind === 'placement' && model(thing.design_id).battery_Wh)) {
       state.battery_Wh = energyAt(site, thing, time);
       data.state = { ...data.state, battery_Wh: state.battery_Wh };
@@ -2900,7 +3392,13 @@ export async function makeWorld(store, providers, {
       throw refusal(409, 'not_fabricator', { field: direct ? 'action.kind' : 'steps[0].kind',
         reason: 'only a deployed fabricator builds: a placement with a fabricator, a hopper, a computer and a link', detail: { thing: original.id, kind: original.kind } });
     }
-    if (original.kind !== 'machine' && !isFabricator({ ...original, deployed: true }, spec)) refuse(409, 'not_a_machine');
+    if (step?.kind === 'refine' && !isRefinery(original, spec)) {
+      throw refusal(409, 'not_refinery', { field: direct ? 'action.kind' : 'steps[0].kind',
+        reason: 'only a deployed refinery refines: a placement with ISRU apparatus, a hopper or tank, a computer and a link', detail: { thing: original.id, kind: original.kind } });
+    }
+    if (original.kind !== 'machine' && !isFabricator({ ...original, deployed: true }, spec) && !isRefinery({ ...original, deployed: true }, spec)) {
+      refuse(409, 'not_a_machine');
+    }
     const lawful = mayStand(site, original, spec, state.pos);
     // Giving or returning a machine can leave it where its new owner has no
     // plot. Allow one drive out using their planning pool and the ordinary route search.
@@ -2942,9 +3440,38 @@ export async function makeWorld(store, providers, {
       false, undefined, site.lessor(original.id))) refuse(409, 'blocked');
     if (direct && step?.kind === 'build') {
       const progress = buildAt(original, cutoff);
-      const check = progress ? { ...original, soil_mJ: progress.soil_mJ, state: { ...state, soil: progress.soil } } : { ...original, state };
+      const baseCheck = progress ? { ...state, soil: progress.soil } : state;
+      if (progress) {
+        if (progress.stock) baseCheck.stock = progress.stock;
+        else delete baseCheck.stock;
+      }
+      const checkState = progress && 'ore' in progress ? withOre(baseCheck, progress.ore) : baseCheck;
+      const check = progress ? { ...original, soil_mJ: progress.soil_mJ, ...(progress.stock_mJ ? { stock_mJ: progress.stock_mJ } : { stock_mJ: undefined }), state: checkState } : { ...original, state };
       const result = startBuild(site, check, spec, step.design_id, t);
-      if (result.stop) refuse(result.stop === 'design_not_found' ? 404 : 409, result.stop);
+      if (result.stop) {
+        throw refusal(result.stop === 'design_not_found' ? 404 : 409, result.stop, {
+          ...(result.detail?.why && { reason: result.detail.why }),
+          ...(result.detail && { detail: result.detail }),
+        });
+      }
+    }
+    if (direct && step?.kind === 'refine') {
+      const progress = refineAt(original, cutoff);
+      const checkState = { ...state };
+      if (progress) {
+        if (progress.ore) checkState.ore = progress.ore;
+        else delete checkState.ore;
+        if (progress.stock) checkState.stock = progress.stock;
+        else delete checkState.stock;
+      }
+      const check = progress ? { ...original, ...(progress.stock_mJ ? { stock_mJ: progress.stock_mJ } : { stock_mJ: undefined }), state: checkState } : { ...original, state };
+      const result = startRefine(site, check, spec, step, t);
+      if (result.stop) {
+        throw refusal(409, result.stop, {
+          ...(result.detail?.why && { reason: result.detail.why }),
+          ...(result.detail && { detail: result.detail }),
+        });
+      }
     }
     settleNow(site, original, cutoff);
     const segmentNow = original.plan?.[planIndex(original.plan, cutoff)];
@@ -2965,6 +3492,123 @@ export async function makeWorld(store, providers, {
     schedule();
     const warnings = program ? startWarnings(site, original, program, t) : [];
     return { ...record(changed, t, owner), ...(warnings.length && { warnings }) };
+  }
+
+  // A player drove their own idle machine by hand in the browser (the rover
+  // physics there) and parked it. The server takes where it stopped and what
+  // it spent: the battery falls by exactly that, and a 'drive' meter row says
+  // so, so the books still add up. What it spent is never less than rolling
+  // the same distance on level ground would cost, so a hand drive is not a
+  // free teleport; it is never more than the battery held.
+  const MAX_MANUAL_DRIVE_M = 1500;
+  const MANUAL_PATH_STEP_M = 2;
+  const roundMm = (n) => Math.round(n * 1000) / 1000 || 0;
+  function manualDrive(owner, id, body) {
+    mayOrder(owner);
+    const original = lookup(id), site = siteFor(original.site), t = now();
+    if (original.owner.id !== owner.id) refuse(403, 'not_owner');
+    if (original.kind !== 'machine' || original.deployed === false) refuse(409, 'not_a_machine');
+    if (original.designHold) refuse(409, 'invalid_design');
+    if (original.booksHold) refuse(409, 'books_error');
+    const pos = body?.pos, heading = body?.heading, energy_J = body?.energy_J, rawPath = body?.path;
+    if (!Array.isArray(pos) || pos.length !== 2 || !pos.every(Number.isFinite)) {
+      throw refusal(400, 'bad_input', { field: 'pos', reason: 'expected [x, z] in metres' });
+    }
+    if (!Number.isFinite(heading)) throw refusal(400, 'bad_input', { field: 'heading', reason: 'expected degrees' });
+    if (!Number.isFinite(energy_J) || energy_J < 0) throw refusal(400, 'bad_input', { field: 'energy_J', reason: 'expected joules, zero or more' });
+    if (rawPath !== undefined && (!Array.isArray(rawPath) || rawPath.length > 200 ||
+      !rawPath.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))) {
+      throw refusal(400, 'bad_input', { field: 'path', reason: 'expected up to 200 [x, z] points' });
+    }
+    writable(t, original, null);
+    const cutoff = Math.min(t, cutoffOf(original));
+    // Only a machine standing still with nothing to do: a running program owns its wheels.
+    const busy = original.program || original.resume || original.link || site.charging.has(id) ||
+      (original.plan ?? []).some((s) => s.t1 > cutoff && s.kind !== 'waiting');
+    if (busy) throw refusal(409, 'busy', { reason: 'it is running a program; stop it first' });
+    const spec = model(original.design_id);
+    if (!spec || !(spec.drive_W > 0)) refuse(409, 'no_drive');
+    const endPos = [roundMm(pos[0]), roundMm(pos[1])];
+    const terrain = site.provider.bounds, r = radiusOf(original, spec);
+    const inBounds = (p) => !terrain || (p[0] - r >= terrain[0] && p[1] - r >= terrain[1] && p[0] + r <= terrain[2] && p[1] + r <= terrain[3]);
+    if (!inBounds(endPos)) {
+      throw refusal(409, 'out_of_bounds', { field: 'pos', reason: 'outside the site' });
+    }
+    if (!mayStand(site, original, spec, endPos)) throw refusal(409, 'no_entry', { field: 'pos', reason: 'another owner\'s land' });
+    const state = checkpointAt(original, cutoff);
+    const waypoints = [state.pos];
+    for (const p of rawPath ?? []) {
+      const q = [roundMm(p[0]), roundMm(p[1])];
+      if (!inBounds(q)) throw refusal(409, 'out_of_bounds', { field: 'path', reason: 'outside the site' });
+      if (distance(waypoints[waypoints.length - 1], q) > 0.05) waypoints.push(q);
+    }
+    if (distance(waypoints[waypoints.length - 1], endPos) > 0.05 || waypoints.length === 1) waypoints.push(endPos);
+    const lessor = site.lessor(original.id);
+    const stonesIn = site.provider.obstacles;
+    let moved = 0;
+    for (let i = 0; i < waypoints.length - 1; i++) {
+      const a = waypoints[i], b = waypoints[i + 1], segLen = distance(a, b);
+      moved += segLen;
+      if (moved > MAX_MANUAL_DRIVE_M) {
+        throw refusal(409, 'too_far', { reason: 'farther than one hand drive may cover' });
+      }
+      const steps = Math.max(1, Math.ceil(segLen / MANUAL_PATH_STEP_M));
+      let stones = null;
+      if (stonesIn && segLen > 0) {
+        const near = stonesIn(Math.min(a[0], b[0]) - r, Math.min(a[1], b[1]) - r, Math.max(a[0], b[0]) + r, Math.max(a[1], b[1]) + r);
+        for (const s of near) if (Math.hypot(s.x - state.pos[0], s.z - state.pos[1]) >= s.radius + r) (stones ??= []).push(s);
+      }
+      for (let k = 1; k <= steps; k++) {
+        const u = k / steps, mx = a[0] + (b[0] - a[0]) * u, mz = a[1] + (b[1] - a[1]) * u;
+        if (!inBounds([mx, mz])) throw refusal(409, 'out_of_bounds', { field: 'pos', reason: 'outside the site' });
+        if (!mayStand(site, original, spec, [mx, mz])) throw refusal(409, 'no_entry', { field: 'pos', reason: 'another owner\'s land' });
+        if (site.ground.materialAt(mx, mz) === 'ice' || site.ground.baseMaterialAt(mx, mz) === 'ice') {
+          throw refusal(409, 'blocked', { reason: 'cannot drive across ice' });
+        }
+        if (stones) {
+          for (const s of stones) if (Math.hypot(s.x - mx, s.z - mz) < s.radius + r) refuse(409, 'blocked');
+        }
+      }
+      if (blockedRoute(site, original, r, a, b, false, undefined, lessor)) refuse(409, 'blocked');
+    }
+    const loadKg = publicState(state).load_kg;
+    const loose = driveRates(spec, loadKg, 'loose')(0);
+    const graded = driveRates(spec, loadKg, 'graded')(0);
+    const maxSpeed = Math.min(12, Math.max((graded.speed_mps || 0) * 3, 6));
+    const lastAt = Math.max(original.manualDriveAt ?? 0, original.plan?.at(-1)?.t1 ?? 0, original.state?.t ?? 0);
+    if (lastAt > 0) {
+      const elapsedS = Math.max(0, (t - lastAt) / 1000);
+      if (moved > maxSpeed * elapsedS + 2) {
+        throw refusal(409, 'too_fast', { reason: 'farther than the machine could drive in that time' });
+      }
+    }
+    const floorJPerM = loose.speed_mps > 0 && Number.isFinite(loose.Wh_per_m) ? loose.Wh_per_m * 3600
+      : graded.speed_mps > 0 && Number.isFinite(graded.Wh_per_m) ? graded.Wh_per_m * 3600
+      : 0.15 * 3.721 * (spec.mass_kg + loadKg);
+    const floor_mJ = Math.ceil(floorJPerM * moved * 1000);
+    const held_mJ = millijoules(state.battery_Wh);
+    if (floor_mJ > held_mJ) throw refusal(409, 'no_charge', { reason: 'the battery holds less than that drive takes' });
+    const spent_mJ = Math.min(held_mJ, Math.max(floor_mJ, Math.round(energy_J * 1000)));
+    settleNow(site, original, cutoff);
+    const changed = transact(() => {
+      const settled = finish(site, original, cutoff);
+      const end = settled.thing.state;
+      const battery_mJ = Math.max(0, millijoules(end.battery_Wh) - spent_mJ);
+      const normHeading = Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0;
+      const driven = { ...settled.thing, due: null, wait: null, manualDriveAt: t,
+        state: { ...end, pos: endPos, heading: normHeading, battery_Wh: battery_mJ / MJ_PER_WH },
+        pending_mJ: (settled.thing.pending_mJ ?? 0) + spent_mJ };
+      const rows = [...settled.meterRows];
+      if (spent_mJ && t >= site.meterStart) {
+        rows.push({ site: site.id, owner_id: original.owner.id, thing_id: original.id, sol: marsTime(t).sol, kind: 'drive', mJ: spent_mJ, ms: 0 });
+      }
+      write(site, t, driven, { ...settled, meterRows: rows,
+        energy: { ...settled.energy, owner_id: original.owner.id, thing_id: original.id, spent_J: (settled.energy?.spent_J ?? 0) + spent_mJ / 1000 },
+        cut: cutoff });
+      return driven;
+    });
+    schedule();
+    return record(changed, t, owner);
   }
 
   // A machine built on Mars starts with an empty battery and cannot drive to a charger:
@@ -3036,7 +3680,7 @@ export async function makeWorld(store, providers, {
     }
     const row = transact(() => {
       // A source changing hands can end permission for approaches to its port.
-      const spec = model(before.design_id), port = isBank(before, spec) || before.kind === 'placement' && spec.hopper_m3 > 0;
+      const spec = model(before.design_id), port = isBank(before, spec) || before.kind === 'placement' && (spec.hopper_m3 > 0 || spec.tank_m3 > 0);
       const plot = port && site.land.at(...before.state.pos).find((p) => p.kind === 'plot');
       const visits = plot ? site.positions.find(machineFootprints(plot.rect), null).filter((key) => {
         const visitor = site.things.get(key);
@@ -3122,8 +3766,9 @@ export async function makeWorld(store, providers, {
       existing.state.heading === entry.heading && distance(existing.state.pos, entry.pos) === 0) return;
     if (remove?.kind === 'machine') {
       const { settled, options } = settle(remove);
-      // Soil is never destroyed: a machine that still carries some stays, stopped.
-      if (settled.thing.state.soil[0] + settled.thing.state.soil[1] > EPS) {
+      // Cargo is never destroyed: a machine that still carries soil, ore, or stock stays, stopped.
+      const st = settled.thing.state;
+      if (st.soil[0] + st.soil[1] > EPS || Boolean(sanitizeOre(st.ore)) || stockMass_kg(st.stock) > EPS) {
         if (remove.program || remove.plan?.length) write(site, time, stopped(settled.thing, 'cancelled'), options);
       } else write(site, time, null, { ...options, removed: remove.id });
       release(remove);
@@ -3133,12 +3778,19 @@ export async function makeWorld(store, providers, {
       write(site, time, newThing({ ...entry, time, seeded: entry.kind === 'machine',
         battery_Wh: capacity * (entry.battery_fraction ?? 1) }));
     } else {
-      const spec = model(entry.design_id), fabricator = isFabricator(existing, spec);
+      const spec = model(entry.design_id), fabricator = isFabricator(existing, spec), refinery = isRefinery(existing, spec);
       // Wait for room before applying a correction that reduces capacity.
-      // A seed must never erase stock or an unfinished build.
-      if (volumeOf(binAt(site, existing, time).state.soil) > spec.hopper_m3 + EPS ||
+      // A seed must never erase stock or an unfinished build or refining batch.
+      const heldState = binAt(site, existing, time).state, heldPub = publicState(heldState);
+      const heldSolidKg = heldPub.load_kg - stockMass_kg(heldState.stock, { phase: 'fluid' });
+      const oldSpec = model(existing.design_id);
+      if (heldPub.load_m3 > spec.hopper_m3 + EPS ||
+          heldSolidKg > spec.hopper_kg + EPS ||
+          ((heldPub.fluid_m3 ?? 0) > (spec.tank_m3 ?? 0) + EPS && (spec.tank_m3 ?? 0) < (oldSpec.tank_m3 ?? 0)) ||
           energyAt(site, existing, time) > spec.battery_Wh + EPS ||
-          !fabricator && (existing.fabrication || existing.program)) return;
+          !fabricator && existing.fabrication ||
+          !refinery && existing.refining ||
+          !fabricator && !refinery && existing.program) return;
       closeCharges(site, existing.id, time);
       const source = settleSource(site, site.things.get(entry.id), time);
       const { settled, options } = settle(source);
@@ -3237,7 +3889,7 @@ export async function makeWorld(store, providers, {
     const previous = parcel.owner.id;
     const affected = new Set(site.positions.find(machineFootprints(parcel.rect), null).filter((key) => {
       const thing = site.things.get(key);
-      if (thing.kind !== 'machine' && !thing.fabricator_W || thing.owner.id === owner.id || !thing.plan?.length) return false;
+      if (thing.kind !== 'machine' && !thing.fabricator_W && !thing.refinery_W || thing.owner.id === owner.id || !thing.plan?.length) return false;
       return (thing.owner.id === previous || site.lessor(key) === previous || thing.visit?.plot === id) &&
         pathMeets(site, thing, parcel.rect, time);
     }));
@@ -3457,7 +4109,7 @@ export async function makeWorld(store, providers, {
   function wireTile(tile) {
     let json = wireTiles.get(tile);
     if (!json) {
-      const { tx, tz, cells, ...layers } = encodeTile(tile);
+      const { tx, tz, cells, spoil: _spoil, ...layers } = encodeTile(tile);
       for (let i = 1; i < cells.length; i += 3) {
         cells[i] = round(cells[i]);
         cells[i + 1] = round(cells[i + 1]);
@@ -3574,7 +4226,7 @@ export async function makeWorld(store, providers, {
   function rowJson(site, thing, time) {
     const source = !thing.designHold && !thing.program &&
       (site.charging.has(thing.id) || thing.kind === 'placement' && model(thing.design_id).battery_Wh);
-    if (source || thing.resume || thing.fabrication || site.feeds.has(thing.id)) {
+    if (source || thing.resume || thing.fabrication || thing.refining || site.feeds.has(thing.id)) {
       const { current, next, ...data } = record(thing, time).thing;
       return JSON.stringify(data);
     }
@@ -3664,11 +4316,18 @@ export async function makeWorld(store, providers, {
   }
 
   // `limits`: SCAN for a public read (the routes pass it), SCAN_ANY for the engine's own callers.
-  function scan(id, pos, count = 9, spacing = 1, limits = SCAN_ANY) {
+  function scan(id, pos, count = 9, spacing = 1, limits = SCAN_ANY, options = {}) {
     const site = siteFor(id);
     // Nodes of the lattice, at a bounded cost (world-scan.js). Nothing is caught up for a
     // read: the ground is the engine's as it stands, which the scheduler keeps up to date.
     needPoint(pos);
+    const opts = options ?? {};
+    if (opts.depth_m !== undefined && !(Number.isFinite(opts.depth_m) && opts.depth_m >= 0 && opts.depth_m <= 10)) {
+      badInput('depth_m', 'expected a depth from 0 to 10 m');
+    }
+    if (opts.include_minerals !== undefined && typeof opts.include_minerals !== 'boolean') {
+      badInput('include_minerals', 'expected true or false');
+    }
     const grid = scanGrid(pos, count, spacing, limits);
     if (!grid) {
       const detail = { max_count: limits.max_count, max_sparse_count: limits.max_sparse_count, min_spacing_m: limits.min_spacing_m, max_spacing_m: limits.max_spacing_m };
@@ -3681,9 +4340,54 @@ export async function makeWorld(store, providers, {
     if (!point(origin) || !point(far)) needPoint(null);
     const time = now(), ground = site.stale ? site.ground : site.live;
     observedThrough = Math.max(observedThrough, time);
-    site.scanner ??= makeScanner(site.provider);
+    site.scanner ??= makeScanner(site.provider, site.minerals);
+    const extra = site.scanner.assay
+      ? site.scanner.assay(grid, ground, { include_minerals: Boolean(opts.include_minerals), depth_m: opts.depth_m ?? 0 })
+      : null;
     return { time, seq: site.seq, origin, count, spacing_m: grid.step * LATTICE_M,
-      ground_time: site.stale || !Number.isFinite(site.at) ? null : Math.min(site.at, time), cells: site.scanner.cells(grid, ground) };
+      ground_time: site.stale || !Number.isFinite(site.at) ? null : Math.min(site.at, time),
+      cells: site.scanner.cells(grid, ground), ...(extra && extra) };
+  }
+
+  function minerals(id, options = {}) {
+    const site = siteFor(id);
+    const opts = options ?? {};
+    if (opts.pos !== undefined) needPoint(opts.pos);
+    if (opts.radius_m !== undefined && !(Number.isFinite(opts.radius_m) && opts.radius_m >= 10 && opts.radius_m <= 50000)) {
+      badInput('radius_m', 'expected 10 to 50000 m');
+    }
+    if (opts.bbox !== undefined) {
+      if (!(Array.isArray(opts.bbox) && opts.bbox.length === 4 &&
+          opts.bbox.every(Number.isFinite) && opts.bbox[2] > opts.bbox[0] && opts.bbox[3] > opts.bbox[1] &&
+          (opts.bbox[2] - opts.bbox[0] >= 1 || opts.bbox[3] - opts.bbox[1] >= 1))) {
+        badInput('bbox', 'expected [x0, z0, x1, z1] with x1 > x0, z1 > z0 and span >= 1 m');
+      }
+      needPoint([opts.bbox[0], opts.bbox[1]]);
+      needPoint([opts.bbox[2], opts.bbox[3]]);
+    }
+    if (opts.step_m !== undefined && !(Number.isFinite(opts.step_m) && opts.step_m >= 5 && opts.step_m <= 5000)) {
+      badInput('step_m', 'expected 5 to 5000 m');
+    }
+    if (opts.depth_m !== undefined && !(Number.isFinite(opts.depth_m) && opts.depth_m >= 0 && opts.depth_m <= 10)) {
+      badInput('depth_m', 'expected 0 to 10 m');
+    }
+    if (opts.mineral !== undefined && !isMineralKey(opts.mineral)) {
+      badInput('mineral', 'expected one of ' + MINERAL_KEYS.join(', '), { allowed: MINERAL_KEYS });
+    }
+    return {
+      time: now(),
+      site: id,
+      minerals: MINERALS,
+      zones: site.minerals.zones(),
+      grid: site.minerals.regionalGrid({
+        ...(opts.pos && { pos: opts.pos }),
+        ...(opts.radius_m !== undefined && { radius_m: opts.radius_m }),
+        ...(opts.bbox && { bbox: opts.bbox }),
+        ...(opts.step_m !== undefined && { step_m: opts.step_m }),
+        depth_m: opts.depth_m ?? 0.5,
+        ...(opts.mineral && { mineral: opts.mineral }),
+      }),
+    };
   }
 
   // `rows: 'compact'` leaves out what a reader of many rows rarely needs and pays for
@@ -3721,7 +4425,7 @@ export async function makeWorld(store, providers, {
   }
 
   function command(owner, id, action) {
-    if (!(validAction(action, true) || validBuild(action) || validEscapeDig(action)) ||
+    if (!(validAction(action, true) || validBuild(action) || validRefine(action) || validEscapeDig(action)) ||
         ['wait', 'load'].includes(action.kind) || action.on_full !== undefined) throw refusal(400, 'bad_input', commandProblem(action));
     return changeProgram(owner, id, action.kind === 'deploy' ? null : [action], action.kind === 'deploy', true);
   }
@@ -3746,7 +4450,7 @@ export async function makeWorld(store, providers, {
       const time = now(), found = [];
       for (const site of siteId === undefined ? sites.values() : [siteFor(siteId)]) {
         for (const thing of site.things.values()) {
-          if ((thing.kind === 'machine' || thing.fabricator_W) && thing.owner.id === founder && thing.id > after) found.push(thing);
+          if ((thing.kind === 'machine' || thing.fabricator_W || thing.refinery_W) && thing.owner.id === founder && thing.id > after) found.push(thing);
         }
       }
       found.sort((a, b) => compareIds(a.id, b.id));
@@ -3780,11 +4484,98 @@ export async function makeWorld(store, providers, {
     }, 2000);
     heartbeat.unref();
   }
+  function cachedChunkExport(site, c) {
+    const hit = site.voxelCache.get(c.key);
+    if (hit && hit.rev === c.rev) return { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, b64: hit.b64 };
+    const b64 = rleToBase64(encodeChunkRLE(c.data));
+    site.voxelCache.set(c.key, { rev: c.rev, b64 });
+    return { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, b64 };
+  }
+
+  // The voxel chunks round a point: every 8 m chunk that differs from the
+  // virgin ground, as RLE bytes in base64 (shared/voxels.js), by (cx, cy, cz).
+  function voxelsText(id, pos, radius = 256) {
+    const site = siteFor(id);
+    needPoint(pos);
+    if (!(Number.isFinite(radius) && radius > 0 && radius <= VOXEL_LIMITS.radius_m)) {
+      badInput('radius_m', `expected a number above 0 and up to ${VOXEL_LIMITS.radius_m} m`, { max: VOXEL_LIMITS.radius_m });
+    }
+    const [x, z] = pos;
+    let list = site.voxels.chunksInBox(x - radius, z - radius, x + radius, z + radius);
+    let truncated = false;
+    if (list.length > VOXEL_LIMITS.max_chunks_read) {
+      truncated = true;
+      list.sort((a, b) => {
+        const da = Math.hypot((a.cx + 0.5) * 8 - x, (a.cz + 0.5) * 8 - z);
+        const db = Math.hypot((b.cx + 0.5) * 8 - x, (b.cz + 0.5) * 8 - z);
+        return da - db || a.cx - b.cx || a.cy - b.cy || a.cz - b.cz;
+      });
+      list = list.slice(0, VOXEL_LIMITS.max_chunks_read);
+    }
+    list.sort((a, b) => a.cx - b.cx || a.cy - b.cy || a.cz - b.cz);
+    const chunks = list.map((c) => cachedChunkExport(site, c));
+    return JSON.stringify({ time: now(), seq: site.seq, terrain: { name: site.terrain.name, version: site.terrain.version },
+      center: [x, z], radius_m: radius, ...(truncated && { truncated: true }), chunks });
+  }
+
+  // A dig or a placement in 3D, by a shape (shared/voxels.js). Allowed on the
+  // caller's own land, or anywhere on a test server (ADF_DEV_PLACE).
+  function editVoxels(caller, id, body) {
+    if (!caller) refuse(401, 'auth_required');
+    mayOrder(caller);
+    const site = siteFor(id);
+    const op = body?.op;
+    if (op !== 'dig' && op !== 'place') badInput('op', 'expected dig or place');
+    const { spec, box } = voxelSpec(body.spec, op);
+    // Reject oversized volumes up front before visiting voxels or snapshotting chunks.
+    const estLimit = spec.shape === 'box' || spec.shape === 'voxels' ? VOXEL_LIMITS.voxels : VOXEL_LIMITS.voxels * 2;
+    const estVoxels = estimateShapeVoxels(spec);
+    if (estVoxels > estLimit) {
+      badInput('spec', `shape spans ~${estVoxels} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
+    }
+    // Bound vertical edits to a realistic band around the virgin surface so callers
+    // cannot allocate arbitrary chunks kilometres above or below Mars.
+    const surfaceY = site.voxels.virginHeightAt((box[0] + box[3]) * 0.5, (box[2] + box[5]) * 0.5);
+    if (box[1] < surfaceY - VOXEL_LIMITS.min_below_m || box[4] > surfaceY + VOXEL_LIMITS.max_above_m) {
+      badInput('spec', `vertical bounds must stay within ${VOXEL_LIMITS.min_below_m} m below to ${VOXEL_LIMITS.max_above_m} m above the surface`);
+    }
+    if (!devPlacement) {
+      const rect = [box[0], box[2], box[3], box[5]];
+      const own = site.land.mayWork(caller.id, rect);
+      if (!own || caller.id !== founder && site.land.closedIn(caller.id, rect).length) refuse(403, 'forbidden');
+    }
+    const time = now();
+    writable(time, null, null, site.id);
+    return transact(() => {
+      const seq = db.peekSeq();
+      guardVoxels(site, [box[0], box[2], box[3], box[5]]);
+      const result = op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
+      const count = op === 'dig' ? result.removedCount : result.placedCount;
+      if (count > VOXEL_LIMITS.voxels) badInput('spec', `changes ${count} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
+      if (result.touchedChunks.length > VOXEL_LIMITS.max_chunks_edit) {
+        badInput('spec', `touches ${result.touchedChunks.length} chunks; at most ${VOXEL_LIMITS.max_chunks_edit} a call`, { max: VOXEL_LIMITS.max_chunks_edit });
+      }
+      if (!devPlacement && site.voxels.stats().chunks > VOXEL_LIMITS.max_site_chunks) {
+        refuse(429, 'rate_limit');
+      }
+      let chunks = [], at = site.seq;
+      if (result.touchedChunks.length) {
+        const { rows, deltas } = voxelRows(site, result.touchedChunks, seq);
+        const b = result.bounds;
+        at = publish(site, time, { v: 2, things: [], box: [b[0], b[2], b[3], b[5]], voxels: deltas }, '__voxels__');
+        db.writeVoxels(site.id, rows);
+        chunks = deltas;
+      }
+      return { ok: true, seq: at, time, op, ...(op === 'dig' ? { removedCount: count } : { placedCount: count }),
+        volume_m3: result.volume_m3, ...(op === 'dig' && { materials: result.materials }), bounds: result.bounds, chunks };
+    });
+  }
+
   schedule();
   return {
-    enabled: true, mode, epoch, land, limits: { budget, land: landConfig }, founder: { id: founder, name: 'FOUNDER' },
+    enabled: true, mode, epoch, rateScale, land, limits: { budget, land: landConfig }, founder: { id: founder, name: 'FOUNDER' },
     runTurn, wake: schedule, add, landShips, moveLanding, setOwner, setParcelOwner, chargePlanning, checkMarketWrite, atomic, closeEnergyOrder, closeSoilOrder, gridEnergyReserved,
-    gridEndpoint, gridHasGeneration, gridPowerIds, socketIds, recheckSocket, settleGridPowerSource, settleGridPower, gridElapsed, gridTransfer, snapshot, tiles, tilesText, connect, scan, near, list, devPlacement, time: now, changesText, region,
+    gridEndpoint, gridHasGeneration, gridPowerIds, socketIds, recheckSocket, settleGridPowerSource, settleGridPower, gridElapsed, gridTransfer, snapshot, tiles, tilesText, connect, scan, minerals, near, list, devPlacement, time: now, changesText, region,
     /**
      * An owner's banks at a site, read-only: from the power roster, and the banks held
      * for an invalid design or a books error (frozen, their energy still the owner's).
@@ -3827,6 +4618,13 @@ export async function makeWorld(store, providers, {
       }
       return energy;
     },
+    /** Every thing's battery at a site at `time`, settled as a read would show it: Map(id -> mJ). */
+    batteryLevels(id, time = now()) {
+      const site = siteFor(id), levels = new Map();
+      for (const thing of site.things.values()) levels.set(thing.id, millijoules(record(thing, time).state.battery_Wh ?? 0));
+      for (const thing of site.frozenBanks.values()) if (!levels.has(thing.id)) levels.set(thing.id, millijoules(thing.state.battery_Wh ?? 0));
+      return levels;
+    },
     energyNow(id, time = now()) {
       const site = siteFor(id), rows = [];
       for (const source of powerSources(site)) sourceMeter(site, source, time, rows);
@@ -3834,6 +4632,7 @@ export async function makeWorld(store, providers, {
         const cut = Math.min(time, cutoffOf(thing));
         machineMeter(site, thing, cut, rows);
         buildMeter(site, thing, cut, rows);
+        refineMeter(site, thing, cut, rows);
       }
       return rows;
     },
@@ -3877,7 +4676,7 @@ export async function makeWorld(store, providers, {
         if (owner !== undefined && site.things.get(source)?.owner.id !== owner) continue;
         for (const [thing_id, { segment, cutoff }] of periods) {
           if (segment === quoting?.leg) continue;
-          if ((segment.kind === 'charge' || segment.kind === 'build' || segment.power.tag?.kind === 'energy') &&
+          if ((segment.kind === 'charge' || segment.kind === 'build' || segment.kind === 'refine' || segment.power.tag?.kind === 'energy') &&
             cutoff > segment.t0) legs.push({ ...segment, cutoff, thing_id });
         }
       }
@@ -3895,7 +4694,8 @@ export async function makeWorld(store, providers, {
       observedThrough = Math.max(observedThrough, time);
       return record(lookup(id), time, owner);
     },
-    command, program, stop: (owner, id) => changeProgram(owner, id, null),
+    voxelsText, editVoxels,
+    command, program, manualDrive, stop: (owner, id) => changeProgram(owner, id, null),
     place(owner, id, input) {
       mayOrder(owner);
       if (!devPlacement) refuse(404, 'not_found');

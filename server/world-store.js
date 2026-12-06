@@ -1,4 +1,9 @@
+import { PUBLIC_MODEL } from './world-power.js';
+
 export function makeWorldStore(db, sql) {
+  // Only Mars v2 makes site_voxels, and Mars v2 brought the PUBLIC rules: a store that has the
+  // table before this runs has settled its sites under them, whether or not it recorded so.
+  const ranMarsV2 = Boolean(sql("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'site_voxels'").get());
   db.exec(`
     CREATE TABLE IF NOT EXISTS things (
       id TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT NOT NULL REFERENCES players(id),
@@ -27,6 +32,12 @@ export function makeWorldStore(db, sql) {
     CREATE TABLE IF NOT EXISTS site_checkpoints (
       site TEXT PRIMARY KEY, seq INTEGER NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS site_voxels (
+      site TEXT NOT NULL, cx INTEGER NOT NULL, cy INTEGER NOT NULL, cz INTEGER NOT NULL,
+      rev INTEGER NOT NULL, data BLOB NOT NULL,
+      PRIMARY KEY(site, cx, cy, cz)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS site_voxels_col ON site_voxels(site, cx, cz);
   `);
   const columns = (table) => sql('PRAGMA table_info(' + table + ')').all().map(({ name }) => name);
   if (!columns('site_events').includes('thing_id')) db.exec('ALTER TABLE site_events ADD COLUMN thing_id TEXT');
@@ -92,6 +103,12 @@ export function makeWorldStore(db, sql) {
   `);
   if (!columns('world_sites').includes('meter_time')) db.exec('ALTER TABLE world_sites ADD COLUMN meter_time INTEGER');
   if (!columns('world_sites').includes('meter_start')) db.exec('ALTER TABLE world_sites ADD COLUMN meter_start INTEGER');
+  if (!columns('world_sites').includes('rate_scale')) db.exec('ALTER TABLE world_sites ADD COLUMN rate_scale REAL NOT NULL DEFAULT 1');
+  // The PUBLIC reactor rules the site was settled under; null for sites stored before them.
+  if (!columns('world_sites').includes('public_model')) {
+    db.exec('ALTER TABLE world_sites ADD COLUMN public_model TEXT');
+    if (ranMarsV2) sql('UPDATE world_sites SET public_model = ?').run(PUBLIC_MODEL);
+  }
   const decode = ({ json }) => JSON.parse(json);
   let nextSeq = sql('SELECT coalesce(max(seq), 0) + 1 AS seq FROM site_events').get().seq;
   return {
@@ -152,12 +169,16 @@ export function makeWorldStore(db, sql) {
     },
     ownerMachines(owner, after, limit) {
       return sql(`SELECT id FROM things WHERE owner_id = ? AND id > ?
-        AND (json_extract(json, '$.kind') = 'machine' OR json_extract(json, '$.fabricator_W') > 0)
+        AND (json_extract(json, '$.kind') = 'machine' OR json_extract(json, '$.fabricator_W') > 0 OR json_extract(json, '$.refinery_W') > 0)
         ORDER BY id LIMIT ?`).all(owner, after, limit);
     },
-    site(site, name, version) {
-      sql('INSERT OR IGNORE INTO world_sites (site, provider, version) VALUES (?, ?, ?)').run(site, name, version);
-      return sql('SELECT provider, version, floor, meter_start, meter_time FROM world_sites WHERE site = ?').get(site);
+    site(site, name, version, rateScale = 1, publicModel = null) {
+      sql('INSERT OR IGNORE INTO world_sites (site, provider, version, rate_scale, public_model) VALUES (?, ?, ?, ?, ?)')
+        .run(site, name, version, rateScale, publicModel);
+      return sql('SELECT provider, version, floor, meter_start, meter_time, rate_scale, public_model FROM world_sites WHERE site = ?').get(site);
+    },
+    siteRateScale(site, rateScale, publicModel = null) {
+      sql('UPDATE world_sites SET rate_scale = ?, public_model = ? WHERE site = ?').run(rateScale, publicModel, site);
     },
     startMeter(site, time) {
       sql('UPDATE world_sites SET meter_start = ?, meter_time = ? WHERE site = ?').run(time, time, site);
@@ -179,8 +200,9 @@ export function makeWorldStore(db, sql) {
       const count = (table) => sql('SELECT count(*) AS n FROM ' + table + ' WHERE site = ?').get(site).n;
       const was = sql('SELECT provider, version FROM world_sites WHERE site = ?').get(site);
       const report = { site, from: was, to: { provider: name, version }, tiles: count('site_tiles'),
-        bites: count('site_bites') + count('world_bite_log'), plans: 0, things: count('things') };
+        bites: count('site_bites') + count('world_bite_log'), voxels: count('site_voxels'), plans: 0, things: count('things') };
       sql('DELETE FROM site_tiles WHERE site = ?').run(site);
+      sql('DELETE FROM site_voxels WHERE site = ?').run(site);
       sql('DELETE FROM site_bites WHERE site = ?').run(site);
       sql('DELETE FROM world_bite_log WHERE site = ?').run(site);
       const planKeys = ['plan_seq', 'current', 'next', 'advanceOnFinish', 'lease', 'leaseParts', 'resume'];
@@ -322,6 +344,22 @@ export function makeWorldStore(db, sql) {
       return sql(`SELECT seq, json FROM site_bites WHERE site = ?1 UNION ALL
         SELECT seq, json FROM world_bite_log WHERE site = ?1 ORDER BY seq`).all(site)
         .map(({ seq, json }) => ({ seq, ...JSON.parse(json) }));
+    },
+    // Voxel chunks that differ from the virgin ground, as RLE blobs (shared/voxels.js).
+    voxels(site) {
+      return sql('SELECT cx, cy, cz, rev, data FROM site_voxels WHERE site = ? ORDER BY cx, cy, cz').all(site)
+        .map((row) => ({ ...row, data: new Uint8Array(row.data) }));
+    },
+    // A chunk with no rle is back to virgin ground and its row goes.
+    writeVoxels(site, chunks) {
+      for (const { cx, cy, cz, rev, rle } of chunks) {
+        if (rle?.length) sql(`INSERT INTO site_voxels VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(site, cx, cy, cz)
+          DO UPDATE SET rev = excluded.rev, data = excluded.data`).run(site, cx, cy, cz, rev, rle);
+        else sql('DELETE FROM site_voxels WHERE site = ? AND cx = ? AND cy = ? AND cz = ?').run(site, cx, cy, cz);
+      }
+    },
+    deleteSiteVoxels(site) {
+      sql('DELETE FROM site_voxels WHERE site = ?').run(site);
     },
     logBites(site, seq, time, bites) {
       sql('INSERT INTO world_bite_log VALUES (?, ?, ?)').run(site, seq, JSON.stringify({ time, bites }));

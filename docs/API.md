@@ -241,7 +241,12 @@ null for players from before accounts. site: `"jezero"` | `"korolev"`.
          (the app shell sends it every 30 s). The response and GET /api/world carry
          presence: { viewers, agents }: people watching now, and agents that used
          MCP in the last 15 minutes.
-    GET /api/catalog -> { materials, fluids, battery_chem, solar_tech, motor, constants }
+    GET /api/catalog -> { materials, fluids, battery_chem, solar_tech, motor, fabricator, constants,
+                          isru_apparatus, raw_ores, feedstocks, refined_fluids, material_fabrication,
+                          apparatus_fabrication, part_fabrication, recipes }
+    GET /api/recipes -> { recipes, isru_apparatus, raw_ores, feedstocks, refined_fluids }
+                        recipes: { id: { name, apparatus, inputs, atmosphere_kg, outputs, vented, primary,
+                                         energy_MJ_per_batch, MJ_per_kg_primary, mass_balanced } }
 
 ## Designs
     POST   /api/designs/validate { design } or { id } -> stats   (saves nothing)
@@ -1052,7 +1057,7 @@ any route runs, so nothing prints or echoes it.
 out of the address before Express sees the request, and no error body carries
 it. Proxies and tunnels in front of the server are another matter: many log
 the full address of a request (for example `cloudflared` on a failed or
-cancelled request, or the ngrok inspector), and with it the key. Filter
+cancelled request, or a tunnel's local request inspector), and with it the key. Filter
 `adfk_[A-Za-z0-9_-]+` out of their logs, turn their request inspectors off,
 or have clients send the key in the `Authorization` header instead.
 
@@ -1492,7 +1497,7 @@ updated; nothing else breaks). `POST /api/session` answers 410.
 
 **Client address.** With `ADF_TRUST_PROXY=loopback`, the server accepts the
 rightmost address in `X-Forwarded-For` from its immediate loopback connection.
-Enable it for Tailscale Serve or ngrok when that local proxy is the only
+Enable it for Tailscale Serve or a local tunnel agent when that proxy is the only
 path to the game port and it overwrites the header or appends the verified
 client address last. If the proxies are chained, the final proxy must put the
 verified client address last. If you leave the setting unset, the server uses

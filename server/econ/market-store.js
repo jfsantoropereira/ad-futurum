@@ -65,6 +65,10 @@ export function makeMarketStore(db, sql, settlePayments) {
     CREATE TABLE IF NOT EXISTS econ_soil_costs (
       site TEXT PRIMARY KEY, dust REAL NOT NULL, regolith REAL NOT NULL, cost REAL NOT NULL, dust_cost REAL NOT NULL
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS econ_cancel_log (
+      player_id TEXT NOT NULL, site TEXT NOT NULL, kind TEXT NOT NULL, canceled_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS econ_cancel_log_player ON econ_cancel_log(player_id, site, canceled_at);
     CREATE TABLE IF NOT EXISTS econ_bank_moves (
       seq INTEGER PRIMARY KEY REFERENCES econ_ledger(seq),
       from_id TEXT NOT NULL, to_id TEXT NOT NULL, mJ INTEGER NOT NULL CHECK(mJ > 0)
@@ -174,6 +178,18 @@ export function makeMarketStore(db, sql, settlePayments) {
     excessLinks: (owner, site, limit) => sql(`SELECT id FROM econ_market WHERE site = ? AND
       (kind = 'grid_link' AND taker_id = ? OR kind = 'grid_redeem' AND owner_id = ?)
       ORDER BY id LIMIT -1 OFFSET ?`).all(site, owner, owner, limit),
+    openOrders: (owner, site, kind, time) => sql(`SELECT * FROM econ_market WHERE owner_id = ? AND site = ? AND kind = ?
+      AND taker_id IS NULL AND ${live} ORDER BY id`).all(owner, site, kind, time).map(row),
+    // Zero-fill cancels feed the repost cooldown and the hourly throttle.
+    // Rows older than the longest window are dropped as new ones arrive.
+    logCancel(owner, site, kind, time, keep_ms) {
+      sql('DELETE FROM econ_cancel_log WHERE player_id = ? AND canceled_at <= ?').run(owner, time - keep_ms);
+      sql('INSERT INTO econ_cancel_log VALUES (?, ?, ?, ?)').run(owner, site, kind, time);
+    },
+    lastCancel: (owner, site, kind) => sql(`SELECT max(canceled_at) AS time FROM econ_cancel_log
+      WHERE player_id = ? AND site = ? AND kind = ?`).get(owner, site, kind).time,
+    cancelWindow: (owner, site, kind, since) => sql(`SELECT count(*) AS n, min(canceled_at) AS oldest FROM econ_cancel_log
+      WHERE player_id = ? AND site = ? AND kind = ? AND canceled_at > ?`).get(owner, site, kind, since),
     postingCount: (owner, site, time) => sql(`SELECT count(*) AS n FROM econ_market WHERE owner_id = ? AND site = ?
       AND taker_id IS NULL AND ${live}`).get(owner, site, time).n,
     promised: (kind, asset, time, except = 0) => sql(`SELECT 1 FROM econ_market WHERE asset_kind = ? AND asset_id = ?
@@ -299,7 +315,15 @@ export function makeMarketStore(db, sql, settlePayments) {
     bankMove: (seq, from, to, mJ) => sql('INSERT INTO econ_bank_moves VALUES (?, ?, ?, ?)').run(seq, from, to, mJ),
     plots: (owner, site) => sql("SELECT json FROM world_parcels WHERE owner_id = ? AND site = ? AND kind = 'plot' ORDER BY id")
       .all(owner, site).map(({ json }) => JSON.parse(json)),
+    sitePlots: (site) => sql("SELECT id, owner_id FROM world_parcels WHERE site = ? AND kind = 'plot' ORDER BY id").all(site),
+    siteGroundwork: (site) => sql(`SELECT thing_id AS plot_id, coalesce(sum(mJ), 0) AS mJ FROM econ_meter
+      WHERE site = ? AND kind = 'groundwork' GROUP BY thing_id`).all(site),
     things: (owner, site) => sql('SELECT id FROM things WHERE owner_id = ? AND site = ? ORDER BY id').all(owner, site),
+    siteThings: (site) => sql(`SELECT id, owner_id, design_id,
+      coalesce(json_extract(json, '$.fabrication.feedstock_mJ'), json_extract(json, '$.fabrication.soil_mJ')) AS fab_soil_mJ
+      FROM things WHERE site = ? ORDER BY id`).all(site),
+    activeRentals: (site) => sql(`SELECT asset_id AS id, owner_id AS lessor_id, taker_id AS renter_id FROM econ_market
+      WHERE site = ? AND kind = 'rent' AND taker_id IS NOT NULL ORDER BY id`).all(site),
     design: (id) => sql('SELECT stats_json FROM design_stats WHERE design_id = ?').get(id),
   };
 }

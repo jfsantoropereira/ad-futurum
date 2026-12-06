@@ -97,9 +97,10 @@ const STREAM_RETRY_MOST_MS = 300000;
 // that says nothing for this long is held up on the way (a proxy that buffers it) and is left for polling.
 const STREAM_SILENT_MS = 40000;
 const BACKOFF_MOST_MS = 60000;        // the longest a refused page is left before it is asked for again
-const GROUND_M = 128;                 // the ground region
-const GROUND_FROM_M = 520;            // the camera this near its target before the ground is read
-const GROUND_KEEP = 4;                // regions held at once
+const GROUND_M = 128;                 // the ground region (server /tiles caps radius_m at 128)
+const GROUND_FROM_M = 1200;           // the camera this near its target before the ground is read
+const GROUND_KEEP = 32;               // regions held at once
+const VOXEL_RADIUS_M = Math.min(512, Math.max(GROUND_M, 256)); // voxel chunk fetch radius
 const TILE_M = 8;                     // the engine's tiles (shared/ground.js: 32 cells of 0.25 m)
 const DETAIL = { reach: 230, most: 10 };
 const QUALITY = { full: 1, phone: 0.75 };
@@ -191,6 +192,8 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
   }));
   for (const m of list) if (m.cargo) m.run = palletRun(base.layout.machines.find((x) => x.key === m.key)?.program, m.cargo);
   const byId = new Map(list.map((m) => [m.id, m]));
+  // Plans for ALL machines (both player and founder) so player digs apply to terrain even without a founder mesh in byId.
+  const knownPlans = new Map();
   const group = new THREE.Group();
   group.name = 'machines';
   const drops = [];                      // what gives back each mesh lent to the base
@@ -340,18 +343,20 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
   const asked = { pages: 0, streams: 0, refusedPages: 0, refusedStreams: 0, silentStreams: 0, moves: 0 };
   // regions: [{ centre, box, range (of the engine's tiles), live, at }]. live: read since the stream last had a gap, and kept up by it.
   // want: the place whose ground is wanted just now, or null. askAt: no ground is asked for before then.
-  const ground = { regions: [], token: 0, pending: [], done: new Set(), loading: false, marks: false, paintAt: 0, want: null, askAt: 0, fails: 0 };
-  const groundAsked = { tiles: 0, refusedTiles: 0 };
+  const ground = { regions: [], token: 0, pending: [], done: new Set(), loading: false, marks: false, paintAt: 0, want: null, askAt: 0, pollRefreshAt: 0, fails: 0 };
+  const groundAsked = { tiles: 0, refusedTiles: 0, voxels: 0 };
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const tileKey = (tx, tz) => tx + ':' + tz;
   const inBox = (b, box) => !(b[2] < box[0] || b[0] > box[2] || b[3] < box[1] || b[1] > box[3]);
   const liveAt = (b) => ground.regions.some((r) => r.live && inBox(b, r.box));
 
   function takeRow(row) {
-    const m = byId.get(row.id);
-    if (!m || row.kind !== 'machine') return;
-    m.row = row; m.known = true; m.dirty = true; m.legOf = null;
+    if (!row || row.kind !== 'machine') return;
+    knownPlans.set(row.id, row);
     if (ground.regions.length && row.plan_seq != null && row.plan?.length) queueBites(row);
+    const m = byId.get(row.id);
+    if (!m) return;
+    m.row = row; m.known = true; m.dirty = true; m.legOf = null;
   }
   function queueBites(row) {
     let plan;
@@ -375,7 +380,10 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     let n = 0;
     while (ground.pending.length && ground.pending[0].time <= until && n < 6) {
       const { key: _key, time: _time, thing_id: _id, plan_seq: _seq, ...bite } = ground.pending.shift();
-      try { terrain.ground.apply(bite); } catch { /* a bite this ground cannot take is left out */ }
+      try {
+        terrain.ground.apply(bite);
+        terrain.syncVoxelBite?.(bite);
+      } catch { /* a bite this ground cannot take is left out */ }
       if (bite.kind === 'grade' || bite.kind === 'pave') ground.marks = true;
       n++;
     }
@@ -390,7 +398,14 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
       applyBites(Math.max(now, event.prev.end));
     }
     for (const row of event.things ?? []) takeRow(row);
-    if (event.removed) { const m = byId.get(event.removed); if (m) { m.row = null; m.known = false; m.dirty = true; } }
+    if (Array.isArray(event.voxels) && event.voxels.length) {
+      try { terrain.applyVoxelChunks?.(event.voxels); } catch { /* skip malformed voxel delta */ }
+    }
+    if (event.removed) {
+      knownPlans.delete(event.removed);
+      const m = byId.get(event.removed);
+      if (m) { m.row = null; m.known = false; m.dirty = true; }
+    }
   }
 
   const closeStream = () => { link.stream?.close(); link.stream = null; };
@@ -400,7 +415,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     link.state = 'parked'; link.retryAt = performance.now() + wait; link.decided = true; link.fresh = false;
     // What was being followed is played out, with what its plans cut and tip on the way: nothing jumps back to where
     // the layout parks it. (When the engine answers again the ground is read again if anything was missed: read().)
-    link.held = offset !== null && list.some((m) => m.known);
+    link.held = offset !== null && (list.some((m) => m.known) || knownPlans.size > 0);
     if (link.held) { ground.token++; ground.loading = false; } else dropGround();
   }
   const following = () => link.state === 'live' || link.state === 'polling';
@@ -465,14 +480,34 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
         if (overdue(m, now)) { if ((row.plan_seq ?? null) === (m.row.plan_seq ?? null)) m.asked = m.row.plan_seq; else lost = true; }
       }
       if (!lost) {
-        for (const row of rows) if (byId.get(row.id)?.known === false) takeRow(row);
+        if (whole) {
+          for (const id of [...knownPlans.keys()]) if (!by.has(id)) knownPlans.delete(id);
+        }
+        for (const row of rows) {
+          if (row.kind !== 'machine') continue;
+          const m = byId.get(row.id);
+          if (m) {
+            if (!m.known) takeRow(row);
+          } else {
+            const prev = knownPlans.get(row.id);
+            if (!prev || (row.plan_seq ?? 0) > (prev.plan_seq ?? 0)) takeRow(row);
+          }
+        }
         return;
       }
     }
     if (moved) asked.moves++;
     for (const m of list) { m.known = false; m.row = null; m.dirty = true; }
+    knownPlans.clear();
     // The ground held is good only if nothing was missed: the same engine, the same page, and no event between the last one heard and this page.
-    if (head.epoch !== link.epoch || head.seq !== link.seq || moved) staleGround();
+    if (head.epoch !== link.epoch || moved) {
+      staleGround();
+    } else if (head.seq !== link.seq) {
+      if (link.state !== 'polling' || clock >= ground.pollRefreshAt) {
+        if (link.state === 'polling') ground.pollRefreshAt = clock + 15000;
+        staleGround();
+      }
+    }
     link.seq = head.seq; link.epoch = head.epoch; link.centre = head.center;
     for (const row of rows) takeRow(row);
     link.decided = true; link.held = true; link.fresh = true;
@@ -554,6 +589,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     ground.token++;
     ground.pending = []; ground.done.clear(); ground.regions = []; ground.loading = false;
     terrain.clearDig?.();
+    terrain.voxels?.clear();
     dropPaint();
   }
   /** The stream had a gap: what is held stays drawn, takes no more bites, and is read again when looked at. */
@@ -567,6 +603,18 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     ground.loading = true;
     const tiles = [];
     let bites = [], after = '';
+    // Fetch 3D voxel chunks alongside ground tiles (graceful on 404 or older server).
+    const voxPromise = (async () => {
+      groundAsked.voxels++;
+      try {
+        const vres = await get(`/api/sites/${site}/voxels?x=${centre[0]}&z=${centre[1]}&radius_m=${VOXEL_RADIUS_M}`);
+        if (vres?.ok) {
+          const vbody = await vres.json();
+          if (Array.isArray(vbody?.chunks)) return { chunks: vbody.chunks, truncated: !!vbody.truncated };
+        }
+      } catch { /* optional endpoint or offline: fall back to synced ground tiles */ }
+      return null;
+    })();
     // A region is some pages (more of them the more of its tiles have changed lately), and they count with the
     // stream's opening against what an address may read in a minute. A page that is refused or lost is asked for
     // again, when the server says or on a slowing beat, and the pages already read are kept: never at once, which
@@ -600,15 +648,26 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
       // (The camera has gone to look at other ground meanwhile: that is what is read, as soon as it is asked for.)
       if (!ground.want || Math.hypot(ground.want[0] - centre[0], ground.want[1] - centre[1]) > GROUND_M * 0.6) { ground.loading = false; ground.askAt = performance.now() + ASK_GAP_MS; return; }
     }
+    const voxRes = await voxPromise;
+    if (token !== ground.token || disposed) return;
     const box = [centre[0] - GROUND_M, centre[1] - GROUND_M, centre[0] + GROUND_M, centre[1] + GROUND_M];
+    const voxBox = [centre[0] - VOXEL_RADIUS_M, centre[1] - VOXEL_RADIUS_M, centre[0] + VOXEL_RADIUS_M, centre[1] + VOXEL_RADIUS_M];
     // The engine's tiles this read covers (the server answers for these, dug or not).
     const range = box.map((v) => Math.floor(v / TILE_M));
     const within = (r, tx, tz, pad = 0) => tx >= r.range[0] - pad && tx <= r.range[2] + pad && tz >= r.range[1] - pad && tz <= r.range[3] + pad;
     // A tile a region still kept up already holds is as the server has it, with the bites since: left alone.
     const keptUp = (tx, tz) => ground.regions.some((r) => r.live && within(r, tx, tz));
+    const hadStale = ground.regions.some((r) => !r.live);
+    // Apply authoritative voxel chunks BEFORE setTiles so authoritative columns skip redundant tile-to-voxel sync.
+    if (voxRes) {
+      terrain.applyVoxelChunks?.(voxRes.chunks, {
+        replaceBox: hadStale && !voxRes.truncated ? voxBox : null,
+        forceReplace: hadStale,
+      });
+    }
     // What a region read before the gap still shows here is put back; then the tiles as the server has them now.
     const old = [];
-    if (ground.regions.some((r) => !r.live)) {
+    if (hadStale) {
       const have = new Set(tiles.map((t) => tileKey(t.tx, t.tz)));
       for (let tx = range[0]; tx <= range[2]; tx++) for (let tz = range[1]; tz <= range[3]; tz++) if (!have.has(tileKey(tx, tz)) && !keptUp(tx, tz)) old.push({ tx, tz });
     }
@@ -618,7 +677,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     // (A region from before the gap that this one takes the place of is this one now.)
     ground.regions = ground.regions.filter((r) => r.live || Math.hypot(r.centre[0] - centre[0], r.centre[1] - centre[1]) > 16);
     ground.regions.push({ centre, box, range, live: true, at: performance.now() });
-    // The fifth region puts the oldest back to the site's own ground, but for what the others hold.
+    // Evict oldest regions beyond GROUND_KEEP back to the site's own ground, except where other regions overlap.
     while (ground.regions.length > GROUND_KEEP) {
       const out = ground.regions.reduce((a, r) => (r.at < a.at ? r : a));
       ground.regions.splice(ground.regions.indexOf(out), 1);
@@ -626,11 +685,12 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
       // (two tiles wider: a bite at the region's edge slumps a little way past it)
       for (let tx = out.range[0] - 2; tx <= out.range[2] + 2; tx++) for (let tz = out.range[1] - 2; tz <= out.range[3] + 2; tz++) if (!ground.regions.some((r) => within(r, tx, tz))) gone.push({ tx, tz });
       terrain.dropTiles(gone);
+      terrain.dropVoxelColumns?.(gone);
       ground.pending = ground.pending.filter((bite) => liveAt(biteBounds(bite)));
     }
     for (const bite of bites) if (liveAt(biteBounds(bite))) addBite(bite);
-    // Plans the stream has brought since that read was made.
-    for (const m of list) if (m.row?.plan_seq != null && m.row.plan?.length) queueBites(m.row);
+    // Plans the stream or snapshot has brought (for ALL machines: player + founder).
+    for (const row of knownPlans.values()) if (row?.plan_seq != null && row.plan?.length) queueBites(row);
     ground.marks = true;
     ground.loading = false;
   }
@@ -763,7 +823,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
       }
       ground.want = look.dist < GROUND_FROM_M ? [Math.round(look.x / 16) * 16, Math.round(look.z / 16) * 16] : null;
       // (Read where the camera has come to rest, or is going slowly: not every stretch of ground a flight passes over.)
-      if (link.state === 'live' && !ground.loading && ground.want && motion.rest >= REST_S && clock > ground.askAt) {
+      if (following() && !ground.loading && ground.want && motion.rest >= REST_S && clock > ground.askAt) {
         const snapped = ground.want;
         // The region being looked at: one that is kept up and has this place well inside it, or it is read.
         let held = null;
@@ -1034,7 +1094,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
       soil?.dispose(); pallets?.dispose(); bulbs?.dispose();
       for (const g of geometries) g.dispose();
       geometries.length = 0;
-      group.clear(); designs.clear(); list.length = 0; byId.clear();
+      group.clear(); designs.clear(); list.length = 0; byId.clear(); knownPlans.clear();
     },
   };
 }

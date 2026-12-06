@@ -1,8 +1,21 @@
 import { createHash } from 'node:crypto';
-import { massOf, EPS } from '../shared/sim/model.js';
+import { billOfMaterials } from '../shared/design.js';
+import { recipesProducing } from '../shared/refining.js';
+import { sanitizeOre, scaleOre, subtractOre, takeOreShare } from '../shared/resources.js';
+import { EPS, volumeOf } from '../shared/sim/model.js';
 import { chargeReading, MJ_PER_WH } from '../shared/sim/state.js';
 import { LANDING } from './landing.js';
 import * as power from './world-power.js';
+
+function withOre(state, ore) {
+  const clean = sanitizeOre(ore);
+  if (clean) return { ...state, ore: clean };
+  if ('ore' in state) {
+    const { ore: _drop, ...rest } = state;
+    return rest;
+  }
+  return state;
+}
 
 export const isFabricator = (thing, spec) => thing.kind === 'placement' && thing.deployed &&
   spec.fabricator_W > 0 && spec.hopper_m3 > 0 && spec.computer && spec.linked;
@@ -14,7 +27,12 @@ export function fabricatorPlot(site, thing) {
 }
 
 const rentedPlacement = (thing, plot, kind) => kind === 'placement' && plot.owner.id !== thing.owner.id;
-const apportioned = (whole, from, to) => Math.floor(whole * to) - Math.floor(whole * from);
+const apportioned = (whole, used, next, total) => {
+  if (!(whole > 0) || !(total > 0)) return 0;
+  const w = BigInt(whole), t = BigInt(total);
+  return Number((w * BigInt(next)) / t - (w * BigInt(used)) / t);
+};
+const bomOf = (design) => design.manufacturability ?? (design.parts ? billOfMaterials(design) : null);
 
 export function startBuild(site, thing, spec, designId, time) {
   if (!isFabricator(thing, spec)) return { stop: 'not_fabricator' };
@@ -24,12 +42,61 @@ export function startBuild(site, thing, spec, designId, time) {
   if (!design) return { stop: 'design_not_found' };
   const kind = design.kind === 'structure' ? 'placement' : 'machine';
   if (rentedPlacement(thing, plot, kind)) return { stop: 'placement_on_rented_plot' };
-  const mass = massOf(thing.state.soil), fraction = design.mass_kg / mass;
-  if (!(mass > 0) || design.mass_kg - mass > EPS) return { stop: 'no_soil' };
-  const total_mJ = Math.round(design.cost_J * 1000), soil_mJ = Math.floor((thing.soil_mJ ?? 0) * Math.min(1, fraction));
-  if (!(total_mJ > 0) || !Number.isSafeInteger(total_mJ + soil_mJ)) return { stop: 'design_too_large' };
-  return { design_id: designId, name: design.name, kind,
-    started: time, total_mJ, used_mJ: 0, soil_mJ, soil: thing.state.soil.map((v) => v * Math.min(1, fraction)) };
+  const bom = bomOf(design);
+  if (!bom?.isru_fabricable) {
+    return {
+      stop: 'earth_only_component',
+      detail: {
+        design_id: designId,
+        earth_only_kg: bom?.earth_only_kg ?? design.mass_kg,
+        earth_only_parts: bom?.earth_only_parts ?? [],
+        why: 'Earth-only components must be imported from Earth and cannot be fabricated locally',
+      },
+    };
+  }
+  const stock = thing.state.stock ?? {};
+  const missing = [];
+  for (const [resource, required_kg] of Object.entries(bom.feedstocks_kg ?? {})) {
+    if (!(required_kg > 0)) continue;
+    const available_kg = Number.isFinite(stock[resource]) && stock[resource] > 0 ? stock[resource] : 0;
+    if (required_kg - available_kg > EPS) {
+      missing.push({
+        resource,
+        required_kg,
+        available_kg,
+        deficit_kg: required_kg - available_kg,
+        recipes: recipesProducing(resource),
+      });
+    }
+  }
+  if (missing.length) {
+    return {
+      stop: 'missing_feedstock',
+      detail: {
+        design_id: designId,
+        missing,
+        why: 'fabricator lacks required refined feedstocks; raw regolith/dirt cannot be fabricated directly — refine ores first',
+      },
+    };
+  }
+  const feedstocks = {}, feedstocks_mJ = {};
+  let feedstock_mJ = 0;
+  for (const [resource, required_kg] of Object.entries(bom.feedstocks_kg ?? {})) {
+    if (!(required_kg > 0)) continue;
+    const have = stock[resource];
+    const take_kg = Math.min(have, required_kg);
+    const have_mJ = thing.stock_mJ?.[resource] ?? 0;
+    const take_mJ = required_kg >= have - EPS ? have_mJ : Math.floor(have_mJ * (required_kg / have));
+    feedstocks[resource] = take_kg;
+    feedstocks_mJ[resource] = take_mJ;
+    feedstock_mJ += take_mJ;
+  }
+  const total_mJ = Math.round(design.cost_J * 1000);
+  if (!(total_mJ > 0) || !Number.isSafeInteger(total_mJ + feedstock_mJ)) return { stop: 'design_too_large' };
+  return {
+    design_id: designId, name: design.name, kind,
+    started: time, total_mJ, used_mJ: 0, feedstock_mJ, feedstocks, feedstocks_mJ,
+  };
 }
 
 /**
@@ -37,7 +104,7 @@ export function startBuild(site, thing, spec, designId, time) {
  * arrives: { stop, reason, detail }, or null. `full` (a command, which runs at once) also
  * judges what may change before a program's step runs: the fabricator's plot and its
  * owner, and whether the design exists. Without it, only what never changes: the machine
- * is no fabricator, or the product is wider than any plot.
+ * is no fabricator, the product is wider than any plot, or it needs Earth-only parts.
  */
 export function buildRefusal(site, thing, spec, designId, { full = true } = {}) {
   if (!isFabricator({ ...thing, deployed: true }, spec)) {
@@ -64,6 +131,18 @@ export function buildRefusal(site, thing, spec, designId, { full = true } = {}) 
     return { stop: 'no_room', reason: 'the product is too wide for the fabricator\'s plot ever to hold it',
       detail: { design_id: designId, product_radius_m: radius, ...(plot && { plot: plot.id }), plot_side_m: Math.min(x1 - x0, z1 - z0), inset_m: inset } };
   }
+  const bom = bomOf(design);
+  if (!bom?.isru_fabricable) {
+    return {
+      stop: 'earth_only_component',
+      reason: 'this design contains Earth-only components that cannot be fabricated from Martian ISRU feedstocks',
+      detail: {
+        design_id: designId,
+        earth_only_kg: bom?.earth_only_kg ?? design.mass_kg,
+        earth_only_parts: bom?.earth_only_parts ?? [],
+      },
+    };
+  }
   return null;
 }
 
@@ -76,8 +155,47 @@ function progress(thing, draw) {
   const build = thing.fabrication;
   const used_mJ = build.used_mJ + draw;
   const from = build.used_mJ / build.total_mJ, to = used_mJ / build.total_mJ;
-  return { used_mJ, soil: thing.state.soil.map((v, i) => Math.max(0, v - build.soil[i] * (to - from))),
-    soil_mJ: (thing.soil_mJ ?? 0) - apportioned(build.soil_mJ, from, to) };
+  if (build.feedstocks) {
+    const stock = { ...(thing.state.stock ?? {}) };
+    const stock_mJ = { ...(thing.stock_mJ ?? {}) };
+    for (const [k, totalKg] of Object.entries(build.feedstocks)) {
+      const deltaKg = totalKg * to - totalKg * from;
+      const nextKg = (stock[k] ?? 0) - deltaKg;
+      if (nextKg > EPS) stock[k] = nextKg;
+      else delete stock[k];
+      const delta_mJ = apportioned(build.feedstocks_mJ?.[k] ?? 0, build.used_mJ, used_mJ, build.total_mJ);
+      const next_mJ = Math.max(0, (stock_mJ[k] ?? 0) - delta_mJ);
+      if (next_mJ > 0) stock_mJ[k] = next_mJ;
+      else delete stock_mJ[k];
+    }
+    return {
+      used_mJ,
+      soil: thing.state.soil,
+      soil_mJ: thing.soil_mJ ?? 0,
+      stock: Object.keys(stock).length ? stock : undefined,
+      stock_mJ: Object.keys(stock_mJ).length ? stock_mJ : undefined,
+    };
+  }
+  const soil = thing.state.soil.map((v, i) => Math.max(0, v - build.soil[i] * (to - from)));
+  const curOre = sanitizeOre(thing.state.ore);
+  let ore = null;
+  if (curOre && volumeOf(soil) > 1e-12) {
+    if (build.ore) {
+      ore = sanitizeOre(subtractOre(curOre, scaleOre(build.ore, Math.max(0, to - from))));
+    } else {
+      const beforeVol = volumeOf(thing.state.soil), afterVol = volumeOf(soil);
+      const usedShare = beforeVol > 0 ? Math.max(0, Math.min(1, (beforeVol - afterVol) / beforeVol)) : 1;
+      ore = sanitizeOre(takeOreShare(curOre, usedShare).remaining);
+    }
+  }
+  return {
+    used_mJ,
+    soil,
+    ...(curOre && { ore }),
+    soil_mJ: Math.max(0, (thing.soil_mJ ?? 0) - apportioned(build.soil_mJ, build.used_mJ, used_mJ, build.total_mJ)),
+    stock: thing.state.stock,
+    stock_mJ: thing.stock_mJ,
+  };
 }
 
 export function buildAt(thing, time) {
@@ -87,8 +205,15 @@ export function buildAt(thing, time) {
 }
 
 export function applyGridBuild(thing, mJ) {
-  const { used_mJ, soil, soil_mJ } = progress(thing, mJ);
-  return { ...thing, fabrication: { ...thing.fabrication, used_mJ }, state: { ...thing.state, soil }, soil_mJ };
+  const p = progress(thing, mJ);
+  const base = { ...thing.state, soil: p.soil };
+  if (p.stock) base.stock = p.stock;
+  else delete base.stock;
+  const state = 'ore' in p ? withOre(base, p.ore) : base;
+  const next = { ...thing, fabrication: { ...thing.fabrication, used_mJ: p.used_mJ }, state, soil_mJ: p.soil_mJ };
+  if (p.stock_mJ) next.stock_mJ = p.stock_mJ;
+  else delete next.stock_mJ;
+  return next;
 }
 
 export function buildMeter(site, thing, time, rows) {
@@ -99,7 +224,7 @@ export function buildMeter(site, thing, time, rows) {
   }
 }
 
-function* sourceFor(site, thing, time, roundMs) {
+export function* sourceFor(site, thing, time, roundMs) {
   const owner = thing.owner.id, roster = site.power.get(owner);
   if (!roster) return null;
   const bankIds = roster.bankIds ?? [];
@@ -161,7 +286,7 @@ function* placeProduct(site, thing, build, time) {
         if (!site.clearBuild(pos, radius, build.kind, time, thing.owner.id, plot.id)) continue;
         const id = 'built-' + createHash('sha256').update(JSON.stringify([thing.id, build.started])).digest('hex').slice(0, 32);
         return { product: { id, owner: thing.owner, site: site.id, name: build.name, design_id: build.design_id,
-          kind: build.kind, pos, time, plot: plot.id, embodied_mJ: build.total_mJ + build.soil_mJ } };
+          kind: build.kind, pos, time, plot: plot.id, embodied_mJ: build.total_mJ + (build.feedstock_mJ ?? build.soil_mJ ?? 0) } };
       }
     }
   }

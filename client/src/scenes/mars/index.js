@@ -64,7 +64,7 @@ const middle = (pts) => [pts.reduce((a, p) => a + p[0], 0) / pts.length, pts.red
  */
 function composeViews(id, layout, ground = () => 0) {
   const c = layout?.core, T = COMPOSE[id] || COMPOSE.jezero;
-  if (!c?.view || !Array.isArray(c.plaza)) return null;
+  if (!c?.view || !Array.isArray(c.plaza)) return layout?.views?.base ? { ...layout.views } : null;
   const [tx, tz] = c.view.toward, px = -tz, pz = tx;                   // down the avenue from the plaza; across it
   const P = (a, b = 0) => [c.plaza[0] + tx * a + px * b, c.plaza[1] + tz * a + pz * b];
   const turned = (yaw, t) => ({ yaw: (yaw + (t.turn || 0) + 360) % 360, pitch: t.pitch, dist: t.dist, fov: t.fov || null, up: t.up || 0 });
@@ -146,10 +146,14 @@ const framed = (s, aspect) => (aspect >= 1 && s.land ? s.land : s);
 const LIMITS = { minDist: 6, maxDist: 9000, minPitch: 2, maxPitch: 88, range: 2500, cx: 0, cz: 0 };
 /** The middle of everything in a layout and how far out it reaches, for the camera's limits. */
 function planExtent(layout) {
+  if (layout?.extent && Number.isFinite(layout.extent.cx) && Number.isFinite(layout.extent.cz) && Number.isFinite(layout.extent.range)) {
+    return { cx: layout.extent.cx, cz: layout.extent.cz, range: layout.extent.range };
+  }
   let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
   const take = (p) => { if (Array.isArray(p)) { x0 = Math.min(x0, p[0]); x1 = Math.max(x1, p[0]); z0 = Math.min(z0, p[1]); z1 = Math.max(z1, p[1]); } };
   for (const p of layout?.placements || []) take(p.pos);
   for (const a of layout?.areas || []) for (const q of a.polygon || []) take(q);
+  for (const v of Object.values(layout?.views || {})) { take(v?.at); take(v?.target); }
   if (!(x1 > x0)) return { cx: 0, cz: 0, range: 2500 };
   return { cx: (x0 + x1) / 2, cz: (z0 + z1) / 2, range: Math.hypot(x1 - x0, z1 - z0) / 2 + 900 };
 }
@@ -301,7 +305,7 @@ export async function create(ctx) {
 
   let lastSun = null, deepQuery = undefined;
   let lampClusters = [], lampTimer = 0, lampPick = [];
-  let testing = false;
+  let testing = false, driving = false;
   const state = { timeOverride: null };      // ms since epoch, for checking night by eye; null = now
   const now = () => state.timeOverride ?? Date.now();
 
@@ -313,7 +317,7 @@ export async function create(ctx) {
   const orbit = { tx: 0, tz: 0, ty: 0, yaw: 128, pitch: 9, dist: 95, fov: null, up: 0, goal: null };
   // Widen the vertical view on portrait screens so the sides are not cut so hard.
   const wideLens = () => (camera.aspect < 1 ? Math.min(72, 52 + (1 - camera.aspect) * 40) : 52);
-  const lens = () => (testing ? wideLens() : orbit.fov || wideLens());
+  const lens = () => (testing || driving ? wideLens() : orbit.fov || wideLens());
   function setLens() { const f = lens(); if (Math.abs(camera.fov - f) > 1e-3) { camera.fov = f; camera.updateProjectionMatrix(); } }
   const descent = marsDescent(camera, orbit, () => terrain, lens);
   let controlsActive = false, arrivalHud;
@@ -360,7 +364,7 @@ export async function create(ctx) {
     return out;
   }
   function setPlaceHud(place, stats) {
-    if (!controlsActive || testing || !arrivalHud) return;
+    if (!controlsActive || testing || driving || !arrivalHud) return;
     if (place) orbit.last = place;
     ctx.hud.set({ ...arrivalHud, theme: lightTheme === false ? 'dark' : lightTheme ? 'light' : arrivalHud.theme, sub: lastSun ? formatClock(lastSun.ltst) : arrivalHud.sub, ...(stats ? { stats } : {}), actions: placeActions(place) });
   }
@@ -453,11 +457,95 @@ export async function create(ctx) {
     if (econ.tap(e.clientX, e.clientY, !!place)) return;
     if (place) goTo(place);
   }
-  const econ = mountEcon(ctx, { scene, camera, orbit, el, site: () => site, terrain: () => terrain, unfollow });
+  const econ = mountEcon(ctx, { scene, camera, orbit, el, site: () => site, terrain: () => terrain, unfollow, onDrive: (pick) => { startLiveDrive(pick); } });
+
+  // ---- driving a machine that stands on the site, by hand
+  // The rover physics of the test range, on the real ground, from where the machine
+  // stands, with what its battery holds. Its own drawing is hidden while it is driven.
+  // Parked again, an owner's drive is sent to the server, which moves it there and
+  // takes the energy from its battery (POST /api/machines/:id/manual-drive). Anyone
+  // else's is a drive on this page only: the machine is back where it was afterwards.
+  let live = null, driveToken = 0;
+  const econRoot = () => ctx.ui.querySelector?.('.econ');
+  function hideEcon(on) {
+    if (econ.setDriving) { econ.setDriving(on); return; }
+    const root = econRoot();
+    if (!root) return;
+    if (on) { live.econHidden = root.hidden; root.hidden = true; } else root.hidden = live?.econHidden ?? false;
+  }
+  async function startLiveDrive({ id, thing, now: at, design, stats, isOwner } = {}) {
+    if (!thing || !terrain || testing || !entered || !controlsActive || descent.active) return;
+    if (live) rover?.exit?.();
+    if (live) stopLiveDrive(null);
+    const token = ++driveToken, current = () => token === driveToken && entered && !testing;
+    try {
+      design ??= (await ctx.session.get(`/api/designs/${encodeURIComponent(thing.design_id)}`).catch(() => null))?.design;
+    } catch { design = null; }
+    if (!design || !current()) return;
+    if (!stats?.ok) stats = computeDesign(design);
+    if (!stats?.ok) return;
+    const pos = at?.pos ?? thing.state?.pos, deg = at?.heading ?? thing.state?.heading ?? 0;
+    if (!Array.isArray(pos) || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) return;
+    const battery = at?.battery_Wh ?? thing.state?.battery_Wh;
+    // Headings on the server are degrees, turning left from +X: the rover's are radians, the same way.
+    const spawn = { x: pos[0], z: pos[1], heading: (Number.isFinite(deg) ? deg : 0) * Math.PI / 180 };
+    listen(false);
+    follow = null; machines?.follow(null);
+    orbit.goal = null; orbit.place = null;
+    live = { id, isOwner: !!isOwner, econHidden: false };
+    driving = true;
+    landed?.setHidden?.(id);
+    hideEcon(true);
+    const within = (base?.obstacles || []).filter((o) => Math.hypot(o.center.x - spawn.x, o.center.z - spawn.z) < 1500);
+    const name = String(thing.name || 'MACHINE').toUpperCase();
+    const hudBase = { theme: (lastSun?.elevation ?? 0) > 1.5 ? 'light' : 'dark', back: () => rover?.exit?.(),
+      crumb: ['MARS', SITES[site].name.toUpperCase(), name], sub: isOwner ? 'LIVE BATTERY' : 'LOCAL DRIVE · VEHICLE BATTERY' };
+    let next = null;
+    try {
+      next = await createRover({
+        design, stats, terrain, scene, camera, canvas: ctx.canvas, hud: ctx.hud, ui: ctx.ui, spawn,
+        initialBatteryWh: Number.isFinite(battery) ? battery : undefined, liveVehicle: { id, name: thing.name, isOwner: !!isOwner },
+        onExit: stopLiveDrive, hudBase, getSun: () => lastSun, obstacles: within, lighting: look ? rig : null, isCurrent: current,
+      });
+    } catch (error) {
+      console.warn('live drive', error);
+    }
+    if (!current() || !next) { next?.dispose(); if (token === driveToken) stopLiveDrive(null); return; }
+    rover = next;
+    setLens();
+    if (controlsActive) rover.setActive(true);
+  }
+  function stopLiveDrive(summary) {
+    const drive = live;
+    if (!drive) return;
+    driveToken++;
+    const r = rover;
+    rover = null;
+    r?.dispose();
+    landed?.setHidden?.(null);
+    hideEcon(false);
+    live = null;
+    driving = false;
+    if (summary && Number.isFinite(summary.x) && Number.isFinite(summary.z) && terrain) {
+      // The site's camera takes over where the machine was parked.
+      orbit.tx = summary.x; orbit.tz = summary.z; orbit.up = 0;
+      orbit.dist = THREE.MathUtils.clamp(orbit.dist, 18, 45);
+      placeCamera(true);
+    }
+    if (controlsActive && entered) { listen(true); setPlaceHud(null); }
+    if (drive.isOwner && summary && (summary.energyUsed_J > 0 || summary.moved_m > 0.05)) {
+      Promise.resolve().then(() => ctx.session.post(`/api/machines/${encodeURIComponent(drive.id)}/manual-drive`,
+        { pos: [summary.x, summary.z], heading: summary.headingDeg, energy_J: summary.energyUsed_J, path: summary.path }))
+        .catch((err) => {
+          const code = String(err?.code || err?.message || 'REFUSED').replace(/_/g, ' ').toUpperCase();
+          ctx.hud.hint?.(`NOT SAVED · ${code}`, 3500);
+        });
+    }
+  }
   const controls = siteCamera({
     canvas: el, hud: ctx.hud.el, camera, distance: () => orbit.dist,
     groundHeight: (x, z) => orbit.dist <= 30 ? terrain.heightOnce(x, z) : terrain.heightApprox(x, z),
-    blocked: () => testing || descent.active,
+    blocked: () => testing || driving || descent.active,
     locked: () => !!follow,
     begin() {
       orbit.goal = null;
@@ -579,7 +667,10 @@ export async function create(ctx) {
    */
   function rangeStart() {
     const L = base?.layout, c = L?.core, yard = (L?.areas || []).find((a) => a.id === 'cargo');
-    if (!c?.view || !Array.isArray(c.plaza) || !yard) return { at: [0, 0], face: [100, 0] };
+    if (!c?.view || !Array.isArray(c.plaza) || !yard) {
+      const t = L?.views?.base?.target;
+      return Array.isArray(t) ? { at: [t[0] + 500, t[1] + 500], face: t } : { at: [0, 0], face: [100, 0] };
+    }
     const mid = middle(yard.polygon), side = [-c.view.toward[1], c.view.toward[0]];
     const off = (p) => (p[0] - c.plaza[0]) * side[0] + (p[1] - c.plaza[1]) * side[1], sgn = Math.sign(off(mid)) || 1;
     const back = Math.max(...yard.polygon.map((p) => off(p) * sgn)) - off(mid) * sgn + 120;
@@ -640,6 +731,8 @@ export async function create(ctx) {
 
   function releaseControls() {
     controlsActive = false;
+    // Leaving in the middle of a drive parks the machine where it is.
+    if (live) { const s = rover?.summary?.(); stopLiveDrive(s ?? null); }
     listen(false);
     rover?.dispose();
     rover = null;
@@ -727,6 +820,9 @@ export async function create(ctx) {
     get landed() { return landed; },
     get markers() { return markers; },
     get rover() { return rover; },
+    /** A machine on the site driven by hand: { id, isOwner } or null; and the way in and out (what DRIVE does). */
+    get liveDrive() { return live && { id: live.id, isOwner: live.isOwner }; },
+    startLiveDrive, stopLiveDrive: () => rover?.exit?.(),
     get light() { return rig; },
     looks: LOOKS,
     setLook(preset) { applyLook(preset); },
@@ -901,6 +997,7 @@ export async function create(ctx) {
       if (rig) { sky.setLighting(null); rig.dispose(); rig = null; }
       look = null;
       sky.group.traverse((o) => { o.geometry?.dispose(); if (o.material) for (const m of [].concat(o.material)) m.dispose(); });
+      if (typeof window !== 'undefined' && window.__adfMars === debugHandle) delete window.__adfMars;
     },
     exit() {
       enterToken++;
@@ -912,7 +1009,7 @@ export async function create(ctx) {
     },
     update(dt) {
       if (!entered) return;
-      if (!testing && !controls.active) {
+      if (!testing && !driving && !controls.active) {
         if (!descent.active) fly(dt);
         if (!descent.active) {
           if (keys.size) orbit.goal = null;
@@ -937,14 +1034,14 @@ export async function create(ctx) {
       nearPlane();
       if ((lampTimer -= dt) <= 0) { lampTimer = 0.5; pickLamps(); }
       const sun = applyLight();
-      if (controlsActive && (clockTimer -= dt) <= 0) { clockTimer = 1; ctx.hud.sub(formatClock(sun.ltst)); }
+      if (controlsActive && !driving && (clockTimer -= dt) <= 0) { clockTimer = 1; ctx.hud.sub(formatClock(sun.ltst)); }
       terrain.update(camera.position, dt, camera, rover?.object.position);
       base?.update(camera);
       machines?.update(dt, camera, testing ? null : { x: orbit.tx, z: orbit.tz, dist: orbit.dist });
       if (!testing) landed?.update(dt, camera);
       // (No markers on the test range, nor on the way down from orbit.)
       markerClock += dt;
-      if (testing || descent.active) markers.mesh.visible = false;
+      if (testing || driving || descent.active) markers.mesh.visible = false;
       else markers.update(camera, orbit.goal ? null : orbit.place, el.clientHeight || window.innerHeight, markerClock);
     },
     resize(w, h) {
@@ -953,5 +1050,9 @@ export async function create(ctx) {
       camera.updateProjectionMatrix();
     },
   };
+  const debugHandle = { get terrain() { return terrain; }, get machines() { return machines; }, get camera() { return camera; }, get scene() { return scene; }, orbit };
+  if (typeof window !== 'undefined' && (import.meta.env?.DEV || /[?&]debug=1\b/.test(`${location.search}${location.hash}`))) {
+    window.__adfMars = debugHandle;
+  }
   return api;
 }

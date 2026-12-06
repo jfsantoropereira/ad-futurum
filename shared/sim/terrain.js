@@ -17,6 +17,8 @@
 //   obstacles(x0, z0, x1, z1, minRadius?)   stones a vehicle cannot drive over that
 //                   reach into the box: [{ x, y, z, radius }]
 //   iceAt(x, z)     true exactly where materialAt(x, z) is 'ice', for much less work
+//   minerals        a mineral map (shared/terrain/minerals.js): sampleAt(x, z, depth_m, material)
+//                   says what the ground is made of by mineral. Not part of the version.
 // The sites' provider is the shared height model (shared/terrain): the same
 // function, to the bit, that the browser draws.
 //
@@ -49,6 +51,7 @@ export function terrainProvider(provider) {
   const extras = {};
   for (const name of ['heights', 'materials', 'obstacles', 'iceAt']) if (typeof provider[name] === 'function') extras[name] = provider[name];
   if (extras.materials) extras.materialNames = provider.materialNames;
+  if (provider.minerals && typeof provider.minerals === 'object' && typeof provider.minerals.sampleAt === 'function') extras.minerals = provider.minerals;
   return {
     name: String(provider.name ?? 'custom'), version: String(provider.version ?? 'unknown'), bounds,
     heightAt: provider.heightAt, materialAt, lat: provider.lat ?? 0, lon: provider.lon ?? 0, ...extras,

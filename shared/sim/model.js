@@ -1,7 +1,8 @@
 import { MARS } from '../constants.js';
 import { expandParts, eulerToMatrix, partCenterOffset, partHalfExtents } from '../design.js';
 import { MATERIALS, MOTOR, WHEEL_RIM_M } from '../materials.js';
-import { cutAs, GROUND, massOf, soilDensity, SOILS, volumeOf } from './soil.js';
+import { stockMass_kg, stockVolume_m3 } from '../resources.js';
+import { cutAs, GROUND, massOf, soilDensity, SOILS, stateOre, volumeOf } from './soil.js';
 
 // Every figure a machine drives or digs with comes from its design (mass,
 // wheels, motors, scoop, hopper, centre of mass), Mars gravity and the ground
@@ -13,7 +14,7 @@ import { cutAs, GROUND, massOf, soilDensity, SOILS, volumeOf } from './soil.js';
 // times tan(friction angle), plus the soil's cohesion over the contact patches.
 // `shear_m` is the shear deformation modulus that turns traction demand into
 // slip (Janosi and Hanamoto). `froude` sets the ride limit, see rideSpeed().
-export { GROUND, massOf, soilDensity, SOILS, volumeOf };
+export { GROUND, massOf, soilDensity, SOILS, stateOre, volumeOf };
 export const surfaceOf = (surface) => surface === true ? GROUND.graded : surface === false || surface === undefined ? GROUND.loose
   : typeof surface === 'string' ? GROUND[surface] : surface;
 // Wheels are driven up to this share of the grip limit. Past it slip runs away.
@@ -125,6 +126,9 @@ export function machineModel(stats, design) {
     hopper_m3: perf.hopper_m3 ?? 0,
     hopper_kg: perf.hopper_kg ?? 0,
     fabricator_W: perf.fabricator_W ?? 0,
+    refinery_W: perf.refinery_W ?? 0,
+    apparatus: perf.apparatus ?? null,
+    tank_m3: perf.tank_m3 ?? 0,
     cutter: perf.dig?.max_depth_m > 0 ? perf.dig : null,
     scoop_reach_m: scoopReach,
     wheelbase_m: Math.max(0, maxWheel - minWheel),
@@ -309,6 +313,11 @@ export function digPerformance(model, loadKg, maxDepth, width, grade, material, 
 }
 
 export function hopperSpace(model, state, material = 'regolith') {
+  const solidKg = state.load_kg - stockMass_kg(state.stock, { phase: 'fluid' });
   return Math.max(0, Math.min(model.hopper_m3 - state.load_m3,
-    (model.hopper_kg - state.load_kg) / soilDensity(material)));
+    (model.hopper_kg - solidKg) / soilDensity(material)));
+}
+
+export function tankSpace(model, state) {
+  return Math.max(0, (model.tank_m3 ?? 0) - stockVolume_m3(state.stock, { phase: 'fluid' }));
 }

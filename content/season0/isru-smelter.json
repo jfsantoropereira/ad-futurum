@@ -1,0 +1,14 @@
+{
+  "format": "adf/0",
+  "name": "ISRU smelter",
+  "kind": "structure",
+  "parts": [
+    { "type": "box", "size": [6, 0.24, 3], "pos": [0, 0.12, 0], "material": "steel", "shell": 0.006 },
+    { "type": "hopper", "size": [2.2, 1.6, 2.6], "pos": [-1.7, 1.04, 0], "material": "steel", "shell": 0.006 },
+    { "type": "smelter", "size": [1.6, 1.4, 1.6], "pos": [0.4, 0.94, 0] },
+    { "type": "tank", "radius": 0.5, "height": 1.6, "pos": [2, 1.04, -0.7], "material": "aluminum", "shell": 0.004, "contents": "oxygen", "fill": 0 },
+    { "type": "tank", "radius": 0.5, "height": 1.6, "pos": [2, 1.04, 0.7], "material": "aluminum", "shell": 0.004, "contents": "water", "fill": 0 },
+    { "type": "computer", "size": [0.4, 0.3, 0.28], "pos": [0.4, 0.39, 1.15], "power_w": 40 },
+    { "type": "starlink", "pos": [0.4, 1.67, 0] }
+  ]
+}

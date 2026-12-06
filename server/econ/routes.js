@@ -14,9 +14,10 @@ const MARKET_PATHS = [...Object.keys(CONTRACTS), 'sockets'].map((book) => '/api/
 
 // The handlers a server's routes use, by its world, so its MCP tools use the same ones.
 const economies = new WeakMap();
+export const econReadsFor = (stage) => (stage?.enabled ? economies.get(stage)?.econ ?? null : null);
 
 const WRITE_ROUTES = ['/api/pay', '/api/gifts', '/api/gifts/:id/accept', '/api/gifts/:id/decline'];
-const OFF_ROUTES = ['/api/sites/:site/energy', '/api/sites/:site/balances', '/api/balances',
+const OFF_ROUTES = ['/api/sites/:site/energy', '/api/sites/:site/balances', '/api/sites/:site/leaderboard', '/api/balances',
   '/api/sites/:site/ledger', '/api/sites/:site/books', '/api/sites/:site/gifts', '/api/pay', '/api/gifts',
   ...BOOKS.map((book) => '/api/sites/:site/' + book), ...MARKET_PATHS, '/api/redeem'];
 
@@ -39,6 +40,7 @@ export function mountEconApi(app, stage, { store, limit, auth, visitor, parse, p
   app.get('/api/machines/:id/energy', ...read('energy', (req, res) => econ.machineEnergy(req.params.id, req.query.after, req.query.owner, player(res))));
   app.get('/api/machines/:id/recharges', ...read('energy', (req) => econ.machineRecharges(req.params.id, req.query.after)));
   app.get('/api/sites/:site/balances', ...read('balances', (req) => econ.balances(req.params.site, req.query.after)));
+  app.get('/api/sites/:site/leaderboard', ...read('balances', (req) => econ.leaderboard(req.params.site, req.query.after)));
   app.get('/api/balances/:owner', ...read('balances', (req, res) => econ.balance(req.params.owner, player(res))));
   app.get('/api/sites/:site/books', ...read('balances', (req) => econ.books(req.params.site)));
   app.get('/api/sites/:site/ledger', ...read('balances', (req) => econ.ledger(req.params.site, req.query.after)));
@@ -122,9 +124,11 @@ export function registerEconTools({ tool, arg, stage, reads, rate, req, player }
     { id: thing, after, owner }, read('energy', ({ id, after, owner }) => econ.machineEnergy(id, after, owner, player)));
   tool('machine_recharges', `List a machine's recharges, newest first, ${ECON_PAGE.recharges} a page: from when to when, at which source, what reached its battery and what was lost.`,
     { id: thing, after }, read('energy', ({ id, after }) => econ.machineRecharges(id, after)));
-  tool('site_balances', `List the balances at a site, ${ECON_PAGE.balances} a page by owner ID: each is the energy in that owner's battery banks in whole joules plus title to energy in others' banks. total_J is all of them together.`,
+  tool('site_balances', `List the balances at a site, ${ECON_PAGE.balances} a page by owner ID: each is the energy in that owner's battery banks in whole joules plus title to energy in others' banks, together with true net_worth_J and assets_breakdown. total_J is all account balances together; total_net_worth_J is all account net worth together.`,
     { site, after }, read('balances', ({ site, after }) => econ.balances(site, after)));
-  tool('balance_get', 'Read balances at each site: yours when owner is "me" or left out, with your banks listed (banks). available_J is your balance after holds. spendable_J includes restrictions from power already granted.',
+  tool('site_leaderboard', `Rank all non-reserved players at a site by true net_worth_J (liquid_bank_J + escrow_J + title_J + assets_embodied_J), ${ECON_PAGE.leaderboard} a page. Includes players with any balance, title, plot, machine, structure, cargo or active build; excludes FOUNDER and PUBLIC.`,
+    { site, after }, read('balances', ({ site, after }) => econ.leaderboard(site, after)));
+  tool('balance_get', 'Read balances and true net worth (net_worth_J with assets_breakdown) at each site: yours when owner is "me" or left out, with your banks listed (banks). available_J is your balance after holds. spendable_J includes restrictions from power already granted.',
     { owner: text('Player ID, or "me" (the default when signed in) for your own') },
     read('balances', ({ owner }) => econ.balance(owner, player)));
   tool('site_ledger', 'Read a site’s ledger, including payments, gifts, trades, sockets and deliveries. 50 a page, newest first.',

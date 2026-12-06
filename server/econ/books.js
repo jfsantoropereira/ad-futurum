@@ -1,6 +1,6 @@
 import { SITES } from '../input.js';
 import { marsTime, solStart } from '../../shared/marstime.js';
-import { auditEconomy, replayEntries, replayReceipts } from './audit.js';
+import { auditEconomy, markEconomy, markFromJson, markToJson, replayEntries, replayReceipts } from './audit.js';
 
 const nextSol = (time) => solStart(marsTime(time).sol + 1);
 const nextBoundary = (econ, site, book, time) => nextSol(book?.time ?? econ.meterStart(site) ?? time);
@@ -28,9 +28,53 @@ function checkPage(econ, journal, state, rows) {
   state.scanned += rows.length;
 }
 
+// The books' marks: where each site's battery and bank spans start. The newest mark at or
+// before a check's time is its `since`; a site with none is marked then and there (an empty
+// span the first time, every span after). A clean check moves the mark up to its own time.
+function saveMark(econ, site, mark) {
+  econ.journal(site).saveMark(mark.time, mark.ledger.get(site) ?? 0, markToJson(mark));
+  return mark;
+}
+function markFor(econ, world, site, time) {
+  const row = econ.journal(site).mark(time);
+  if (row) return markFromJson(row.mark);
+  return saveMark(econ, site, markEconomy({ econ, world, time, sites: [site] }));
+}
+const siteOf = (site) => site === undefined ? SITES : [site];
+
 export function makeBooks(econ, world) {
   const opened = world.time();
+  /** Every check of the live books, on demand: the whole ledger replayed, every span from its mark. */
+  function check({ site, time = world.time() } = {}) {
+    if (time < world.time()) throw new RangeError('books.check cannot audit a past time against current meter totals');
+    const result = { ok: true, time, skipped: [], violations: [], sites: {} };
+    for (const id of siteOf(site)) {
+      const since = markFor(econ, world, id, time);
+      const violations = auditEconomy({ econ, world, time, sites: [id], since });
+      const { report } = violations;
+      const ok = violations.length === 0 && violations.skipped.length === 0;
+      if (ok) saveMark(econ, id, violations.mark);
+      const row = { ok, verdict: ok ? 'clean' : 'violations', violations: [...violations], skipped: violations.skipped, report };
+      econ.journal(id).saveCheck(time, row);
+      result.sites[id] = row;
+      result.ok &&= ok;
+      result.skipped.push(...violations.skipped.map((what) => id + ': ' + what));
+      result.violations.push(...violations);
+    }
+    if (site !== undefined) result.report = result.sites[site].report;
+    return result;
+  }
+  function mark({ site, time = world.time() } = {}) {
+    const marks = {};
+    for (const id of siteOf(site)) {
+      const made = saveMark(econ, id, markEconomy({ econ, world, time, sites: [id] }));
+      marks[id] = { time: made.time, ledger_seq: made.ledger.get(id) };
+    }
+    return site === undefined ? marks : marks[site];
+  }
   return {
+    check, mark, checkpoint: mark,
+    status: (site) => site === undefined ? Object.fromEntries(SITES.map((id) => [id, readBooks(econ, world, id)])) : readBooks(econ, world, site),
     next(skip) {
       let next;
       for (const site of SITES) {
@@ -83,11 +127,16 @@ export function makeBooks(econ, world) {
         return { socketsChecked: true };
       }
       const untilSol = marsTime(state.boundary).sol;
-      const violations = auditEconomy({ econ, world, time, sites: [site], journal, fromSol: untilSol - 1, untilSol });
+      // The sol's own rows are replayed from the journal; the battery and bank spans run from the mark.
+      const since = markFor(econ, world, site, time);
+      const violations = auditEconomy({ econ, world, time, sites: [site], journal, fromSol: untilSol - 1, untilSol, since });
       const faults = [...state.faults, ...violations];
       if (state.dropped) faults.push({ check: 'more_ledger_violations', count: state.dropped });
+      const clean = !faults.length && !violations.skipped.length;
+      if (clean) saveMark(econ, site, violations.mark);
       econ.saveBook(site, state.boundary, {
         verdict: faults.length ? 'violations' : 'clean', violations: faults, skipped: violations.skipped,
+        report: { ...violations.report, clean: !faults.length, errors: faults.length },
         checked_through_seq: state.after, scanned: state.scanned, elapsed_ms: state.elapsed_ms + performance.now() - began,
       }, time);
       journal.save({ after: state.after, faults: state.faults, dropped: state.dropped });
@@ -106,6 +155,8 @@ export function readBooks(econ, world, site) {
     ...result,
     ...(overdue && { verdict: 'pending', ...(state && { last_verdict: result.verdict }) }),
     ledger_progress: progress?.next == null ? null : { checked_through_seq: progress.after, through_seq: progress.through },
+    mark: (({ time, ledger_seq } = {}) => time === undefined ? null : { time, ledger_seq })(econ.journal(site).mark()),
+    last_check: econ.journal(site).check() ?? null,
     books_errors: world.booksErrors?.(site) ?? [],
     deadlines_deferred: (world.deadlineFailures?.() ?? []).filter(({ id }) => typeof id === 'string'
       ? id.split(':')[1] === site : econ.market.get(id)?.site === site),

@@ -15,13 +15,14 @@ import { makeMarketRuntime } from '../econ/market.js';
 import { makeReadBudget } from '../read-budget.js';
 import { fixture, root } from './fixture.js';
 import { harness, make } from './world-fixture.js';
+import { legacyMarketRules } from './market-rules-fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
 
 const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
 const providers = () => new Map([['jezero', flat], ['korolev', flat]]);
-const TOOLS = ['site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'balance_get', 'site_ledger', 'site_gifts', 'site_books'];
+const TOOLS = ['site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'site_leaderboard', 'balance_get', 'site_ledger', 'site_gifts', 'site_books'];
 const WRITES = ['pay', 'give', 'gift_accept', 'gift_decline'];
 
 async function mcp(t, url, token) {
@@ -89,7 +90,7 @@ test('the economy reads over HTTP and MCP: same handlers, same codes, on the rea
 
   // Accounts. Only FOUNDER has banks, and FOUNDER has no account.
   asked.length = 0;
-  assert.deepEqual(await server.json('/api/sites/jezero/balances'), { site: 'jezero', time: (await server.json('/api/sites/jezero/balances')).time, count: 0, total_J: 0, total_mJ: 0, balances: [], after: null });
+  assert.deepEqual(await server.json('/api/sites/jezero/balances'), { site: 'jezero', time: (await server.json('/api/sites/jezero/balances')).time, count: 0, total_J: 0, total_mJ: 0, total_net_worth_J: 0, total_net_worth_mJ: 0, balances: [], after: null });
   const mine = await server.json('/api/balances/me', { token });
   assert.deepEqual(mine.owner, { id: player.id, name: 'READER' });
   assert.deepEqual(mine.balances.map(({ site: s, balance_J, bank_J, title_J }) => [s, balance_J, bank_J, title_J]), [['jezero', 0, 0, 0], ['korolev', 0, 0, 0]]);
@@ -168,7 +169,7 @@ test('ADF_WORLD=off: no economy routes and no economy tools', async (t) => {
   const server = await fixture(t, { elevationDir: '/nonexistent/grids' });
   const { token, player } = await server.signup('OFFECON');
   for (const route of ['/api/sites/jezero/energy', '/api/machines/some-thing/energy', '/api/machines/some-thing/recharges', '/api/sites/jezero/balances',
-    '/api/balances/me', '/api/balances/' + player.id, '/api/sites/jezero/ledger', '/api/sites/jezero/gifts']) {
+    '/api/sites/jezero/leaderboard', '/api/balances/me', '/api/balances/' + player.id, '/api/sites/jezero/ledger', '/api/sites/jezero/gifts']) {
     assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
   }
   assert.deepEqual(await server.json('/api/gifts/1/accept', { method: 'POST', token }, 404), { error: 'world_off' });
@@ -178,6 +179,7 @@ test('ADF_WORLD=off: no economy routes and no economy tools', async (t) => {
 });
 
 test('open-mode HTTP and MCP share payments, gifts, public reads and refusal codes', async (t) => {
+  legacyMarketRules(t);
   let h, market;
   h = await harness(t, { owed: (...args) => market?.bankFloor(...args) ?? 0,
     timers: { next: (skip) => market?.timers.next(skip) ?? null, fire: (...args) => market.timers.fire(...args) } });

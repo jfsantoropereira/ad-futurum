@@ -1,19 +1,24 @@
+import { createHash } from 'node:crypto';
 import express from 'express';
 import { performance } from 'node:perf_hooks';
-import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR } from '../shared/materials.js';
+import { gzipSync } from 'node:zlib';
+import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS, MINERALS } from '../shared/materials.js';
+import { RAW_ORES, FEEDSTOCKS, REFINED_FLUIDS, MATERIAL_FABRICATION, APPARATUS_FABRICATION, PART_FABRICATION } from '../shared/resources.js';
+import { REFINING_RECIPES, recipeSummary } from '../shared/refining.js';
 import * as constants from '../shared/constants.js';
 import { authenticate, bearer } from './auth.js';
 import { mountAuthApi } from './auth-api.js';
 import { eventCredential, makeEvents } from './events.js';
 import { makeGame } from './game.js';
 import { makeCapacity } from './capacity.js';
-import { ApiError, BODY_LIMIT, DESIGN_BODY_LIMIT, MCP_BATCH, previewOptions, SITES } from './input.js';
+import { ApiError, BODY_LIMIT, DESIGN_BODY_LIMIT, MCP_BATCH, previewOptions, siteName, SITES } from './input.js';
+import { landingSites } from './landing.js';
 import { makeLimits, wideGroup } from './limits.js';
 import { makeLockout } from './lockout.js';
 import { makeProviders } from './providers.js';
 import { handleMcp, mcpRefusal, mcpWrite } from './mcp.js';
 import { mountWorldApi } from './world-api.js';
-import { mountEconApi } from './econ/routes.js';
+import { econReadsFor, mountEconApi } from './econ/routes.js';
 import { makeGuide } from './guide.js';
 import { makePresence } from './presence.js';
 import { PICTURE_WAIT_MS } from './previews.js';
@@ -21,7 +26,15 @@ import { ACCOUNT, makeReadBudget } from './read-budget.js';
 
 const catalog = {
   materials: MATERIALS, fluids: FLUIDS, battery_chem: BATTERY_CHEM,
-  solar_tech: SOLAR_TECH, motor: MOTOR, fabricator: FABRICATOR, constants,
+  solar_tech: SOLAR_TECH, motor: MOTOR, fabricator: FABRICATOR, minerals: MINERALS, constants,
+  isru_apparatus: ISRU_APPARATUS,
+  raw_ores: RAW_ORES, feedstocks: FEEDSTOCKS, refined_fluids: REFINED_FLUIDS,
+  material_fabrication: MATERIAL_FABRICATION, apparatus_fabrication: APPARATUS_FABRICATION, part_fabrication: PART_FABRICATION,
+  recipes: Object.fromEntries(Object.keys(REFINING_RECIPES).map((id) => [id, recipeSummary(id)])),
+};
+// The refining chain alone, for a client that needs no more of the catalog.
+const recipes = {
+  recipes: catalog.recipes, isru_apparatus: ISRU_APPARATUS, raw_ores: RAW_ORES, feedstocks: FEEDSTOCKS, refined_fluids: REFINED_FLUIDS,
 };
 const parseJson = (limit) => {
   const json = express.json({ limit, inflate: false });
@@ -129,13 +142,67 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
   app.post('/api/session', (req, res) => res.status(410).json({ error: 'use_signup' }));
   mountAuthApi(app, { store, rate, lockout, providers, events, publicUrl, parse, identify, adminKey: env.ADF_ADMIN_KEY, capacity,
     counters: () => ({ reads: reads.stats(), previews: previews.stats?.() }) });
+  function meProfile(authInfo) {
+    const profile = game.me(authInfo);
+    const econReads = stage?.enabled && stage.mode === 'open' ? econReadsFor(stage) : null;
+    const who = authInfo?.player;
+    if (!econReads || !who || who.name === 'FOUNDER' || who.name === 'PUBLIC') return profile;
+    try {
+      const { balances } = econReads.balance(who.id, who);
+      const sites = {};
+      const assets_breakdown = {
+        machines_embodied_J: 0,
+        structures_embodied_J: 0,
+        machine_batteries_J: 0,
+        cargo_inventory_J: 0,
+        active_builds_J: 0,
+        groundwork_J: 0,
+      };
+      let net_worth_J = 0, net_worth_mJ = 0, liquid_bank_J = 0, escrow_J = 0, title_J = 0, assets_embodied_J = 0;
+      for (const row of balances) {
+        sites[row.site] = {
+          net_worth_J: row.net_worth_J,
+          net_worth_mJ: row.net_worth_mJ,
+          liquid_bank_J: row.liquid_bank_J,
+          escrow_J: row.escrow_J,
+          title_J: row.title_J,
+          assets_embodied_J: row.assets_embodied_J,
+          assets_breakdown: row.assets_breakdown,
+        };
+        net_worth_J += row.net_worth_J;
+        net_worth_mJ += row.net_worth_mJ;
+        liquid_bank_J += row.liquid_bank_J;
+        escrow_J += row.escrow_J;
+        title_J += row.title_J;
+        assets_embodied_J += row.assets_embodied_J;
+        for (const key of Object.keys(assets_breakdown)) assets_breakdown[key] += row.assets_breakdown[key];
+      }
+      return {
+        ...profile,
+        net_worth_J,
+        net_worth_mJ,
+        net_worth: {
+          net_worth_J,
+          net_worth_mJ,
+          liquid_bank_J,
+          escrow_J,
+          title_J,
+          assets_embodied_J,
+          assets_breakdown,
+          sites,
+        },
+      };
+    } catch {
+      return profile;
+    }
+  }
   app.get('/api/me', auth, (req, res) => {
-    res.set('Cache-Control', 'no-store').json(game.me(res.locals.auth));
+    res.set('Cache-Control', 'no-store').json(meProfile(res.locals.auth));
   });
   // Kept for the old client: { site } sets ship 1's destination.
   app.patch('/api/me', ...write, (req, res) => {
     game.chooseSite(player(res), req.body?.site, 1);
-    res.set('Cache-Control', 'no-store').json(game.me(res.locals.auth));
+    res.set('Cache-Control', 'no-store').json(meProfile(res.locals.auth));
   });
   app.get('/api/ships', auth, (req, res) => res.set('Cache-Control', 'no-store').json(game.ships(player(res))));
   app.patch('/api/ships/:ship', ...write, (req, res) => {
@@ -149,6 +216,7 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     res.set('Cache-Control', 'no-store').json(world());
   });
   app.get('/api/catalog', (req, res) => res.json(catalog));
+  app.get('/api/recipes', (req, res) => res.json(recipes));
 
   app.post('/api/designs/validate', ...designRead, bodyGate, parseDesign, optional, (req, res) => {
     const { id, design } = req.body ?? {};
@@ -162,6 +230,35 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     // A player's own list also says how much of their quota it takes.
     game.list(req.query, player(res), budget(req, 'design'), (data) =>
       res.json(req.query.owner === 'me' ? { ...data, ...game.usage(player(res)) } : data)));
+  app.get('/api/designs/batch', ...designRead, async (req, res) => {
+    const raw = req.query.ids;
+    if (raw === undefined || raw === '') return res.json({ designs: {} });
+    if (typeof raw !== 'string') throw new ApiError(400, 'bad_input');
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 64) throw new ApiError(400, 'batch_too_large');
+    const ids = [...new Set(parts)];
+    const caller = player(res);
+    if (caller && store.suspended(caller.id)) throw new ApiError(401, 'auth_required');
+    const run = budget(req, 'design');
+    const designs = {};
+    let retry = null;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (!/^[a-f0-9]{12}$/.test(id)) continue;
+      try {
+        designs[id] = await game.get(id, caller, run);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 400)) continue;
+        if (error instanceof ApiError && (error.status === 429 || error.status === 503) && Object.keys(designs).length > 0) {
+          retry = ids.slice(i);
+          break;
+        }
+        throw error;
+      }
+    }
+    if (!caller && !retry) res.vary('Authorization').set('Cache-Control', 'private, max-age=60');
+    res.json(retry ? { designs, retry } : { designs });
+  });
   app.get('/api/designs/:id/preview.png', noStore, optional, limit('preview'), async (req, res) => {
     const { png, dropped, retry_after_s } = await preview(req, player(res), req.params.id, previewOptions(req.query));
     if (png) return res.type('png').send(png);
@@ -206,6 +303,62 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     if (gzip) res.set('Content-Encoding', 'gzip');
     res.type('json').set('Content-Length', String(body.length)).end(body);
   }));
+  // One fast cached feed of all non-FOUNDER deployed things (Starships, solar arrays, public reactors,
+  // vehicles) on a site so the Mars viewer loads the colony in a single request instead of crawling plots.
+  const landedCache = new Map();
+  app.get('/api/sites/:site/landed', visitor, (req, res) => reads.run(req, () => {
+    if (!stage?.enabled) return res.status(404).json({ error: 'world_off' });
+    const site = siteName(req.params.site);
+    const nowMs = Date.now();
+    let entry = landedCache.get(site);
+    if (!entry || entry.expires <= nowMs) {
+      const byId = new Map();
+      const keep = (row) => row && row.owner?.name !== 'FOUNDER' && row.deployed !== false;
+      const takeNear = (pos, radius) => {
+        const res = stage.near(site, pos, radius);
+        for (const r of res.things ?? []) if (keep(r.thing)) byId.set(r.thing.id, { thing: r.thing, state: r.state });
+        if (res.more) {
+          let after = '';
+          for (let page = 0; page < 10; page++) {
+            const snap = JSON.parse(stage.snapshot(site, false, after, pos, radius));
+            for (const row of snap.things ?? []) if (keep(row) && !byId.has(row.id)) byId.set(row.id, row);
+            if (!snap.after) break;
+            after = snap.after;
+          }
+        }
+      };
+      const plots = (store.stage?.parcels?.(site) ?? []).filter((p) => p.kind === 'plot' && Array.isArray(p.rect));
+      let sx = 0, sz = 0;
+      for (const p of plots) {
+        const [x0, z0, x1, z1] = p.rect, cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+        sx += cx; sz += cz;
+        takeNear([cx, cz], Math.min(128, Math.max(1, Math.ceil(Math.hypot(x1 - x0, z1 - z0) / 2))));
+      }
+      for (const k of landingSites().keepOuts[site] ?? []) {
+        if (Array.isArray(k.pos)) takeNear(k.pos, 128);
+      }
+      if (plots.length) {
+        let after = '';
+        const mid = [sx / plots.length, sz / plots.length];
+        for (let page = 0; page < 4; page++) {
+          const snap = JSON.parse(stage.snapshot(site, false, after, mid, 1024, 'machine'));
+          for (const row of snap.things ?? []) if (keep(row) && !byId.has(row.id)) byId.set(row.id, row);
+          if (!snap.after) break;
+          after = snap.after;
+        }
+      }
+      const json = Buffer.from(JSON.stringify({ site, time: stage.time(), things: [...byId.values()] }));
+      const etag = '"' + createHash('sha256').update(json).digest('base64url').slice(0, 22) + '"';
+      entry = { expires: nowMs + 2000, etag, json, gzip: gzipSync(json) };
+      landedCache.set(site, entry);
+    }
+    res.vary('Accept-Encoding').set('ETag', entry.etag).set('Cache-Control', 'public, max-age=2');
+    const held = req.get('If-None-Match')?.split(',').map((tag) => tag.trim().replace(/^W\//, ''));
+    if (held?.includes(entry.etag) || held?.includes('*')) return res.status(304).end();
+    const gzip = req.acceptsEncodings('gzip', 'identity') === 'gzip', body = gzip ? entry.gzip : entry.json;
+    if (gzip) res.set('Content-Encoding', 'gzip');
+    res.type('json').set('Content-Length', String(body.length)).end(body);
+  }, 'snapshot'));
   // A one-use ticket from POST /api/events/ticket, or a bearer header for clients
   // that can send one. Long-lived tokens are never accepted in the URL.
   app.get('/api/events', (req, res) => {

@@ -20,7 +20,7 @@ test('Season 0 designs validate without warnings and retain their reviewed physi
       p.reactor_keep_out_radius_m, p.fabricator_W, p.hopper_m3, p.hopper_kg, p.tank_contents_kg]];
   });
   // Reviewed Season 0 geometry, including the new mounts and device positions.
-  assert.equal(createHash('sha256').update(JSON.stringify(rows)).digest('hex'), 'a65b84d4c6ae497234112afaee388cc84a6837141199d49e4fe436a7deb8174a');
+  assert.equal(createHash('sha256').update(JSON.stringify(rows)).digest('hex'), '441a87637a602a0c9ad2f38a3196f0d863ab24becf35391624305380078236cf');
 });
 
 test('make-energy is the sum of part energy and the only published design cost', () => {

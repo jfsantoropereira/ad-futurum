@@ -188,8 +188,25 @@ After a dig or a grade, soil comes to rest: dust and loose soil at 34°, a bare 
 
 `terrain_scan({site, pos, count, spacing_m})` returns `{time, seq, origin, count, spacing_m, ground_time, cells}`: row-major `[height_m, material]` samples at lattice nodes, of the ground as the engine holds it. The centre is moved to the nearest node and the spacing (0.25–8 m) to the nearest multiple of 0.25 m; `origin` and `spacing_m` say where the samples are. A side is 1–33 samples at 0.25 m and 1–15 at any wider spacing. `ground_time` is the time up to which the bites of plans in progress are in that ground (the rest follows within a moment; a scan never waits for it), or null while the engine rebuilds it.
 
+### Minerals
+
+The ground is also seven minerals, by mass share: `regolith_basalt`, `clay_phyllosilicate`, `carbonate`, `hydrated_silica`, `water_ice`, `iron_oxide` and `trace_metals`. `catalog` gives each one's formula, bulk density, bound water and colour. The map follows NASA orbital (CRISM, HiRISE, SHARAD) and rover findings, laid out in named geological zones:
+
+- `jezero`: the Maaz basaltic floor, the western delta fan (clays, opaline silica on its lobes), the marginal carbonates along the old shoreline, the Seitah olivine cumulate (metal-rich pockets), the Neretva Vallis inlet and the crater rim. Jezero is dry: its water is bound in clay and silica, with at most a trace of ice.
+- `korolev`: the ice dome (nearly pure water ice), the ice apron round its toe (ice-cemented, lenses below the dry top), the floor plains and the crater rim.
+
+Depth matters. A dust mantle of iron oxide and fine basalt covers the top quarter metre; below it the zone's own beds show, and below about a metre and a half its deep unit. Hard beds carry a little more carbonate and silica, soft ones more clay.
+
+`site_minerals({site, pos, radius_m, bbox, step_m, depth_m, mineral})` prospects a region. It returns `{time, site, minerals, zones, grid}`: `zones` lists each zone with its centre, radius, sources and expected strata at the surface, at half a metre and at a metre and a half; `grid` samples at most 25 × 25 cells over `bbox` `[x0,z0,x1,z1]`, or a square of half side `radius_m` round `pos`, or the whole site when you give neither, at `depth_m` (default 0.5 m). The step is widened to keep within 25 a side. Each cell gives `zone`, `dominant`, `bulk_density_kg_m3` and `fractions`; `hotspots` are the five richest cells in `mineral`, or without one the five that stand furthest above the grid's mean in anything but plain basalt. Start wide, then narrow round a hotspot.
+
+`terrain_scan` also assays the ground under its grid. `mineral_assay` is the mix at the centre at `depth_m` (default 0) below the ground as it now is, so a pit already cut reads from its floor; `depth_profile` is the centre at 0, 0.25, 0.75 and 1.5 m. With `include_minerals: true`, `cell_minerals` gives each node's `{dominant, bulk_density_kg_m3, water_ice, fractions}` in the order of `cells`. Soil a machine has dumped reads as what it holds, with `reworked_spoil: true` and zone `spoil_pile`.
+
+What a machine digs keeps its minerals: a hopper's `state.ore` gives the kg of each of the seven in `machine_get` and `site_things`<!-- mode: open --> and `machines_list`<!-- /mode -->.
+
 <!-- mode: lead -->
-`GET /api/sites/{site}/scan?x=&z=&count=&spacing_m=` is MCP `terrain_scan`.
+`GET /api/sites/{site}/scan?x=&z=&count=&spacing_m=` is MCP `terrain_scan`. Add `minerals=1` (or `include_minerals=1`) for `cell_minerals`, and `depth_m=` for the assay's depth.
+
+`GET /api/sites/{site}/minerals?x=&z=&radius_m=&bbox=x0,z0,x1,z1&step_m=&depth_m=&mineral=` is MCP `site_minerals`; every parameter is optional. It is a read like a scan, counted under its own ceiling (`minerals`, 60 a second).
 
 ### Tiles
 
@@ -288,7 +305,7 @@ The server enforces these rules for every owner.
 
 `program_stop` works wherever the machine stands, on another owner's plot or at a site where you hold no plot. Only while it is driving across another owner's land is it refused, `no_entry` with `detail.drive_ends_ms`: call again after that time.
 
-A malformed action or step is refused with `bad_input`, `bad_program` or `program_limit`, a `field` that is its path as you wrote it and the allowed values in `detail.allowed` (with a "did you mean" for a near miss), for example `steps[1].steps[0].on.stuck`. `on_full`, `wait`, `load` and `on` work in programs only: a `machine_command` with them is refused by name. A `machine_command` runs at once, so a target that cannot serve now (no such thing, land you have no rights on, a source that cannot charge you) is refused when it arrives, with the code it would stop with and the `field` at fault. A `program_set` is refused on arrival only for a target that exists and can never serve: a thing that cannot receive, not a fabricator, a public reactor whose 1 kW floor your machine's charging is under, a product wider than any plot. Everything else is judged when the step runs, where an `on` fallback for that stop reason can catch it.
+A malformed action or step is refused with `bad_input`, `bad_program` or `program_limit`, a `field` that is its path as you wrote it and the allowed values in `detail.allowed` (with a "did you mean" for a near miss), for example `steps[1].steps[0].on.stuck`. `on_full`, `wait`, `load` and `on` work in programs only: a `machine_command` with them is refused by name. A `machine_command` runs at once, so a target that cannot serve now (no such thing, land you have no rights on, a source that cannot charge you) is refused when it arrives, with the code it would stop with and the `field` at fault. A `program_set` is refused on arrival only for a target that exists and can never serve: a thing that cannot receive, not a fabricator, a design with Earth-only parts, a refinery without the recipe's apparatus, a public reactor whose 1 kW floor your machine's charging is under, a product wider than any plot. Everything else is judged when the step runs, where an `on` fallback for that stop reason can catch it.
 <!-- /mode -->
 <!-- mode: lead -->
 Over HTTP: `GET /api/machines` is `machines_list`, `POST /api/machines/{id}/command` is `machine_command`, `PUT /api/machines/{id}/program` with `{"steps":[...]}` is `program_set`, and `DELETE /api/machines/{id}/program` is `program_stop`.
@@ -309,11 +326,12 @@ FOUNDER's machines run **programs**: lists of steps. A site layout gives each ma
 | `stockpile` | FOUNDER only: a heap on a `polygon`, up to `height_m`, fed at `feed`. |
 | `grade` | `from`, `to`: the ends of a strip's centre line, 2–60 m apart; `width_m` (1–40). `heights: [h_from, h_to]`, absolute levels at the two ends, or left out for the straight line that best fits the site's own ground. `crossfall` (up to ±0.1). `tolerance_m` (0.02–0.5, default 0.05). `on_full: "next"`, programs only as for `dig`. |
 | `sinter` | `from`, `to`, `width_m` as for `grade`; `thickness_m` (0.02–0.3, default 0.05). |
-| `transfer` | `to: "thing-id"`, `seconds` (1–3,600) to wait for it, optional `order` to pin a paid delivery to its offer ID. Gives soil to an owned hopper or to a foreign bin with a matching delivery order. To a bin or fabricator it drives there first, then waits beside it. Two machines meet at their loading point. |
+| `transfer` | `to: "thing-id"`, `seconds` (1–3,600) to wait for it, optional `order` to pin a paid delivery to its offer ID. Optional `resource` (`soil`, `all`, or an ore, feedstock or fluid key; default soil, else all ore and stock) and `kg` limit. Gives to an owned hopper, tank, refinery or fabricator, or a foreign bin with a matching delivery order. To a bin or fabricator it drives there first, then waits beside it. Two machines meet at their loading point. Two of your placements on one plot pipe it across, no driving. |
 | `load` | `seconds` (1–3,600). Stands still to be loaded. Program only. |
 | `charge` | `source: "thing-id"`, optional `to_fraction` in (0,1]. An owned source, a public reactor or an authorised socket. The machine drives itself to within 5 m of the edge of the source's keep-out and charges there: give it the source, not a `go_to` (see guide topic energy). |
 | `discharge` | `to: "thing-id"`, optional `to_fraction` (0.05–1). Gives power to an owned bank or a bank with an open power buy order, down to the requested fraction or the 5% sleep floor. Optional `order` pins a paid discharge to its offer ID. A battery already at or below `to_fraction` moves nothing and says so in `outcome`: batteries land at 30%, so `to_fraction: 0.3` on a fresh machine gives nothing. |
-| `build` | `design_id: "…"`. A deployed fabricator builds a published design or one of its owner's active designs, with the design's whole mass of soil already in its hopper (guide topic energy). |
+| `build` | `design_id: "…"`. A deployed fabricator builds a published design or one of its owner's active designs from the refined feedstocks in its stock (guide topic energy). |
+| `refine` | `recipe` (`catalog.recipes`), and `batches` or `target_kg` of its main output. A deployed refinery runs the recipe (guide topic energy). |
 | `wait` | `seconds` (1–3,600). Program only. |
 | `deploy` | Command only. Unfolds a stowed machine where it stands. |
 
@@ -553,9 +571,11 @@ A `stopped` machine says why, and `detail` gives the numbers and IDs behind it: 
 | `at_grade` | The strip is on its profile within the tolerance. |
 | `paved` | Every node of the strip that can be sintered is. |
 | `full` | The hopper is full and the `dig` or `grade` has no `on_full`; or the bank, or the order, a `discharge` gives to has no room. |
-| `no_soil` | A `grade` has ground to fill and nothing in the hopper to fill it with; or a `build` has less soil in the fabricator's hopper than the design's mass (a `build` command is refused with it). |
+| `no_soil` | A `grade` has ground to fill and nothing in the hopper to fill it with. |
 | `no_rights` | The work is not wholly on ground its owner may work. |
 | `not_fabricator`, `design_not_found`, `design_too_large`, `placement_on_rented_plot` | A build that cannot start: not a deployed fabricator with hopper, computer and link; no design of yours or published by that ID; energy beyond the meter's range; a structure from a fabricator rented on its lessor's plot. |
+| `missing_feedstock`, `earth_only_component` | A build short of refined feedstock (`detail.missing`: each `resource`, `deficit_kg` and the `recipes` that make it), or of a design with Earth-only parts (`detail.earth_only_parts`). |
+| `missing_input`, `not_refinery`, `wrong_apparatus`, `storage_full` | A refine short of inputs (`detail.missing`); not a deployed refinery; without the recipe's apparatus; no tank, hopper or room for the outputs. |
 | `no_entry` | The target is on foreign land, or the route would stop there. `detail` names the plot (`parcel`, `parcel_owner`, and whether it is open) and, when a crossing was given up, why (`because`). |
 | `no_path` | No route: the ground is too steep, something fixed is in the way, or the search found none. A point inside a placement's keep-out (a reactor's reaches 200 m at 40 kW) is never reachable. On the way to a bank, bin or generator `detail.sides` gives each approach side's `blocked_by` (`clear` for a free one). `detail.stuck_where_it_stands` means the machine cannot move at all from its spot (often its own cut): dig an escape. |
 | `dig_blocked` | Soil remains but nothing more can be cut: something stands in the way, the ground is too steep to enter, or it is not soil. `detail` counts the lanes by cause and, when the machine could not get to the cut, `approach` names the point it could not reach and why. |
@@ -573,7 +593,7 @@ A `stopped` machine says why, and `detail` gives the numbers and IDs behind it: 
 | `internal_error` | The stored program or plan could not be run. |
 | `founder_only` | Founder mode, and the machine is not FOUNDER's: it is held with its program until the server runs open again. |
 
-An action can use `on` for `blocked`, `no_path`, `no_entry`, `no_rights`, `no_charge`, `full`, `nothing_to_dig`, `dig_blocked`, `dump_full`, `no_exit`, `no_receiver`, `at_grade`, `no_soil` and `paved`, and for nothing else: a build's other stops cannot be caught. A machine that plans nothing four times running stops with `dig_blocked`, `dump_full` or `blocked` instead of waiting for ever.
+An action can use `on` for `blocked`, `no_path`, `no_entry`, `no_rights`, `no_charge`, `full`, `nothing_to_dig`, `dig_blocked`, `dump_full`, `no_exit`, `no_receiver`, `at_grade`, `no_soil`, `paved` and the six build and refine reasons above, and for nothing else. A machine that plans nothing four times running stops with `dig_blocked`, `dump_full` or `blocked` instead of waiting for ever.
 
 <!-- topic: energy -->
 ## Power and charging
@@ -591,17 +611,20 @@ Energy is money here: your balance at a site is the joules in your battery banks
 <!-- mode: open -->
 ### Building with a fabricator
 
-A deployed fabricator with a hopper, computer and Starlink dish builds a design: `machine_command({id, action:{kind:"build", design_id}})` or a `build` step. The design must be published or one of the owner's active designs. The hopper must already hold the design's whole mass of soil (`mass_kg` in `design_validate`), or the build is refused, or stops, with `no_soil`; a building fabricator takes no more soil. The build draws the design's make-energy (`cost_J`) and uses that soil in proportion to the draw, so at best it takes `cost_J` divided by the fabricator's `fabricator_W`. A design of 40 GJ takes about 3 sols at the stock fabricator's 150 kW.
+A deployed fabricator with a hopper, computer and Starlink dish builds a design: `machine_command({id, action:{kind:"build", design_id}})` or a `build` step. The design must be published or one of the owner's active designs, and made wholly on Mars: `design_validate` gives its `manufacturability` (guide topic design). Fabrication is strict:
 
-For scale: the published **Battery bank** needs 15,241 kg of soil and 1.591 TJ,
-119.5 sols at the stock fabricator's 150 kW, and holds 5.897 GJ.
+- Raw soil or ore is never built into anything. Refine it first (below).
+- A design with any Earth-only mass (electronics, batteries, computers, Starlink dishes, reactors, titanium, copper, rubber, fabric and more: `catalog.material_fabrication` and `catalog.part_fabrication`) is refused with `earth_only_component`, `detail.earth_only_kg` and `detail.earth_only_parts`. Ship such parts from Earth.
+- The fabricator's stock must already hold the design's `manufacturability.feedstocks_kg` (iron_steel, aluminum, silicon, glass, basalt_fiber, sintered_regolith, polymer_hdpe, and the fluids its tanks are filled with), or the build is refused, or stops, with `missing_feedstock`. `detail.missing` gives each short `resource` with `required_kg`, `available_kg`, `deficit_kg` and the `recipes` that make it. Bring feedstock with `transfer`, naming `resource` and `kg`.
+
+A building fabricator takes nothing more. The build draws the design's make-energy (`cost_J`) and uses the feedstock in proportion to the draw, so at best it takes `cost_J` divided by the fabricator's `fabricator_W`. A design of 40 GJ takes about 3 sols at the stock fabricator's 150 kW. The product's `embodied_mJ` is the build draw plus the embodied energy of the feedstock it used.
 
 The fabricator uses its owner's live generation first, starting with what the
 banks would spill. It covers any shortfall from owned banks, within their
 available energy and the charging round's grant. The job can also take
 contracted power over the site grid. Each millijoule delivered reaches the
-job, which uses soil in proportion to the draw. `program_stop` cancels a
-build and leaves its unused soil in the hopper. The product appears deployed beside the fabricator on the same plot, at the
+job, which uses feedstock in proportion to the draw. `program_stop` cancels a
+build and leaves its unused feedstock in the stock. The product appears deployed beside the fabricator on the same plot, at the
 first clear spot (for a machine, usually within a metre of the fabricator's
 keep-out). With no clear spot the build waits `no_room`, spending nothing if
 it has not started.
@@ -620,6 +643,22 @@ soil to it. The renter’s machines and suppliers with a delivery order may
 enter transfer range for the unload. Machine output belongs to the renter.
 A build that would leave a placement on the lessor’s plot is refused with
 `placement_on_rented_plot`.
+
+### Refining: ISRU
+
+Feedstock is made on Mars by refineries from raw ore, the atmosphere and electricity. A refinery is a deployed structure with an ISRU apparatus part (`co2_capture`, `water_extractor`, `electrolyzer`, `sabatier_reactor`, `smelter`), a computer, a Starlink dish, and a hopper for solids or a tank for fluids (guide topic design); the published ISRU plants are refineries. `machine_command({id, action:{kind:"refine", recipe, batches}})`, or `target_kg` of the recipe's main output instead of `batches`, or a `refine` step, runs one recipe. `catalog.recipes` lists all 17: each one's `apparatus`, its `inputs`, `atmosphere_kg`, `outputs` and `vented` kg per batch, `energy_MJ_per_batch`, `MJ_per_kg_primary`, and `mass_balanced` (always true: inputs and atmosphere equal outputs and vented gas).
+
+A refine is refused, or stops, with `not_refinery` (not a deployed refinery), `wrong_apparatus` (`detail.required_apparatus`, `installed_apparatus`), `missing_input` (`detail.missing`, each with the `recipes` that make it) or `storage_full` (no tank for fluid outputs, no hopper for solid ones, or no room for them). It draws `energy_MJ_per_batch` per batch from the owner's power, as a fabricator does, at the rating of the apparatus the recipe needs (`perf.apparatus`), and turns inputs into outputs in proportion. A refinery at work takes no transfers. Its row shows `refining` (`recipe`, `batches`, `total_mJ`, `used_mJ`) while it runs, and `state.stock`, `state.ore` and `state.fluid_m3` after.
+
+Soil dug at Jezero is bulk ore: when a recipe needs an ore the refinery lacks, it splits the soil in its hopper, by mass and with its `soil_mJ`, into 72% regolith_basalt, 14% iron_oxide, 6% clay_phyllosilicate, 4% hydrated_silica, 3% carbonate and 1% trace_metals. There is no water_ice in it. Fluids go to tanks and count against `tank_m3`, solids to the hopper.
+
+The chains:
+
+- Propellant: `co2_capture` (CO2 from the air); `extract_water_ice`, `extract_water_clay` or `extract_water_silica` (water; clay takes 20 times the energy per kg of water that ice does, and leaves tailings); `electrolyze_water` (hydrogen and oxygen); `sabatier` (CO2 and hydrogen to methane and water, which goes back to the electrolyzer). `moxie_o2` makes oxygen straight from CO2 and vents CO.
+- Metals: `smelt_iron_ore` or `smelt_basalt_iron` (iron_steel and oxygen); `mre_aluminum_silicon` or `mre_basalt_al_si` (aluminum, silicon, oxygen); `calcine_carbonate` (CO2).
+- Building stock: `sinter_regolith` and `sinter_tailings` (sintered_regolith), `refine_glass_silica` (glass), `refine_basalt_fiber` (basalt_fiber), `synthesize_polymer` (methane, CO2 and hydrogen to polymer_hdpe).
+
+Move stock between steps with `transfer`: `resource` names what (an ore, feedstock or fluid key, `soil` or `all`) and `kg` how much. Two of your placements on the same plot pipe it across, whatever the distance on the plot, with no machine and no energy; to anything else a machine carries it. Embodied energy goes with the stock (`stock_mJ` on the thing's row): every refine adds its electricity to its useful outputs by mass (tailings and vented gas carry none), and a build adds the feedstock's share to the product. So a part's `embodied_mJ` counts every joule from digging through refining to fabrication.
 <!-- /mode -->
 
 <!-- topic: limits -->

@@ -111,7 +111,8 @@ button, input { font: inherit; letter-spacing: inherit; text-transform: inherit;
 .login .play-text { margin: 0; font-size: 13px; line-height: 1.6; letter-spacing: 0.01em; text-transform: none; }
 .login .play-text:empty { display: none; }
 .login .play-text strong { font-weight: 500; }
-.login .play-heading { font: 500 11px/1.5 var(--font); letter-spacing: 0.08em; margin: 8px 0 0; padding-top: 18px; border-top: 1px solid var(--line); }
+.login .play-heading { font: 500 11px/1.5 var(--font); letter-spacing: 0.08em; margin: 0; }
+.login .play-full + .play-text { margin-top: 8px; padding-top: 18px; border-top: 1px solid var(--line); }
 .login .play-link { min-height: 40px; align-items: flex-end; flex-wrap: wrap; }
 /* the masked link and COPY share a line while the link fits on it whole; on a narrow phone COPY takes the next line */
 .login .play-link .btn { flex: 1 0 84px; }

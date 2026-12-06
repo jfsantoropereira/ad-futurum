@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../index.js';
 import { makeReadBudget } from '../read-budget.js';
+import { resolveRateScale } from '../world-rates.js';
 
 export const PASSWORD = 'correct horse battery';
 export const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -28,9 +29,9 @@ export async function fixture(t, options = {}) {
   };
   const start = async (overrides) => {
     assert.equal(server, null);
-    const { readBudget = makeTestReadBudget(), ...config } = { ...options, ...overrides };
+    const { readBudget = makeTestReadBudget(), rateScale = resolveRateScale(process.env.ADF_RATE_SCALE, 1), ...config } = { ...options, ...overrides };
     server = await startServer({ root, port: Number(process.env.PORT ?? 0), dev: false,
-      dataDir: path.join(dir, 'data'), ...config, readBudget });
+      dataDir: path.join(dir, 'data'), rateScale, ...config, readBudget });
   };
   const url = () => `http://127.0.0.1:${server.port}`;
 

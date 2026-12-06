@@ -1,11 +1,19 @@
 //   const rover = await createRover({ design, stats, terrain, scene, camera, canvas, hud, ui,
-//     spawn: { x, z, heading }, getSun, hudBase, obstacles, lighting })
+//     spawn: { x, z, heading }, getSun, hudBase, obstacles, lighting,
+//     initialBatteryWh, liveVehicle, onExit })
 //   lighting                the scene's lighting rig (gfx/light.js) or null: the rover, its
 //                           ink outline and its effects are drawn with it and cast shadows
+//   initialBatteryWh        what its battery holds at the start (default: full)
+//   liveVehicle             { id, name, isOwner }: a machine standing on Mars, driven by hand.
+//                           EXIT (and Escape) end the drive; no sunlight is added here, the
+//                           server keeps that account. onExit(summary) is then called with
+//                           { x, z, heading (rad), headingDeg, energyUsed_J, battery_Wh, moved_m }.
 //   rover.object            THREE.Object3D (already added to scene)
 //   rover.update(dt)        steps physics, moves the chase camera, updates the HUD stats
 //   rover.state             { speed_mps, altitude_m, battery_Wh, battery_frac, hopper_kg, hopper_frac, power_W, x, z, heading }
 //   rover.setActive(bool)   resume or release physics, controls and HUD
+//   rover.summary()         where it is and what it has spent (as given to onExit)
+//   rover.exit()            end a live drive: onExit(summary)
 //   rover.setLighting(rig)  change or drop the lighting rig
 //   rover.dispose()
 import * as THREE from 'three';
@@ -15,6 +23,7 @@ import { stoneFloor } from '../camera.js';
 import { attachControls } from './controls.js';
 import { makeFlight } from './flight.js';
 import { makeFlightEffects } from './flightEffects.js';
+import { makeWheelDust } from './dust.js';
 import { clamp, solarPower, updateCharge } from './model.js';
 import { createSimulation, initPhysics, makeEquipment, prepareParts, STEP } from './physics.js';
 
@@ -52,6 +61,8 @@ function getBaseHud(hud, hudBase) {
 }
 
 function makeCamera(camera, terrain, box, pose) {
+  // The chase camera hangs on a spring: the aim point follows the machine closely, the
+  // camera itself a beat behind, and it drops back a little as speed builds.
   const size = box.getSize(new THREE.Vector3());
   const aim = box.getCenter(new THREE.Vector3());
   const framing = Math.max(0.65, size.x, size.z, size.y * 1.35);
@@ -70,8 +81,9 @@ function makeCamera(camera, terrain, box, pose) {
       pitch = clamp(pitch + dy * 0.006, 0.09, 1.32);
     },
     zoom(scale) { factor = clamp(factor * scale, 0.52, 3.1); },
-    update(dt, snap = false, altitude = 0) {
-      const blend = snap ? 1 : 1 - Math.exp(-7 * dt);
+    update(dt, snap = false, altitude = 0, speed = 0) {
+      const blend = snap ? 1 : 1 - Math.exp(-9 * dt);
+      const lag = snap ? 1 : 1 - Math.exp(-4.5 * dt);
       direction.set(1, 0, 0).applyQuaternion(pose.rotation);
       if (direction.x ** 2 + direction.z ** 2 > 0.1) {
         const angle = Math.atan2(-direction.z, direction.x);
@@ -80,7 +92,7 @@ function makeCamera(camera, terrain, box, pose) {
       target.copy(aim).applyQuaternion(pose.rotation).add(pose.position);
       filteredTarget.lerp(target, blend);
       const pullback = Math.min(framing * 1.2, altitude * 0.17);
-      let distance = ((1.45 + 0.44 / Math.max(0.45, camera.aspect)) * framing + pullback) * factor;
+      let distance = ((1.45 + 0.44 / Math.max(0.45, camera.aspect)) * framing + pullback) * factor * (1 + clamp(speed / 14, 0, 0.3));
       if (altitude > 0) {
         // The site raises its near plane with camera height. Keep the craft in view on long climbs.
         const clearance = framing * 0.65;
@@ -98,7 +110,7 @@ function makeCamera(camera, terrain, box, pose) {
           desired.y = filteredTarget.y + (clearance - filteredTarget.y) / fraction;
         }
       }
-      camera.position.lerp(desired, blend);
+      camera.position.lerp(desired, lag);
       // Not under the ground, and not inside a boulder: over one, the camera rides up its shell.
       camera.position.y = Math.max(camera.position.y, terrain.heightAt(camera.position.x, camera.position.z) + 0.18,
         stoneFloor(terrain, camera.position.x, camera.position.z, camera.near));
@@ -110,6 +122,7 @@ function makeCamera(camera, terrain, box, pose) {
 export async function createRover({
   design, stats, terrain, scene, camera, canvas, hud, ui,
   spawn = { x: 0, z: 0, heading: 0 }, getSun, hudBase, obstacles, lighting = null, isCurrent = () => true,
+  initialBatteryWh, liveVehicle = null, onExit,
 }) {
   const valid = stats?.ok && stats.mass_kg > 0 && Number.isFinite(stats.mass_kg)
     && [...stats.bbox.min, ...stats.bbox.max, ...stats.com].every((n) => Number.isFinite(n) && Math.abs(n) < 1e6);
@@ -152,6 +165,9 @@ export async function createRover({
   };
   const flight = makeFlight(specs, stats, pose);
   const effects = flight ? makeFlightEffects(scene, terrain, box) : null;
+  const dust = !flight && equipment.wheels.length
+    ? makeWheelDust(scene, terrain, Math.min(...equipment.wheels.map((w) => w.spec.part.radius))) : null;
+  const wheelAt = new THREE.Vector3();
   const chase = makeCamera(camera, terrain, box, pose);
   const nose = new THREE.Vector3();
   let disposed = false;
@@ -168,6 +184,7 @@ export async function createRover({
     if (disposed || (lit?.rig ?? null) === (rig ?? null)) return;
     if (lit) { lit.ink.dispose(); lit.undo(true); lit = null; }
     effects?.setLighting(rig ?? null);
+    dust?.setLighting(rig ?? null);
     if (!rig) return;
     const undo = rig.adopt(group, { cast: true });
     const movers = [...built.wheels.map((w) => w.spin), ...built.rotors.map((r) => r.spin),
@@ -188,7 +205,12 @@ export async function createRover({
   let controls;
   let active = false;
   let digging = false;
-  let chargeJ = capacityJ;
+  // A machine on Mars starts with what its battery holds there.
+  let chargeJ = Number.isFinite(initialBatteryWh) ? clamp(initialBatteryWh * 3600, 0, capacityJ) : capacityJ;
+  const startChargeJ = chargeJ;
+  state.battery_Wh = chargeJ / 3600;
+  state.battery_frac = capacityJ > 0 ? chargeJ / capacityJ : 0;
+  let emptyShown = false, exited = false;
   let accumulator = 0;
   let pendingDump = false;
   let groundClock = 0;
@@ -232,6 +254,35 @@ export async function createRover({
     }
   };
   const dump = () => { pendingDump = true; };
+  let assistWanted = true;
+  const toggleAssist = () => {
+    if (!simulation?.setAssist) return;
+    simulation.setAssist(!simulation.assistOn);
+    assistWanted = simulation.assistOn;
+    const button = [...(hud?.el?.querySelectorAll('.br button') || [])].find((b) => b.textContent.startsWith('ASSIST'));
+    if (button) { button.textContent = assistWanted ? 'ASSIST ON' : 'ASSIST OFF'; button.setAttribute('aria-pressed', String(assistWanted)); }
+    else hud?.hint?.(assistWanted ? 'ASSIST ON' : 'ASSIST OFF', 1400);
+  };
+  const trail = [];
+  let trailX = x, trailZ = z;
+  const recordTrail = (px, pz) => {
+    if (!liveVehicle || trail.length >= 192) return;
+    if (Math.hypot(px - trailX, pz - trailZ) >= 6) {
+      trailX = px; trailZ = pz;
+      trail.push([Math.round(px * 1000) / 1000 || 0, Math.round(pz * 1000) / 1000 || 0]);
+    }
+  };
+  const summary = () => {
+    const headingDeg = Math.round(state.heading * 18000 / Math.PI) / 100;
+    return { x: state.x, z: state.z, heading: state.heading, headingDeg, battery_Wh: chargeJ / 3600,
+      energyUsed_J: Math.max(0, startChargeJ - chargeJ), moved_m: Math.hypot(state.x - x, state.z - z),
+      path: trail.slice() };
+  };
+  const exit = () => {
+    if (exited || !liveVehicle) return;
+    exited = true;
+    onExit?.(summary());
+  };
 
   function showHud() {
     const stats = [['SPEED', '0.0 km/h']];
@@ -251,6 +302,10 @@ export async function createRover({
       stats.push(['COST', energy(rightCost)]);
       actions.push({ label: 'RIGHT', primary: true, onClick: right, disabled: capacityJ > 0 && chargeJ < rightCost });
     }
+    if (liveVehicle) actions.push({ label: 'EXIT', onClick: exit });
+    if (!flight && equipment.wheels.length && actions.length < 4) {
+      actions.push({ label: assistWanted ? 'ASSIST ON' : 'ASSIST OFF', onClick: toggleAssist });
+    }
     hud?.set({ ...base, stats, actions });
     if (!flight && equipment.scoops.length) hud?.el?.querySelector('.br button')?.setAttribute('aria-pressed', String(digging));
     updateHud();
@@ -268,7 +323,8 @@ export async function createRover({
     const kmh = state.speed_mps * 3.6;
     hud?.stat('SPEED', `${(kmh < 0.3 ? 0 : kmh).toFixed(1)} km/h`);
     if (flight) hud?.stat('ALT', `${state.altitude_m.toFixed(1)} m`);
-    hud?.stat('CHARGE', capacityWh <= 0 ? '0.0%' : chargeAsEnergy ? kWh(state.battery_Wh) : `${(state.battery_frac * 100).toFixed(1)}%`);
+    hud?.stat('CHARGE', capacityWh <= 0 ? '0.0%' : liveVehicle ? `${kWh(state.battery_Wh)} ${(state.battery_frac * 100).toFixed(1)}%`
+      : chargeAsEnergy ? kWh(state.battery_Wh) : `${(state.battery_frac * 100).toFixed(1)}%`);
     if (!flight && equipment.hoppers.length) hud?.stat('LOAD', `${state.hopper_kg.toFixed(state.hopper_kg < 10 ? 1 : 0)} kg`);
     hud?.stat('POWER', `${Math.round(state.power_W)} W`);
   }
@@ -283,6 +339,11 @@ export async function createRover({
       pivot.quaternion.copy(wheel.spec.rotation).premultiply(wheel.visualSteer);
       pivot.position.y = part.pos[1] + wheel.offset;
       spin.rotation.z = wheel.spin;
+      // Dust off each wheel on the ground: more the faster it rolls.
+      if (dust && wheel.offset > -0.6 * wheel.travel && state.speed_mps > 0.6) {
+        pivot.getWorldPosition(wheelAt);
+        dust.emit(wheelAt.x, wheelAt.y - wheel.spec.part.radius, wheelAt.z, pose.linear.x, pose.linear.z, (state.speed_mps - 0.6) / 5);
+      }
     });
     if (flight) built.rotors.forEach(({ spin }, i) => { spin.rotation.y = flight.rotors[i].spin; });
     built.scoops.forEach(({ object, part }, i) => { object.position.y = part.pos[1] + (equipment.scoops[i]?.slide ?? 0); });
@@ -304,6 +365,7 @@ export async function createRover({
 
   const makeControls = () => attachControls({
     canvas, ui, toggleDig, dump, right, orbit: chase.orbit, zoom: chase.zoom,
+    exit: liveVehicle ? exit : undefined, toggleAssist: !flight && equipment.wheels.length ? toggleAssist : undefined,
     aircraft: !!flight, liftButtons: flight ? [...(hud?.el?.querySelectorAll('.br button') || [])].slice(0, 2) : [],
   });
 
@@ -314,6 +376,7 @@ export async function createRover({
       if (ready) {
         try {
           simulation = createSimulation({ specs, stats, terrain, equipment, pose, flight, obstacles });
+          simulation.setAssist?.(assistWanted);
         } catch (error) {
           console.warn('Rover physics unavailable', error);
         }
@@ -329,6 +392,7 @@ export async function createRover({
     simulation = null;
     flight?.pause();
     effects?.hide();
+    dust?.hide();
     accumulator = 0;
     groundClock = 0;
     pendingDump = false;
@@ -343,6 +407,9 @@ export async function createRover({
     state,
     setActive,
     setLighting,
+    summary,
+    exit,
+    get energyUsed_J() { return Math.max(0, startChargeJ - chargeJ); },
     /** For checking the RIGHT action by hand or from a script: lays the machine on its roof where it stands. */
     upset() { simulation?.upset(); },
     /** What the stability control last decided ({ limit, reason, held }), or null without one. */
@@ -355,7 +422,8 @@ export async function createRover({
         pendingDump = false;
         const input = controls?.read() ?? { throttle: 0, steer: 0 };
         const sun = getSun?.();
-        const generatedW = solarPower(perf.solar_W || 0, Number.isFinite(sun?.elevation) ? sun.elevation : 0);
+        // Driven live, the sun's share is the server's to count, not this page's.
+        const generatedW = liveVehicle ? 0 : solarPower(perf.solar_W || 0, Number.isFinite(sun?.elevation) ? sun.elevation : 0);
         accumulator += dt;
         groundClock -= dt;
         let spent = 0;
@@ -381,8 +449,12 @@ export async function createRover({
         state.heading = Math.atan2(-nose.z, nose.x);
         state.x = pose.position.x;
         state.z = pose.position.z;
+        recordTrail(state.x, state.z);
         state.battery_Wh = chargeJ / 3600;
         state.battery_frac = capacityJ > 0 ? chargeJ / capacityJ : 0;
+        // Flat: the motors get nothing (the budget is the charge), the parking brake holds it.
+        if (capacityJ > 0 && chargeJ <= 0 && !emptyShown) { emptyShown = true; hud?.hint?.('BATTERY EMPTY', 3000); }
+        else if (chargeJ > 0) emptyShown = false;
         // The computer has stopped it short of something (a drop, a slope it cannot stand on):
         // one word says what. Letting go and pushing again drives on regardless.
         const hold = simulation.assist;
@@ -398,8 +470,9 @@ export async function createRover({
         updateModel();
         castShadow();
         effects?.update(dt, pose, state.altitude_m, flight.throttle, sun);
+        dust?.update(dt);
       }
-      chase.update(dt, false, state.altitude_m);
+      chase.update(dt, false, state.altitude_m, state.speed_mps);
       updateHud();
     },
     dispose() {
@@ -410,6 +483,7 @@ export async function createRover({
       scene.remove(group);
       disposeDesignObject(group);
       effects?.dispose();
+      dust?.dispose();
     },
   };
 }

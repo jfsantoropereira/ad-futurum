@@ -7,11 +7,20 @@ import { millis, money, quotePrice } from './money.js';
 //   ... the world runs ...
 //   const violations = auditEconomy({ econ, world, time, levels, since: mark });
 //
-// `econ` is the store (store.js). `world` gives `bankEnergy(site, t)` and
-// `energyNow(site, t)`; without it only what is stored is checked. `levels` is
-// `(site, t) => Map(thing ID -> joules in its battery)`, for the identities that
-// are about a battery over a span; they need `since` too. What could not be
-// checked for want of one of these is named in `violations.skipped`.
+// `econ` is the store (store.js). `world` gives `bankEnergy(site, t)`,
+// `energyNow(site, t)` and `batteryLevels(site, t)`; without it only what is
+// stored is checked. `levels` is `(site, t) => Map(thing ID -> joules in its
+// battery)`; without it the world's `batteryLevels` (every thing, in mJ) is
+// used. The span identities need `since` too. What could not be checked for
+// want of one of these is named in `violations.skipped`.
+//
+// The spans are measured against the meter's running totals over every sol
+// (SQL sums), never the rows of one sol, so a books check that replays only
+// the sol it closes (`journal`, `fromSol`, `untilSol`) still checks every
+// battery and bank from its mark. A thing made since the mark starts from
+// what it came with (`born_mJ`). `violations.report` gives the span's energy
+// by subsystem, its residual and the tolerances it was held to; the books
+// keep it with their verdict.
 //
 // Stored energy is whole millijoules. The charge ratio rounds once per leg,
 // before the legs are added to the meter and grouped into recharges.
@@ -30,14 +39,14 @@ const KEPT_TENTHS = Math.round((constants.ECON?.transfer_efficiency ?? 0.9) * 10
 const GENERATION = new Set(['stored', 'store_loss', 'curtailed', 'direct']);
 // A discharge can reach an owned bank or a bank buying the delivered energy.
 const GIVEN = ['discharge', 'deposit', 'deposit_loss'];
-const USES = new Set(USE_KINDS.filter((kind) => kind !== 'build')), KNOWN = new Set(METER_KINDS);
+const USES = new Set(USE_KINDS.filter((kind) => kind !== 'build' && kind !== 'refine')), KNOWN = new Set(METER_KINDS);
 const key = (...parts) => parts.join('|');
 const MARKET_ENTRIES = new Set(['trade', 'loan', 'repay', 'default', 'rent', 'rent_bank', 'socket', 'delivery']);
 const ratioOff = ({ in: incoming, loss }) => incoming * (10 - KEPT_TENTHS) - loss * KEPT_TENTHS;
 
 /** The meter's totals, with the world's unsettled rows added, grouped as each identity needs them. */
 function gather({ econ, world, time, sites, fromSol, untilSol, row_mJ = AUDIT_TOLERANCE.row_mJ, scan = (rows) => rows }) {
-  const groups = { generation: new Map(), charge: new Map(), ratio: new Map(), thing: new Map(), bank: new Map(), charged: new Map(),
+  const groups = { generation: new Map(), charge: new Map(), ratio: new Map(),
     given: new Map(), kept: new Map(), openDischarges: new Map(), energyDeliveries: new Map(), gridSent: new Map(), gridLoss: new Map(), surplus: new Map() };
   const bad = [];
   const at = (map, id, fields) => {
@@ -57,7 +66,7 @@ function gather({ econ, world, time, sites, fromSol, untilSol, row_mJ = AUDIT_TO
       const ratio = at(groups.ratio, key(site, thing_id, sol), { site, thing_id, sol, in: 0, loss: 0, open: 0 });
       ratio[kind === 'charge_in' ? 'in' : 'loss'] += mJ;
       if (open && kind === 'charge_in') ratio.open++;
-    } else if (kind === 'build' || kind === 'grid_in' || kind === 'grid_loss') add(at(groups.charge, key(site, sol), { site, sol }), mJ);
+    } else if (kind === 'build' || kind === 'refine' || kind === 'grid_in' || kind === 'grid_loss') add(at(groups.charge, key(site, sol), { site, sol }), mJ);
     else if (kind === 'direct' || kind === 'discharged') add(at(groups.charge, key(site, sol), { site, sol }), -mJ);
     // Discharges and deposits may now name different owners.
     if (GIVEN.includes(kind)) {
@@ -76,23 +85,11 @@ function gather({ econ, world, time, sites, fromSol, untilSol, row_mJ = AUDIT_TO
       const kept = at(groups.kept, key(site, owner_id, thing_id, sol), { site, owner_id, thing_id, sol, in: 0, loss: 0 });
       kept[kind === 'deposit' ? 'in' : 'loss'] += mJ;
     }
-    // What a battery holds: in by charging, storing or a deposit, out by work, idling or discharging.
-    const flow = kind === 'charge_in' || kind === 'stored' || kind === 'deposit' || kind === 'grid_in' ? mJ
-      : USES.has(kind) || kind === 'discharged' || kind === 'discharge' ? -mJ : null;
-    if (flow !== null) add(at(groups.thing, key(site, thing_id), { site, thing_id }), flow);
-    if (kind === 'stored' || kind === 'deposit' || kind === 'grid_in' || kind === 'discharged')
-      add(at(groups.bank, key(site, owner_id), { site, owner_id }), kind === 'discharged' ? -mJ : mJ);
   }
   for (const row of scan(econ.meterRows(sites.length === 1 ? sites[0] : undefined, fromSol, untilSol))) {
     if (!KNOWN.has(row.kind)) bad.push({ check: 'meter_kind', ...row });
     else if (row.ms < 0 || row.mJ < -row_mJ) bad.push({ check: 'meter_negative', ...row });
     take(row);
-    // The charging that is settled, by thing: what the recharge log must come to.
-    if (row.kind === 'charge_in' || row.kind === 'charge_loss') {
-      const total = at(groups.charged, key(row.site, row.thing_id), { in: 0, loss: 0 });
-      total[row.kind === 'charge_in' ? 'in' : 'loss'] += row.mJ;
-      total.rows++;
-    }
   }
   if (typeof world?.energyNow === 'function') for (const site of sites) for (const row of scan(world.energyNow(site, time) ?? [])) if (fromSol === undefined || row.sol >= fromSol && row.sol < untilSol) take(row, true);
   return { groups, bad };
@@ -100,19 +97,75 @@ function gather({ econ, world, time, sites, fromSol, untilSol, row_mJ = AUDIT_TO
 
 function readings({ world, time, sites, levels }) {
   const battery = new Map(), banks = new Map();
+  // Every thing the world has, when it is the world that says: a thing missing from a mark is new.
+  const allThings = !levels && typeof world?.batteryLevels === 'function';
   for (const site of sites) {
     if (levels) for (const [id, J] of levels(site, time)) battery.set(key(site, id), Math.round(J * 1000));
+    else if (allThings) for (const [id, mJ] of world.batteryLevels(site, time)) battery.set(key(site, id), mJ);
     if (typeof world?.bankEnergy === 'function') for (const [owner, J] of world.bankEnergy(site, time)) banks.set(key(site, owner), J);
   }
-  return { battery, banks };
+  return { battery, banks, allThings, hasLevels: Boolean(levels) || allThings };
 }
 
-/** Where a span begins: battery levels, bank energy and the meter's totals at `time`. */
-export function markEconomy({ econ, world, time = world?.time?.(), sites = SITES, levels }) {
-  const { groups } = gather({ econ, world, time, sites });
-  return { time, ledger: new Map(sites.map((site) => [site, econ.ledgerHead(site)])),
-    thing: groups.thing, bank: groups.bank, ...readings({ world, time, sites, levels }) };
+// What a battery holds: in by charging, storing, a deposit or the grid; out by work, idling or discharging.
+const thingFlow = (kind, mJ) => kind === 'charge_in' || kind === 'stored' || kind === 'deposit' || kind === 'grid_in' ? mJ
+  : USES.has(kind) || kind === 'discharged' || kind === 'discharge' ? -mJ : null;
+const bankFlow = (kind, mJ) => kind === 'stored' || kind === 'deposit' || kind === 'grid_in' ? mJ : kind === 'discharged' ? -mJ : null;
+
+/**
+ * The meter's running totals across every sol at `time`: the settled rows by SQL sum, the
+ * world's unsettled rows added. By thing and by owner's banks for the spans, by site and kind
+ * for the report, and the settled charging by thing for the recharge log.
+ */
+function runningTotals({ econ, world, time, sites }) {
+  const thing = new Map(), bank = new Map(), kinds = new Map(), charged = new Map();
+  const at = (map, id, fields) => {
+    let group = map.get(id);
+    if (!group) map.set(id, group = { ...fields, mJ: 0, rows: 0 });
+    return group;
+  };
+  const take = (site, { thing_id, owner_id, kind, mJ, rows }, settled) => {
+    const total = at(kinds, key(site, kind), {});
+    total.mJ += mJ;
+    total.rows += rows;
+    const flow = thingFlow(kind, mJ);
+    if (flow !== null) {
+      const group = at(thing, key(site, thing_id), {});
+      group.mJ += flow;
+      group.rows += rows;
+    }
+    const banked = bankFlow(kind, mJ);
+    if (banked !== null) {
+      const group = at(bank, key(site, owner_id), {});
+      group.mJ += banked;
+      group.rows += rows;
+    }
+    if (settled && (kind === 'charge_in' || kind === 'charge_loss')) {
+      const group = at(charged, key(site, thing_id), { in: 0, loss: 0 });
+      group[kind === 'charge_in' ? 'in' : 'loss'] += mJ;
+      group.rows += rows;
+    }
+  };
+  for (const site of sites) {
+    for (const row of econ.journal(site).meterTotals()) take(site, row, true);
+    if (typeof world?.energyNow === 'function') for (const row of world.energyNow(site, time) ?? []) take(site, { ...row, rows: 1 }, false);
+  }
+  return { thing, bank, kinds, charged };
 }
+
+/** Where a span begins: battery levels, bank energy, the meter's running totals and embodied energy at `time`. */
+export function markEconomy({ econ, world, time = world?.time?.(), sites = SITES, levels }) {
+  const { thing, bank, kinds } = runningTotals({ econ, world, time, sites });
+  const { battery, banks, allThings } = readings({ world, time, sites, levels });
+  const embodied = new Map(sites.map((site) => [site,
+    econ.journal(site).things().reduce((sum, row) => sum + (row.embodied_mJ ?? 0), 0)]));
+  return { time, ledger: new Map(sites.map((site) => [site, econ.ledgerHead(site)])),
+    thing, bank, kinds, battery, banks, embodied, allThings };
+}
+
+/** A mark as text for the books' table, and back. */
+export const markToJson = (mark) => JSON.stringify(mark, (_, value) => value instanceof Map ? { __map: [...value] } : value);
+export const markFromJson = (text) => JSON.parse(text, (_, value) => value?.__map ? new Map(value.__map) : value);
 
 const add = (map, id, value) => map.set(id, (map.get(id) ?? 0) + value);
 const addTitle = (map, id, mJ) => map.set(id, (map.get(id) ?? 0n) + BigInt(mJ));
@@ -295,11 +348,13 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
   const legs = new Map(), charged = new Map();
   const siteFilter = sites.length === 1 ? sites[0] : undefined;
   for (const { site, thing_id, sol, count } of scan(econ.chargeLegs(siteFilter, fromSol, untilSol))) legs.set(key(site, thing_id, sol), count);
-  if (journal) skipped.push('recharge log totals (offline audit)');
-  if (!journal) for (const { site, thing_id, in_mJ, loss_mJ } of scan(econ.archivedRecharges(siteFilter))) {
+  // The recharge log, archived and open, is checked in every audit, the books' sol checks included.
+  for (const { site, thing_id, in_mJ, loss_mJ } of scan(econ.archivedRecharges(siteFilter))) {
+    if (!sites.includes(site)) continue;
     charged.set(key(site, thing_id), { in: in_mJ, loss: loss_mJ });
   }
-  if (!journal) for (const { seq, site, thing_id, in_mJ, loss_mJ, direct_mJ, discharged_mJ } of scan(econ.allCharges(siteFilter))) {
+  for (const { seq, site, thing_id, in_mJ, loss_mJ, direct_mJ, discharged_mJ } of scan(econ.allCharges(siteFilter))) {
+    if (!sites.includes(site)) continue;
     const off = in_mJ + loss_mJ - direct_mJ - discharged_mJ;
     if (Math.abs(off) > allowed({ rows: 4 })) report({ check: 'recharge', seq, site, thing_id, off_mJ: off });
     const id = key(site, thing_id), total = charged.get(id) ?? { in: 0, loss: 0 };
@@ -344,9 +399,10 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
     if (owner_id === commons) report({ check: 'public_title', site, J });
   }
   for (const [site, J] of sums) if (J !== 0) report({ check: 'titles_sum', site, off_mJ: J });
-  const localReplay = new Map(), gifts = new Map(), deliveryLedger = new Map();
+  const localReplay = new Map(), deliveryLedger = new Map();
   const archive = econ.archivedDeliveries, archiveTotals = new Map();
-  if (!journal) replayEntries({ econ, rows: scan(econ.ledger(siteFilter)), replay: localReplay, gifts, deliveryLedger, since, time, report,
+  // (Bank energy moved by ledger entries is read for the spans below, from the mark's ledger head.)
+  if (!journal) replayEntries({ econ, rows: scan(econ.ledger(siteFilter)), replay: localReplay, deliveryLedger, report,
     archiveHead: new Map(sites.map((site) => [site, archive.head(site)])), archiveTotals });
   const replay = journal ? new Map(journal.titles().map(({ owner_id, mJ }) => [key(siteFilter, owner_id), BigInt(mJ)])) : localReplay;
   const pendingGrid = sites.flatMap((site) => econ.pendingGrid(site));
@@ -488,27 +544,69 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
     }
   }
 
-  // Over the span since the mark: the meter's flows plus any bank received or given.
+  // Over the span since the mark: the meter's flows plus any bank received or given, against
+  // the meter's running totals over every sol (so a sol check sees the whole span), and for a
+  // thing made since the mark, from the energy it came with.
   const now = readings({ world, time, sites, levels });
+  const cur = runningTotals({ econ, world, time, sites });
+  const siteRows = new Map(sites.map((site) => [site, econ.journal(site).things()]));
+  const born = new Map(), bornOwner = new Map(), embodied = new Map();
+  for (const [site, rows] of siteRows) for (const row of rows) {
+    born.set(key(site, row.id), row.born_mJ ?? 0);
+    bornOwner.set(key(site, row.id), row.born_owner_id ?? row.owner_id);
+    add(embodied, site, row.embodied_mJ ?? 0);
+  }
+  const spans = new Map(sites.map((site) => [site, { stock: 0, bank: 0, drift: 0, rows: 0, checked: 0 }]));
+  const exact = Boolean(since) && now.allThings && since.allThings === true;
   if (!since) skipped.push('battery and bank spans (no mark to measure from)');
   else {
     const span = (check, name, level, was, group, before, moved = 0) => {
       const off = (level - was) - ((group?.mJ ?? 0) - (before?.mJ ?? 0)) - moved;
-      const most = row_mJ * ((group?.rows ?? 0) + (before?.rows ?? 0) + 1);
+      const spanRows = Math.max(0, (group?.rows ?? 0) - (before?.rows ?? 0));
+      const most = row_mJ * (spanRows + 1);
+      const tally = spans.get(name.site);
+      if (tally) {
+        tally.drift += Math.abs(off);
+        tally.rows += spanRows + 1;
+        tally.checked++;
+      }
       if (!(Math.abs(off) <= most)) report({ check, ...name, off_mJ: off, allowed_mJ: most, from: since.time, to: time });
     };
-    if (!levels) skipped.push('battery spans per thing (no battery levels given)');
-    else for (const [id, level] of now.battery) {
-      if (!since.battery.has(id)) continue;
-      const [site, thing_id] = id.split('|');
-      span('battery', { site, thing_id }, level, since.battery.get(id), groups.thing.get(id), since.thing.get(id));
+    if (!now.hasLevels) skipped.push('battery spans per thing (no battery levels given)');
+    else {
+      const ids = new Set([...now.battery.keys(), ...(exact ? since.battery.keys() : [])]);
+      for (const id of ids) {
+        const known = since.battery.has(id);
+        if (!known && !exact) continue;
+        const [site, thing_id] = id.split('|');
+        // A thing gone since the mark holds nothing now; one made since started from what it came with.
+        const level = now.battery.get(id) ?? 0, was = known ? since.battery.get(id) : born.get(id) ?? 0;
+        if (spans.has(site)) spans.get(site).stock += level - was;
+        span('battery', { site, thing_id, ...(!known && { new: true }), ...(!now.battery.has(id) && { gone: true }) },
+          level, was, cur.thing.get(id), since.thing.get(id));
+      }
     }
     // The same for all of an owner's banks together, from the world's own account of them.
-    for (const id of new Set([...now.banks.keys(), ...gifts.keys()])) {
-      if (!since.banks.has(id) && !gifts.has(id)) continue;
-      const J = now.banks.get(id) ?? 0;
+    const moves = new Map();
+    for (const site of sites) for (const row of econ.journal(site).bankMoves(since.ledger?.get(site) ?? 0, time)) {
+      add(moves, key(site, row.bank_from ?? row.from_id), -row.bank_mJ);
+      add(moves, key(site, row.bank_to ?? row.to_id), row.bank_mJ);
+    }
+    // Banks made since the mark brought their own stock to their creator (even if transferred mid-span).
+    const bornBanks = new Map();
+    if (exact && typeof world?.banks === 'function') for (const site of sites) {
+      const owners = new Set([...now.banks.keys()].filter((id) => id.startsWith(site + '|')).map((id) => id.slice(site.length + 1)));
+      for (const owner of owners) for (const bank of world.banks(site, owner, time)) {
+        const id = key(site, bank.id);
+        if (!since.battery.has(id)) add(bornBanks, key(site, bornOwner.get(id) ?? owner), born.get(id) ?? 0);
+      }
+    }
+    for (const id of new Set([...now.banks.keys(), ...since.banks.keys(), ...moves.keys(), ...bornBanks.keys()])) {
+      if (!exact && !since.banks.has(id) && !moves.has(id)) continue;
       const [site, owner_id] = id.split('|');
-      span('bank', { site, owner_id }, Math.round(J * 1000), Math.round((since.banks.get(id) ?? 0) * 1000), groups.bank.get(id), since.bank.get(id), gifts.get(id));
+      const level = millis(now.banks.get(id) ?? 0), was = millis(since.banks.get(id) ?? 0);
+      if (spans.has(site)) spans.get(site).bank += level - was - (bornBanks.get(id) ?? 0) - (moves.get(id) ?? 0);
+      span('bank', { site, owner_id }, level, was, cur.bank.get(id), since.bank.get(id), (moves.get(id) ?? 0) + (bornBanks.get(id) ?? 0));
     }
   }
 
@@ -539,9 +637,12 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
   if (legacyBalances) report({ check: 'legacy_balance', players: legacyBalances });
 
   // The proposed recharge log, where there is one: each recharge adds up, and they are all of the meter's charging.
-  if (charged.size) {
-    // (A recharge is logged with the meter rows of the plan that closed, so the log is compared with what is settled.)
-    const metered = groups.charged;
+  // A world that keeps a recharge log (the real one does, for every charge) is held to it even when
+  // the log is empty; a history made of bare meter rows has none to compare.
+  if (charged.size || typeof world?.batteryLevels === 'function') {
+    // (A recharge is logged with the meter rows of the plan that closed, so the log is compared with
+    // what is settled: every sol's, whatever window the rest of the audit reads.)
+    const metered = cur.charged;
     for (const id of new Set([...charged.keys(), ...metered.keys()])) {
       const log = charged.get(id) ?? { in: 0, loss: 0 }, meter = metered.get(id) ?? { in: 0, loss: 0, rows: 0 };
       const [site, thing_id] = id.split('|');
@@ -551,6 +652,64 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
     }
   }
 
+  // The span's energy by subsystem, and what is left over: per site, generation less use, losses,
+  // curtailment and the change in every battery and bank. Exact only with every thing on both ends.
+  const kindSpan = (site, kind) => (cur.kinds.get(key(site, kind))?.mJ ?? 0) - (since?.kinds?.get(key(site, kind))?.mJ ?? 0);
+  const rowSpan = (site) => [...cur.kinds].filter(([id]) => id.startsWith(site + '|'))
+    .reduce((sum, [id, { rows }]) => sum + Math.abs(rows - (since?.kinds?.get(id)?.rows ?? 0)), 0);
+  const bySite = {};
+  for (const site of sites) {
+    const consumption_by_kind = Object.fromEntries(USE_KINDS.map((kind) => [kind, kindSpan(site, kind)]));
+    const consumption = Object.values(consumption_by_kind).reduce((a, b) => a + b, 0);
+    const generated = kindSpan(site, 'generated'), surplus = kindSpan(site, 'grid_surplus');
+    const chargeLoss = kindSpan(site, 'charge_loss');
+    const otherLoss = kindSpan(site, 'store_loss') + kindSpan(site, 'deposit_loss') + kindSpan(site, 'grid_loss');
+    const curtailed = kindSpan(site, 'curtailed'), tally = spans.get(site);
+    let wallet = 0, titlesNet = 0;
+    for (const [id, J] of now.banks) if (id.startsWith(site + '|') && id !== key(site, founder) && id !== key(site, commons)) wallet += millis(J);
+    for (const [id, mJ] of titles) if (id.startsWith(site + '|')) titlesNet += mJ;
+    const stock = exact ? tally.stock : null;
+    const residual = exact ? generated + surplus - consumption - chargeLoss - otherLoss - curtailed - stock : null;
+    const residualAllowed = row_mJ * (rowSpan(site) + tally.checked + 1);
+    if (exact && Math.abs(residual) > residualAllowed) {
+      report({ check: 'conservation', site, residual_mJ: residual, allowed_mJ: residualAllowed, from: since.time, to: time });
+    }
+    bySite[site] = {
+      from: since?.time ?? null, to: time ?? null,
+      solar_reactor_generated_mJ: generated, grid_surplus_mJ: surplus,
+      battery_delta_mJ: exact ? stock - tally.bank : null, bank_delta_mJ: since ? tally.bank : null, stock_delta_mJ: stock,
+      consumption_mJ: consumption, consumption_by_kind,
+      charge_loss_mJ: chargeLoss, other_loss_mJ: otherLoss, curtailed_mJ: curtailed,
+      market_escrow_mJ: econ.journal(site).held_mJ(), wallet_bank_mJ: wallet, titles_net_mJ: titlesNet,
+      embodied_assets_mJ: embodied.get(site) ?? 0,
+      embodied_delta_mJ: since?.embodied?.has(site) ? (embodied.get(site) ?? 0) - since.embodied.get(site) : null,
+      residual_mJ: residual, residual_allowed_mJ: residualAllowed,
+      drift_mJ: since ? tally.drift : null, spans_checked: tally.checked,
+    };
+  }
+  const SUMMED = ['solar_reactor_generated_mJ', 'grid_surplus_mJ', 'battery_delta_mJ', 'bank_delta_mJ', 'stock_delta_mJ',
+    'consumption_mJ', 'charge_loss_mJ', 'other_loss_mJ', 'curtailed_mJ', 'market_escrow_mJ', 'wallet_bank_mJ', 'titles_net_mJ',
+    'embodied_assets_mJ', 'residual_mJ', 'residual_allowed_mJ', 'drift_mJ', 'spans_checked'];
+  const total = Object.fromEntries(SUMMED.map((field) => {
+    const values = Object.values(bySite).map((row) => row[field]);
+    return [field, values.some((value) => value === null) ? null : values.reduce((a, b) => a + b, 0)];
+  }));
+
   if (dropped) violations.push({ check: 'more', count: dropped });
-  return Object.defineProperty(violations, 'skipped', { value: skipped });
+  const summary = {
+    clean: violations.length === 0, errors: violations.length, skipped: [...skipped], time: time ?? null,
+    since: since ? { time: since.time, ledger: Object.fromEntries(since.ledger ?? []) } : null,
+    exact,
+    tolerance: { row_mJ, battery: 'row_mJ x (meter rows on both ends + 1), per thing',
+      bank: 'row_mJ x (meter rows on both ends + 1), per owner', recharge: 'row_mJ x 4 per recharge, row_mJ x meter rows per thing total',
+      conservation: 'row_mJ x (meter rows in the span + spans checked + 1), per site' },
+    checks: [...new Set(violations.map(({ check }) => check))],
+    sites: bySite, total,
+  };
+  // Where the next span can start, when this one comes out clean: the same instant, as a mark.
+  const next = { time, ledger: new Map(sites.map((site) => [site, econ.ledgerHead(site)])), thing: cur.thing, bank: cur.bank,
+    kinds: cur.kinds, battery: now.battery, banks: now.banks, embodied, allThings: now.allThings };
+  Object.defineProperty(violations, 'skipped', { value: skipped });
+  Object.defineProperty(violations, 'report', { value: summary });
+  return Object.defineProperty(violations, 'mark', { value: next });
 }

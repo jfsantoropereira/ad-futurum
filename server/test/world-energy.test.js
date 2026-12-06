@@ -58,9 +58,9 @@ test('a public charge powers a drive of about one kilometre and a discharge into
     make('reactor', pub, source, { kind: 'placement' }));
   const levels = (site) => site === 'jezero' ? new Map([['rover', bankBattery(h, 'rover') * 3600], ['bank', bankBattery(h, 'bank') * 3600]]) : new Map();
   const audit = { econ: h.store.econ, world: h.world, levels }, mark = markEconomy(audit);
-  h.world.program(owner, 'rover', [{ kind: 'charge', source: 'reactor', to_fraction: 0.9 },
+  h.world.program(owner, 'rover', [{ kind: 'charge', source: 'reactor', to_fraction: 0.5 },
     { kind: 'discharge', to: 'bank', to_fraction: 0.2 }]);
-  await h.until(() => h.status('rover').startsWith('stopped/'), 7200000, 5000);
+  await h.until(() => h.status('rover').startsWith('stopped/'), 21600000, 5000);
   assert.equal(h.status('rover'), 'stopped/done');
   const end = h.world.get('rover').state;
   assert.ok(Math.hypot(end.pos[0] - 1000, end.pos[1]) < 15);

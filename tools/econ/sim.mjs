@@ -5,7 +5,7 @@
 //        [--switch sockets,delivery,fabricator | none] [--every-min 120]
 //        [--commuters N] [--parkers 10] [--landed-charge 0.3] [--json <file>]
 //
-// A fresh database in <data> (default /tmp/adf-market-data/sim;
+// A fresh database in <data> (default /tmp/adf-data/sim;
 // its adf.db* are deleted first), the server's own store, seeds, market runtime and world
 // options as server/index.js passes them, ADF_WORLD=open and ADF_LANDING=on. Players are
 // made through the store and loaded one piece at a time through the manifest handler a
@@ -50,7 +50,7 @@ const option = (name, fallback) => {
 };
 const flag = (name) => args.includes('--' + name);
 const SRC = path.resolve(option('src', path.join(here, '../..')));
-const DATA = path.resolve(option('data', '/tmp/adf-market-data/sim'));
+const DATA = path.resolve(option('data', '/tmp/adf-data/sim'));
 const SOLS = Number(option('sols', 100));
 const SEED = Number(option('seed', 1));
 const EVERY_MS = Number(option('every-min', 120)) * 60000;

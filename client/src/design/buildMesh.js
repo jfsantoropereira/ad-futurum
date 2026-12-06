@@ -9,7 +9,7 @@
 // piece poking through its pallet. tools/factory/part-bounds.mjs checks it.
 import * as THREE from 'three';
 import { expandParts, motorGeometry, reactorGeometry } from '@shared/design.js';
-import { MATERIALS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR } from '@shared/materials.js';
+import { MATERIALS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS } from '@shared/materials.js';
 import { toon, glow, edges, PALETTE } from '../gfx/toon.js';
 
 const D2R = Math.PI / 180;
@@ -173,6 +173,8 @@ function buildPart(p, out, opt) {
     }
     case 'reactor': reactorPart(p, g, E); break;
     case 'fabricator': g.add(mesh(new THREE.BoxGeometry(...p.size), color ?? FABRICATOR.color, E)); break;
+    case 'co2_capture': case 'water_extractor': case 'electrolyzer': case 'sabatier_reactor': case 'smelter':
+      g.add(mesh(new THREE.BoxGeometry(...p.size), color ?? ISRU_APPARATUS[p.type].color, E)); break;
     case 'wedge': g.add(mesh(wedgeGeometry(...p.size), color, E)); break;
     case 'cylinder': g.add(mesh(new THREE.CylinderGeometry(p.radius_top ?? p.radius, p.radius, p.height, seg(28, k), 1, !!p.open), color, E, p.open ? { side: THREE.DoubleSide } : undefined)); break;
     case 'sphere': g.add(mesh(new THREE.SphereGeometry(p.radius, seg(28, k), seg(18, k, 4)), color, false)); break;
@@ -280,13 +282,15 @@ function buildPart(p, out, opt) {
     case 'solar_panel': {
       const tech = SOLAR_TECH[p.tech] || SOLAR_TECH.silicon;
       const [x, z] = p.size;
-      g.add(mesh(new THREE.BoxGeometry(x, 0.03, z), p.color || tech.color, false));
-      const frame = new THREE.BoxGeometry(x, 0.032, z);
+      const inset = Math.min(0.05, x * 0.02, z * 0.02);
+      g.add(mesh(new THREE.BoxGeometry(x, 0.032, z), p.color || tech.color, false));
+      const frame = new THREE.BoxGeometry(x, 0.034, z);
       g.add(edges(frame, PALETTE.paper, 0.7));
+      frame.dispose();
       const cols = Math.min(12, Math.max(1, Math.round(x / 0.5))), rows = Math.min(12, Math.max(1, Math.round(z / 0.5)));
       const pts = [];
-      for (let i = 1; i < cols; i++) { const xx = -x / 2 + (i * x) / cols; pts.push(xx, 0.017, -z / 2, xx, 0.017, z / 2); }
-      for (let j = 1; j < rows; j++) { const zz = -z / 2 + (j * z) / rows; pts.push(-x / 2, 0.017, zz, x / 2, 0.017, zz); }
+      for (let i = 1; i < cols; i++) { const xx = -x / 2 + (i * x) / cols; pts.push(xx, 0.0175, -z / 2 + inset, xx, 0.0175, z / 2 - inset); }
+      for (let j = 1; j < rows; j++) { const zz = -z / 2 + (j * z) / rows; pts.push(-x / 2 + inset, 0.0175, zz, x / 2 - inset, 0.0175, zz); }
       if (pts.length) {
         const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
         const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: PALETTE.paper, transparent: true, opacity: 0.35 }));

@@ -15,7 +15,7 @@ const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77
 const providers = () => new Map([['jezero', flat], ['korolev', flat]]);
 const ADMIN = 'k'.repeat(40);
 const ORDERS = ['machines_list', 'parcel_open', 'machine_command', 'program_set', 'program_stop'];
-const READS = ['site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_things', 'land_get'];
+const READS = ['site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_minerals', 'site_things', 'land_get'];
 
 async function mcp(url, token) {
   const client = new Client({ name: 'modes-test', version: '1' });
