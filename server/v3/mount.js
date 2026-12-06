@@ -12,6 +12,9 @@ const MODULES = [orch1Export, orch2Physics, orch3Thermal, orch4Flights];
 const wiredBridgeThermal = new WeakMap();
 const wiredFlightsBridge = new WeakMap();
 const wiredFlightsThermal = new WeakMap();
+// stage -> latest env seen by a mount call. The landing hook reads it when a flyer lands,
+// because the MCP mount carries no env and the mounts can run in any order.
+const envByStage = new WeakMap();
 
 /** MCP tool names from V3 modules that mutate state (charged as writes in `server/mcp.js`). */
 export function v3McpWriteNames() {
@@ -29,11 +32,15 @@ export function v3McpWriteNames() {
  * 2. Orch 4 <-> Orch 2: Methalox launch awaits bubble detach (`onBeforeLaunch`) so `final_checkpoint`
  *    settles before `inFlight` flips to `true`, retains `onBubbleDetach` as a safety net for sync callers,
  *    and landing clears any stale origin-site detachment state and emits `flyer_landed`.
- * 3. Orch 4 -> Orch 3: Landing notifies `worldThermal.tickSite()` to immediately re-evaluate the
- *    destination site thermal environment for the relocated flyer.
+ * 3. Orch 4 -> Orch 3: with `ADF_THERMAL_AUTO=on`, landing runs `worldThermal.tickSite()` to
+ *    re-evaluate the destination site at once. `tickSite` settles survival heat for every
+ *    machine at the site, so with the auto loop off it is not called: bystanders are never
+ *    billed by someone else's landing, and the flyer's thermal state is read lazily.
+ *    Landing also closes any control socket still bound to the flyer's origin site.
  */
-export function wireV3CrossLinks(stage, store = null) {
+export function wireV3CrossLinks(stage, store = null, env = undefined) {
   if (!stage?.enabled) return false;
+  if (env && typeof env === 'object') envByStage.set(stage, env);
   const bridge = orch2Physics.getPhysicsBridge?.(stage);
   const thermal = orch3Thermal.getWorldThermal?.(stage);
   const flights = orch4Flights.getFlightManager?.(stage, { store });
@@ -76,8 +83,10 @@ export function wireV3CrossLinks(stage, store = null) {
         detachFlyer(flyerId).catch(() => {});
       },
       onBubbleAttach: ({ flyerId, siteId, pos }) => {
-        // Clear any stale origin-site bubble binding without opening an idle bubble
-        // unnecessarily if no control client is attached.
+        // Control sockets opened against the origin site (or during the flight) must not
+        // outlive the landing: close them so clients reconnect at the destination.
+        bridge.closeControlHandles?.(flyerId, 'flyer_landed');
+        // Clear any stale origin-site bubble binding without opening an idle bubble.
         const stale = bridge.getBubbleForMachine?.(flyerId);
         if (stale && stale.site !== siteId && typeof bridge.detachMachine === 'function') {
           bridge.detachMachine(flyerId).catch(() => {});
@@ -97,7 +106,7 @@ export function wireV3CrossLinks(stage, store = null) {
     }
     if (!seen.has(thermal)) {
       flights.onLand?.(({ siteId, landedAt }) => {
-        if (!siteId) return;
+        if (!siteId || envByStage.get(stage)?.ADF_THERMAL_AUTO !== 'on') return;
         try {
           thermal.tickSite(siteId, landedAt);
         } catch (err) {
@@ -117,7 +126,7 @@ export function mountV3Api(app, ctx) {
   for (const mod of MODULES) {
     mod.mountRoutes?.(app, ctx);
   }
-  wireV3CrossLinks(ctx?.stage, ctx?.store);
+  wireV3CrossLinks(ctx?.stage, ctx?.store, ctx?.env);
 }
 
 /** Register V3 MCP tools on an MCP request server. Called once from `server/mcp.js`. */
@@ -125,7 +134,7 @@ export function registerV3McpTools(ctx) {
   for (const mod of MODULES) {
     mod.registerMcpTools?.(ctx);
   }
-  wireV3CrossLinks(ctx?.stage, ctx?.store);
+  wireV3CrossLinks(ctx?.stage, ctx?.store, ctx?.env);
 }
 
 /**
@@ -139,7 +148,7 @@ export function attachV3Server(httpServer, ctx) {
     const cleanup = mod.attachUpgrade?.(httpServer, ctx);
     if (typeof cleanup === 'function') cleanups.push(cleanup);
   }
-  wireV3CrossLinks(ctx?.stage, ctx?.store);
+  wireV3CrossLinks(ctx?.stage, ctx?.store, ctx?.env);
   return async () => {
     for (const fn of cleanups) {
       try { await fn(); } catch (err) { console.error('v3 cleanup:', err); }

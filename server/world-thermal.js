@@ -23,6 +23,7 @@ import {
   computeProximityHeat,
   solveSteadyStateTemp,
   computeThrottleFactor,
+  throttledWasteW,
   computeBatteryEfficiency,
   classifyThermalStatus,
 } from '../shared/sim/thermal.js';
@@ -36,11 +37,6 @@ function round2(n) {
 
 function round3(n) {
   return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
-}
-
-// Radiation a hot hull gives off, which a neighbour can capture.
-function hotRejectionW(entry, ambient) {
-  return entry.rejection_W > 50 && entry.temp_K > ambient.temp_amb_K + 40 ? entry.rejection_W : 0;
 }
 
 // A thing with a plan (running, or ended but not yet closed by its turn) belongs to that
@@ -237,7 +233,9 @@ export function makeWorldThermal(stage, options = {}) {
 
       const activityWasteW = estimateActivityWasteW(snap, entry.model);
       const ingestedWasteW = dt_s > 0 ? entry.pending_waste_J / dt_s : 0;
-      const totalWasteW = activityWasteW + ingestedWasteW;
+      // The throttle first: an overheating industrial node makes less waste heat, and only what
+      // it makes can be shared. The node's step then takes this figure as is (no second throttle).
+      const totalWasteW = throttledWasteW(activityWasteW + ingestedWasteW, entry.temp_K, entry.model, entry.model.has_industrial);
 
       prepared.push({
         snap,
@@ -253,8 +251,9 @@ export function makeWorldThermal(stage, options = {}) {
       id: snap.thing.id,
       pos: Array.isArray(snap.state?.pos) ? snap.state.pos : [0, 0],
       temp_K: entry.temp_K,
-      // Hot emitters share both active waste heat and thermal radiation from hot hulls
-      waste_out_W: Math.max(totalWasteW, hotRejectionW(entry, ambient)),
+      // Only the waste heat the node makes after its throttle is shared, and all of what is
+      // shared leaves it; a hot hull's own radiation stays in its rejection.
+      waste_out_W: totalWasteW,
       hull_area_m2: entry.model.hull_area_m2,
       has_heat_exchanger: entry.model.has_heat_exchanger,
       heat_exchanger_effectiveness: entry.model.heat_exchanger_effectiveness,
@@ -267,12 +266,13 @@ export function makeWorldThermal(stage, options = {}) {
     for (const item of prepared) {
       const { snap, entry, dt_ms, dt_s, totalWasteW } = item;
       const proxW = proxMap.get(snap.thing.id) ?? 0;
-      // What a receiver captures leaves its source. Waste heat given away is taken off the
-      // source's own input; radiation from a hot hull is already in its rejection.
+      // What a receiver captures leaves its source: the waste heat given away is taken off the
+      // source's own input, so kept + given is exactly what it made.
       const emittedW = proxMap.emitted?.get(snap.thing.id) ?? 0;
-      const fromWaste = totalWasteW > 0 && totalWasteW >= hotRejectionW(entry, ambient);
-      const prox_out_W = fromWaste ? Math.min(emittedW, totalWasteW) : 0;
+      const prox_out_W = Math.min(emittedW, totalWasteW);
       const netWasteW = totalWasteW - prox_out_W;
+      // What the node made after its throttle: what it keeps (waste_in_W) plus what it gave away.
+      entry.waste_made_W = totalWasteW;
 
       if (dt_ms <= 0) {
         entry.prox_in_W = proxW;
@@ -322,7 +322,7 @@ export function makeWorldThermal(stage, options = {}) {
           prox_in_W: proxW,
           available_elec_J: remElecJ,
           heater_enabled: remElecJ > 0,
-          apply_throttle_to_waste: entry.model.has_industrial,
+          apply_throttle_to_waste: false,
         });
         entry.temp_K = step.temp_K;
         totalHeaterJ += step.heater_elec_J;
@@ -444,6 +444,7 @@ export function makeWorldThermal(stage, options = {}) {
       waste_in_W: round2(entry.waste_in_W),
       prox_in_W: round2(entry.prox_in_W),
       prox_out_W: round2(entry.prox_out_W ?? 0),
+      waste_made_W: round2(entry.waste_made_W ?? entry.waste_in_W),
       heater_deferred: Boolean(entry.heater_deferred),
       throttle_factor: round3(entry.throttle_factor),
       battery_efficiency: round3(entry.battery_efficiency),

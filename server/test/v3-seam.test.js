@@ -134,7 +134,7 @@ test('world.v3 settles actuate/heat draws + voxel edits atomically with clean bo
 
 const refused = (status, code) => (error) => error?.status === status && error?.message === code;
 
-async function openV3(t, dir, clock) {
+async function openV3(t, dir, clock, options = {}) {
   const store = openStore(dir, 7);
   const runtime = makeMarketRuntime(store.econ);
   const providers = new Map([['jezero', flat], ['korolev', flat]]);
@@ -142,7 +142,7 @@ async function openV3(t, dir, clock) {
     mode: 'open', auto: false, now: () => clock.now, devPlacement: true, areas: new Map(),
     meter: runtime.meter, owed: runtime.bankFloor, timers: runtime.timers, socket: runtime.socket,
     lessor: runtime.lessor, delivery: runtime.delivery, energyDelivery: runtime.energyDelivery,
-    ownerChanged: runtime.ownerChanged,
+    ownerChanged: runtime.ownerChanged, ...options,
   });
   runtime.attach(world);
   const books = makeBooks(store.econ, world);
@@ -157,14 +157,14 @@ async function openV3(t, dir, clock) {
   return { store, world, books, close };
 }
 
-async function setupV3(t) {
+async function setupV3(t, options) {
   const h = await harness(t, { start: EPOCH });
   const designs = { buggy: h.design('starter-buggy.json'), bank: h.design('battery-bank.json') };
   const alice = h.player('ALICE'), bob = h.player('BOB');
   const dir = h.dir;
   h.close();
   const clock = { now: EPOCH };
-  const opened = await openV3(t, dir, clock);
+  const opened = await openV3(t, dir, clock, typeof options === 'function' ? options({ alice, bob }) : options);
   opened.world.land.grant(alice, 'jezero', { pos: [0, 0], side_m: 100 });
   opened.world.land.grant(bob, 'jezero', { pos: [200, 0], side_m: 50 });
   return { dir, clock, alice, bob, ...designs, ...opened };
@@ -395,6 +395,149 @@ test('settleBubbleCheckpoint rolls back every machine and every chunk when a lat
   const patch = world.v3.getTerrainPatch('jezero', 11, 10, 2, 5);
   assert.equal(patch.heights.length, 25);
   assert.ok(patch.heights.some((h) => h < 0), 'the dug cell reads below the flat datum');
-  assert.ok(patch.voxel_boxes.length > 0);
+  assert.ok(patch.edited_chunks.length > 0);
+  assert.deepEqual(patch.voxel_boxes, [], 'a dig places nothing to collide with');
   clean(c.books);
+});
+
+// ---- Council round 2 regressions -----------------------------------------------
+
+const battery = (world, id) => world.v3.getMachineSnapshot(id).battery_mJ;
+
+test('a machine made since the mark that flies to another site keeps both books clean', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock } = c;
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 100 });
+  clean(c.books);
+
+  // (a) Made at Jezero after the mark, flown to Korolev in the same span.
+  clock.now += 1000;
+  world.add([make('born-a', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  world.v3.settleMachineDraw({ thingId: 'born-a', mJ: 50_000_000, ms: 1000, tStartMs: clock.now - 1000, tEndMs: clock.now });
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-a', toSite: 'korolev', pos: [20, 20] });
+  assert.equal(world.thingBirth('born-a').site, 'jezero');
+  clock.now += 1000;
+  const check = clean(c.books);
+  assert.equal(check.sites.jezero.verdict, 'clean');
+  assert.equal(check.sites.korolev.verdict, 'clean');
+});
+
+test('a machine made since the mark that flies away and back within one span keeps both books clean', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock } = c;
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 100 });
+  clean(c.books);
+
+  // (b) Made at Jezero after the mark, Jezero -> Korolev -> Jezero before the next check.
+  clock.now += 1000;
+  world.add([make('born-b', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-b', toSite: 'korolev', pos: [20, 20] });
+  clock.now += 1000;
+  world.v3.settleMachineDraw({ thingId: 'born-b', mJ: 30_000_000, ms: 1000, tStartMs: clock.now - 1000, tEndMs: clock.now });
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-b', toSite: 'jezero', pos: [12, 12] });
+  clock.now += 1000;
+  clean(c.books);
+});
+
+test('a machine that left before the mark, drained flat, flies home with 0 mJ and both books stay clean', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock } = c;
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 100 });
+  // (c) Made at Jezero and flown to Korolev before the mark; the mark is taken while at Korolev.
+  world.add([make('born-c', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-c', toSite: 'korolev', pos: [20, 20] });
+  clock.now += 1000;
+  clean(c.books);
+
+  clock.now += 1000;
+  world.v3.settleMachineDraw({ thingId: 'born-c', mJ: battery(world, 'born-c'), ms: 1000, tStartMs: clock.now - 1000, tEndMs: clock.now });
+  assert.equal(battery(world, 'born-c'), 0);
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-c', toSite: 'jezero', pos: [12, 12] });
+  // A flat battery's move is still metered both ways.
+  const rows = (site, kind) => [...c.store.econ.meterRows(site)].filter((row) => row.kind === kind && row.thing_id === 'born-c');
+  assert.equal(rows('korolev', 'relocate_out').length, 1);
+  assert.equal(rows('jezero', 'relocate_in').length, 1);
+  clock.now += 1000;
+  clean(c.books);
+
+  // (d) At home at the mark, out and back again.
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-c', toSite: 'korolev', pos: [20, 20] });
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'born-c', toSite: 'jezero', pos: [12, 12] });
+  clock.now += 1000;
+  clean(c.books);
+});
+
+test('a rented or promised machine cannot fly to another site, and an airborne flyer cannot change hands', async (t) => {
+  const c = await setupV3(t, ({ bob }) => ({
+    lessor: (id) => id === 'rented-1' ? bob.id : null,
+    promised: (id) => id === 'promised-1',
+  }));
+  const { world, alice, bob, clock } = c;
+  world.add([
+    make('rented-1', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 }),
+    make('promised-1', alice, c.buggy, { pos: [20, 10], time: clock.now, battery_Wh: 500 }),
+    make('free-1', alice, c.buggy, { pos: [30, 10], time: clock.now, battery_Wh: 500 }),
+  ], clock.now);
+  clock.now += 1000;
+  assert.deepEqual(world.v3.isEncumbered('rented-1'), { encumbered: true, reason: 'rented' });
+  assert.deepEqual(world.v3.isEncumbered('promised-1'), { encumbered: true, reason: 'promised' });
+  assert.deepEqual(world.v3.isEncumbered('free-1'), { encumbered: false, reason: null });
+  assert.throws(() => world.v3.relocateMachine({ thingId: 'rented-1', toSite: 'korolev', pos: [0, 0] }), refused(409, 'rented'));
+  assert.throws(() => world.v3.relocateMachine({ thingId: 'promised-1', toSite: 'korolev', pos: [0, 0] }), refused(409, 'promised'));
+  assert.equal(world.v3.getMachineSnapshot('rented-1').siteId, 'jezero');
+  // Within its own site a rented machine may still hop.
+  world.v3.relocateMachine({ thingId: 'rented-1', pos: [11, 10] });
+
+  world.v3.relocateMachine({ thingId: 'free-1', inFlight: true });
+  clock.now += 1000;
+  assert.throws(() => world.setOwner('free-1', bob), refused(409, 'in_flight'));
+  assert.equal(world.v3.getMachineSnapshot('free-1').thing.owner.id, alice.id);
+  clock.now += 1000;
+  world.v3.relocateMachine({ thingId: 'free-1', pos: [32, 10], inFlight: false });
+  world.setOwner('free-1', bob);
+  assert.equal(world.v3.getMachineSnapshot('free-1').thing.owner.id, bob.id);
+  clean(c.books);
+});
+
+test('a null payload leaves v3_payload as it was', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock } = c;
+  world.add([make('null-pay', alice, c.buggy, { pos: [10, 10], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  world.v3.settleMachineDraw({ thingId: 'null-pay', payload: { flight_state: { tanks: { lox_kg: 50 } } } });
+  clock.now += 1000;
+  world.v3.settleMachineDraw({ thingId: 'null-pay', payload: null });
+  world.v3.relocateMachine({ thingId: 'null-pay', pos: [11, 10], payload: null });
+  world.v3.transferStock({ fromId: 'null-pay', fromPatch: { v3_payload: null } });
+  assert.equal(world.v3.getMachineSnapshot('null-pay').thing.state.v3_payload.flight_state.tanks.lox_kg, 50);
+});
+
+test('getTerrainPatch returns placed voxels between its height samples as solid { pos, size } boxes', async (t) => {
+  const c = await setupV3(t);
+  const { world, alice, clock } = c;
+  world.add([make('builder', alice, c.buggy, { pos: [30, 30], time: clock.now, battery_Wh: 500 })], clock.now);
+  clock.now += 1000;
+  // Two 0.5 m blocks on the flat ground at x 10.5-11, z 9.5-10 and 10.5-11: the 1 m lattice
+  // around (11, 10) samples x 9..13 and z 8..12, so no height sample lands on either.
+  world.v3.settleMachineDraw({ thingId: 'builder', voxelEdits: [
+    { op: 'place', spec: { shape: 'voxels', list: [[21, 0, 19], [21, 0, 21]] } },
+  ] });
+  const patch = world.v3.getTerrainPatch('jezero', 11, 10, 2, 5);
+  assert.ok(patch.heights.every((h) => h === 0), `the lattice steps over both blocks: ${patch.heights}`);
+  assert.ok(patch.edited_chunks.length > 0);
+  assert.deepEqual(patch.voxel_boxes, [
+    { pos: [10.75, 0.25, 9.75], size: [0.5, 0.5, 0.5] },
+    { pos: [10.75, 0.25, 10.75], size: [0.5, 0.5, 0.5] },
+  ]);
+  for (const box of patch.voxel_boxes) assert.deepEqual(Object.keys(box), ['pos', 'size']);
+  // Outside the patch they are not colliders.
+  assert.deepEqual(world.v3.getTerrainPatch('jezero', 40, 40, 2, 5).voxel_boxes, []);
 });

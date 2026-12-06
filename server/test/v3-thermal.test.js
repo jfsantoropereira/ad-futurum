@@ -287,3 +287,60 @@ test('thermal ticks skip bank placements, keep the books clean through a cold ni
   assert.deepEqual(audit.violations, [], JSON.stringify(audit.violations));
   assert.equal(audit.sites.korolev.verdict, 'clean');
 });
+
+test('a throttled emitter shares only the waste heat it makes: kept + captured equals its post-throttle waste', async (t) => {
+  const nightMs = findSiteNightMs('korolev', EPOCH);
+  const h = await harness(t, { start: nightMs });
+  const dir = h.dir;
+  const buggy = h.design('starter-buggy.json');
+  const reactor = h.design('reactor-unit.json');
+  const alice = h.player('ALICE');
+  h.close();
+
+  const clock = { now: nightMs };
+  const store = openStore(dir, 7);
+  const runtime = makeMarketRuntime(store.econ);
+  const world = await makeWorld(store, new Map([['jezero', flat], ['korolev', flat]]), {
+    mode: 'open', auto: false, now: () => clock.now, devPlacement: true, areas: new Map(),
+    meter: runtime.meter, owed: runtime.bankFloor, timers: runtime.timers, socket: runtime.socket,
+    lessor: runtime.lessor, delivery: runtime.delivery, energyDelivery: runtime.energyDelivery, ownerChanged: runtime.ownerChanged,
+  });
+  runtime.attach(world);
+  t.after(() => { world.close(); store.close(); });
+  world.land.grant(alice, 'korolev', { pos: [0, 0], side_m: 300 });
+  world.add([
+    make('hot-reactor', alice, reactor, { pos: [0, 0], time: clock.now, site: 'korolev', battery_Wh: 0 }),
+    make('hot-rover', alice, buggy, { pos: [3, 0], time: clock.now, site: 'korolev', battery_Wh: 2000 }),
+  ], clock.now);
+
+  const thermal = makeWorldThermal(world, { store, now: () => clock.now });
+  thermal.tick(clock.now);
+  const model = thermal.getEntry('hot-reactor').model;
+  assert.ok(model.has_industrial, 'the reactor throttles its waste heat when it overheats');
+
+  // Unthrottled: the nominal waste heat it makes.
+  thermal.setThingTemp('hot-reactor', model.t_throttle_K - 5);
+  thermal.setThingTemp('hot-rover', 230);
+  clock.now += 1000;
+  thermal.tickSite('korolev', clock.now);
+  const nominalW = thermal.getEntry('hot-reactor').waste_made_W;
+  assert.ok(nominalW > 0);
+
+  // Half way to its maximum it runs at ~50% and makes half the waste heat.
+  const halfK = (model.t_throttle_K + model.t_max_K) / 2;
+  thermal.setThingTemp('hot-reactor', halfK);
+  thermal.setThingTemp('hot-rover', 230);
+  clock.now += 1000;
+  thermal.tickSite('korolev', clock.now);
+  const src = thermal.getEntry('hot-reactor'), dst = thermal.getEntry('hot-rover');
+  const madeW = src.waste_made_W;
+  assert.ok(Math.abs(madeW - nominalW * 0.5) < 1e-6 * nominalW, `throttled waste ${madeW} W vs half of ${nominalW} W`);
+  assert.ok(dst.prox_in_W > 0, 'the rover captures some of it');
+  assert.ok(src.prox_out_W > 0, 'the reactor gives that away');
+  // No overcredit: what the receiver captures is exactly what the source gives, and what the
+  // source keeps plus what it gives is what it made after its throttle.
+  assert.ok(Math.abs(dst.prox_in_W - src.prox_out_W) < 1e-9, `captured ${dst.prox_in_W} W vs given ${src.prox_out_W} W`);
+  assert.ok(Math.abs(src.waste_in_W + dst.prox_in_W - madeW) < 1e-9,
+    `kept ${src.waste_in_W} W + captured ${dst.prox_in_W} W vs made ${madeW} W`);
+  assert.ok(src.waste_in_W + dst.prox_in_W < nominalW * 0.5 + 1e-6);
+});

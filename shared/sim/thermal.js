@@ -725,6 +725,16 @@ export function computeThrottleFactor(temp_K, model) {
   return Math.max(0, Math.min(1, (model.t_max_K - temp_K) / Math.max(1, model.t_max_K - model.t_throttle_K)));
 }
 
+/**
+ * The waste heat (W) a node actually rejects at `temp_K`: an overheating node that throttles
+ * (`apply_throttle`, industrial nodes) makes only `throttle_factor` of its nominal waste. Proximity
+ * sharing must start from this figure, so a receiver never captures heat the source did not make.
+ */
+export function throttledWasteW(waste_W, temp_K, model, apply_throttle = true) {
+  const waste = Math.max(0, Number.isFinite(waste_W) ? waste_W : 0);
+  return apply_throttle ? waste * computeThrottleFactor(temp_K, model) : waste;
+}
+
 /** Battery discharge efficiency / capacity retention factor in [min_cold_efficiency, 1] at temp_K. */
 export function computeBatteryEfficiency(temp_K, model) {
   if (!model.has_battery) return 1.0;
@@ -942,6 +952,8 @@ export function stepThermalNode({
  * smelters, fabricators, busy machines) to nearby targets at the same Mars site via
  * either an active `heat_exchanger` loop or passive radiative view factor.
  * Strictly conserves energy: total captured heat never exceeds 80% of any source's waste output.
+ * `waste_out_W` must be what the source rejects after any thermal throttle (`throttledWasteW`):
+ * sharing from the nominal figure would credit receivers with heat a throttled source never made.
  *
  * @param {Array<{
  *   id: string,

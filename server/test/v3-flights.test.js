@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ADF1_FORMAT } from '../../shared/v3/contract.js';
-import { JEZERO_KOROLEV_DISTANCE_KM, planFlightTrajectory, sampleFlightAt } from '../../shared/sim/propulsion.js';
+import { JEZERO_KOROLEV_DISTANCE_KM, computeBoiloff, planFlightTrajectory, sampleFlightAt } from '../../shared/sim/propulsion.js';
 import { makeBooks } from '../econ/books.js';
 import { makeMarketRuntime } from '../econ/market.js';
 import { startServer } from '../index.js';
@@ -57,6 +57,16 @@ function makeFlyerDesign({
     joints: [],
     components,
   };
+}
+
+// Residual propellant after the flight's boil-off: landing settles boil-off since launch.
+function afterFlightBoiloff(flights, flyerId, launch, landedAtMs) {
+  return computeBoiloff({
+    loxKg: launch.remaining_lox_kg,
+    ch4Kg: launch.remaining_ch4_kg,
+    dtS: (landedAtMs - launch.launched_at) / 1000,
+    insulated: flights.getFlyerSpec(flyerId).insulated,
+  });
 }
 
 async function setupWorld(t) {
@@ -176,8 +186,11 @@ test('local 5 km hop inside Jezero conserves propellant, cargo, bubble boundary 
   assert.equal(summary.cargo_mass_kg, 600);
   assert.equal(summary.cargo.fluids.water, 400);
   assert.equal(summary.cargo.ore.iron_oxide, 200);
-  assert.ok(Math.abs(summary.tanks.lox_kg - (1750 - launch.burn_lox_kg)) < 1e-9);
-  assert.ok(Math.abs(summary.tanks.ch4_kg - (500 - launch.burn_ch4_kg)) < 1e-9);
+  // Propellant: loaded = burned + boiled off in flight + left in the tanks.
+  const boiled = afterFlightBoiloff(flights, 'flyer-local-1', launch, clock.now);
+  assert.ok(boiled.lox_lost_kg > 0 && boiled.ch4_lost_kg > 0, 'expected some in-flight boil-off');
+  assert.ok(Math.abs(summary.tanks.lox_kg + boiled.lox_lost_kg + launch.burn_lox_kg - 1750) < 1e-9);
+  assert.ok(Math.abs(summary.tanks.ch4_kg + boiled.ch4_lost_kg + launch.burn_ch4_kg - 500) < 1e-9);
 
   // Books remain 100% clean
   const check = books.check({ time: clock.now });
@@ -196,13 +209,28 @@ test('full ~4,234 km Jezero -> Korolev suborbital flight conserves water/ore car
   jezRefinery.state.stock = { oxygen: 20_000, methane: 6_000, water: 1_000 };
   jezRefinery.state.ore = { water_ice: 500, iron_oxide: 500 };
 
-  const korDepot = make('depot-kor-sub', alice, buggy, { pos: [125, -250], time: clock.now, battery_Wh: 0 });
+  // The depot has a real tank and hopper: a target with tank_m3/hopper_m3 of 0 refuses cargo.
+  const depotDesign = addDesign(store, alice, 'starter-buggy.json', (raw) => {
+    raw.name = 'Korolev Cargo Depot';
+    raw.parts.push(
+      { type: 'tank', radius: 0.6, height: 1.4, pos: [0, 1.2, 0], material: 'aluminum' },
+      { type: 'hopper', size: [1.0, 0.6, 1.0], pos: [0.6, 1.0, 0], material: 'aluminum' },
+    );
+  });
+  const korDepot = make('depot-kor-sub', alice, depotDesign, { pos: [125, -250], time: clock.now, battery_Wh: 0 });
   korDepot.site = 'korolev';
   korDepot.state.stock = {};
   korDepot.state.ore = {};
 
+  // A plain buggy has no tank (tank_m3: 0) and no hopper: it must refuse unloaded cargo.
+  const korBuggy = make('buggy-kor-sub', alice, buggy, { pos: [118, -250], time: clock.now, battery_Wh: 0 });
+  korBuggy.site = 'korolev';
+
   const flyer = make('flyer-inter-1', alice, buggy, { pos: [0, 0], time: clock.now, battery_Wh: 0 });
-  world.add([jezRefinery, korDepot, flyer], clock.now);
+  world.add([jezRefinery, korDepot, korBuggy, flyer], clock.now);
+  assert.ok(world.v3.getMachineSnapshot('depot-kor-sub', clock.now).spec.tank_m3 > 0.75);
+  assert.ok(world.v3.getMachineSnapshot('depot-kor-sub', clock.now).spec.hopper_m3 > 0);
+  assert.equal(world.v3.getMachineSnapshot('buggy-kor-sub', clock.now).spec.tank_m3, 0);
 
   const flights = makeFlightManager({ stage: world, store });
   flights.registerFlyer('flyer-inter-1', makeFlyerDesign());
@@ -265,6 +293,19 @@ test('full ~4,234 km Jezero -> Korolev suborbital flight conserves water/ore car
   assert.deepEqual(korSnap.state.pos, [120, -250]);
   assert.equal(korSnap.thing.inFlight, false);
 
+  // Regression: a tankless buggy (tank_m3: 0) and hopperless buggy (hopper_m3: 0) refuse cargo
+  // instead of treating an explicit zero as unlimited.
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-inter-1', targetId: 'buggy-kor-sub', cargo: { fluids: { water: 10 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'capacity_exceeded',
+  );
+  assert.throws(
+    () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-inter-1', targetId: 'buggy-kor-sub', cargo: { ore: { iron_oxide: 10 } }, nowMs: clock.now }),
+    (err) => err.status === 409 && err.message === 'capacity_exceeded',
+  );
+  assert.equal(world.v3.getMachineSnapshot('buggy-kor-sub', clock.now).state.stock?.water ?? 0, 0);
+  assert.equal(flights.getFlyerSummary('flyer-inter-1', clock.now).cargo_mass_kg, 1200);
+
   // Unload cargo into Korolev depot and verify 100% mass conservation across planets/sites
   const unloaded = flights.unloadCargo({
     owner: alice,
@@ -281,10 +322,11 @@ test('full ~4,234 km Jezero -> Korolev suborbital flight conserves water/ore car
   assert.equal(jezRefAfter.state.stock.water + korDepotAfter.state.stock.water, 1000);
   // Total iron_oxide: 50 left in Jezero + 450 delivered to Korolev === 500 original!
   assert.equal(jezRefAfter.state.ore.iron_oxide + korDepotAfter.state.ore.iron_oxide, 500);
-  // Propellant mass conserved: burned + remaining_on_flyer + remaining_in_refinery === initial!
+  // Propellant mass conserved: burned + boiled off in flight + remaining_on_flyer + remaining_in_refinery === initial!
   const flyerAfter = flights.getFlyerSummary('flyer-inter-1', clock.now);
-  assert.ok(Math.abs(jezRefAfter.state.stock.oxygen + flyerAfter.tanks.lox_kg + launch.burn_lox_kg - 20_000) < 1e-6);
-  assert.ok(Math.abs(jezRefAfter.state.stock.methane + flyerAfter.tanks.ch4_kg + launch.burn_ch4_kg - 6_000) < 1e-6);
+  const boiled = afterFlightBoiloff(flights, 'flyer-inter-1', launch, launch.arrives_at + 1000);
+  assert.ok(Math.abs(jezRefAfter.state.stock.oxygen + flyerAfter.tanks.lox_kg + boiled.lox_lost_kg + launch.burn_lox_kg - 20_000) < 1e-6);
+  assert.ok(Math.abs(jezRefAfter.state.stock.methane + flyerAfter.tanks.ch4_kg + boiled.ch4_lost_kg + launch.burn_ch4_kg - 6_000) < 1e-6);
 
   // Books clean at both Jezero and Korolev
   const check = books.check({ time: clock.now });
@@ -684,6 +726,84 @@ test('refuses self-transfers, out-of-reach peers, inFlight/busy/held peers, and 
     () => flights.unloadCargo({ owner: alice, flyerId: 'flyer-hardened', targetId: 'flyer-peer', cargo: { fluids: { water: 10 } }, nowMs: clock.now }),
     (err) => err.status === 409 && err.message === 'in_flight',
   );
+});
+
+test('rented or promised flyers cannot launch, and every transfer settles elapsed boil-off first', async (t) => {
+  const { clock, store, world, alice, buggy } = await setupWorld(t);
+
+  world.land.grant(alice, 'jezero', { pos: [0, 0], side_m: 100 });
+  const refinery = make('ref-enc', alice, buggy, { pos: [5, 0], time: clock.now, battery_Wh: 0 });
+  refinery.state.stock = { oxygen: 10_000, methane: 3_000, water: 500 };
+  const flyer = make('flyer-enc', alice, buggy, { pos: [0, 0], time: clock.now, battery_Wh: 0 });
+  world.add([refinery, flyer], clock.now);
+
+  // Encumbrance comes from the world seam; stub it per thing for this test.
+  const claims = new Map();
+  const hadOwn = Object.prototype.hasOwnProperty.call(world.v3, 'isEncumbered');
+  const original = world.v3.isEncumbered;
+  world.v3.isEncumbered = (id) => (claims.has(id)
+    ? { encumbered: true, reason: claims.get(id) }
+    : (original?.call(world.v3, id) ?? { encumbered: false, reason: null }));
+  t.after(() => {
+    if (hadOwn) world.v3.isEncumbered = original;
+    else delete world.v3.isEncumbered;
+  });
+
+  const detached = [];
+  const flights = makeFlightManager({
+    stage: world,
+    store,
+    onBeforeLaunch: async ({ flyerId }) => { detached.push(flyerId); return { ok: true, detached: true }; },
+  });
+  flights.registerFlyer('flyer-enc', makeFlyerDesign());
+  flights.refuel({ owner: alice, flyerId: 'flyer-enc', sourceId: 'ref-enc', lox_kg: 1750, ch4_kg: 500, nowMs: clock.now });
+
+  for (const reason of ['rented', 'promised']) {
+    claims.set('flyer-enc', reason);
+    // Refused before the pre-launch detach, so its bubble and control sockets are untouched.
+    await assert.rejects(
+      flights.prepareLaunch({ owner: alice, flyerId: 'flyer-enc' }),
+      (err) => err.status === 409 && err.message === reason,
+    );
+    assert.throws(
+      () => flights.launch({ owner: alice, flyerId: 'flyer-enc', toSite: 'jezero', toPos: [1000, 0], nowMs: clock.now }),
+      (err) => err.status === 409 && err.message === reason,
+    );
+  }
+  assert.deepEqual(detached, []);
+  assert.equal(Boolean(world.v3.getMachineSnapshot('flyer-enc', clock.now).thing.inFlight), false);
+  assert.equal(flights.getFlyerSummary('flyer-enc', clock.now).tanks.lox_kg, 1750);
+  claims.clear();
+
+  // Later on: the next refuel takes the boil-off owed first, so topping up cannot reset it away.
+  // (Steps stay short of the world's next timer, which would refuse writes with 503.)
+  const insulated = flights.getFlyerSpec('flyer-enc').insulated;
+  const stepMs = 10 * 60_000;
+  clock.now += stepMs;
+  const owed = computeBoiloff({ loxKg: 1750, ch4Kg: 500, dtS: stepMs / 1000, insulated });
+  assert.ok(owed.lox_lost_kg > 0 && owed.ch4_lost_kg > 0);
+  const topped = flights.refuel({ owner: alice, flyerId: 'flyer-enc', sourceId: 'ref-enc', lox_kg: 100, ch4_kg: 10, nowMs: clock.now });
+  assert.ok(Math.abs(topped.tanks.lox_kg - (owed.remaining_lox_kg + 100)) < 1e-9);
+  assert.ok(Math.abs(topped.tanks.ch4_kg - (owed.remaining_ch4_kg + 10)) < 1e-9);
+
+  // A second transfer at the same instant owes nothing more.
+  const loaded = flights.loadCargo({ owner: alice, flyerId: 'flyer-enc', sourceId: 'ref-enc', cargo: { fluids: { water: 50 } }, nowMs: clock.now });
+  assert.ok(Math.abs(loaded.current_wet_mass_kg - (flights.getFlyerSpec('flyer-enc').dry_mass_kg + 50 + topped.tanks.lox_kg + topped.tanks.ch4_kg)) < 1e-9);
+
+  // A step on, loadCargo settles that step too.
+  clock.now += stepMs;
+  const step = computeBoiloff({ loxKg: topped.tanks.lox_kg, ch4Kg: topped.tanks.ch4_kg, dtS: stepMs / 1000, insulated });
+  flights.loadCargo({ owner: alice, flyerId: 'flyer-enc', sourceId: 'ref-enc', cargo: { fluids: { water: 10 } }, nowMs: clock.now });
+  const afterLoad = flights.getFlyerSummary('flyer-enc', clock.now);
+  assert.ok(Math.abs(afterLoad.tanks.lox_kg - step.remaining_lox_kg) < 1e-9);
+  assert.ok(Math.abs(afterLoad.tanks.ch4_kg - step.remaining_ch4_kg) < 1e-9);
+
+  // And launch settles the next step before it burns: burn + boil-off + left = before.
+  clock.now += stepMs;
+  const preLaunch = computeBoiloff({ loxKg: afterLoad.tanks.lox_kg, ch4Kg: afterLoad.tanks.ch4_kg, dtS: stepMs / 1000, insulated });
+  const launch = flights.launch({ owner: alice, flyerId: 'flyer-enc', toSite: 'jezero', toPos: [1000, 0], nowMs: clock.now });
+  assert.ok(Math.abs(launch.remaining_lox_kg + launch.burn_lox_kg - preLaunch.remaining_lox_kg) < 1e-9);
+  assert.ok(Math.abs(launch.remaining_ch4_kg + launch.burn_ch4_kg - preLaunch.remaining_ch4_kg) < 1e-9);
 });
 
 test('flyer-to-flyer refuel hydrates after restart and commits in one atomic transferStock transaction', async (t) => {

@@ -8,7 +8,7 @@ import { biteBounds, CELL_M, createGround, encodeTile } from '../shared/ground.j
 import { addOre, isMineralKey, MINERAL_KEYS, MINERALS, oreFromSoil, sanitizeOre, stockMass_kg, subtractOre, takeOreShare } from '../shared/resources.js';
 import { createSiteMineralMap } from '../shared/terrain/minerals.js';
 import { lattice, LATTICE_M, terrainProvider } from '../shared/sim/terrain.js';
-import { CHUNK_SIZE, createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
+import { CHUNK_SIZE, createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, isSolidVoxel, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
 import { Heap } from '../shared/sim/heap.js';
 import { driveRates, EPS, hopperSpace, machineModel, massOf, soilDensity, volumeOf } from '../shared/sim/model.js';
 import { point, PROGRAM_LIMITS, thingId, validAction } from '../shared/sim/program.js';
@@ -354,6 +354,8 @@ function disabledWorld() {
 export async function makeWorld(store, providers, {
   now: clock = () => new Date().getTime(), auto = true, onTurn, onStep, seeds = null, meter = null, owed = () => 0,
   timers, socket = () => null, lessor = () => null, delivery = () => null, energyDelivery = () => null, ownerChanged = () => {},
+  // Whether a thing is promised on the market or as a gift; by default the store's market says.
+  promised = (id, time) => Boolean(store.econ?.market?.promised?.('thing', id, time)),
   landingAt: reservedLanding = null,
   mode = worldMode(), enabled = mode !== 'off',
   devPlacement = process.env.ADF_DEV_PLACE === '1' && mode === 'open',
@@ -3697,6 +3699,8 @@ export async function makeWorld(store, providers, {
   function setOwner(id, owner, time = now()) {
     const before = lookup(id), site = siteFor(before.site);
     writable(time, null, null, site.id);
+    // A flyer changes hands once it has landed, at the site it landed on.
+    if (before.inFlight) refuse(409, 'in_flight');
     if (reservedOwner(before.owner)) refuse(403, 'reserved_owner');
     owner = playerOwner(owner);
     if (owner.id === before.owner.id) return record(before, time, owner);
@@ -4615,7 +4619,16 @@ export async function makeWorld(store, providers, {
   const v3Point = (pos) => Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]);
   const v3Heading = (heading, fallback) => Number.isFinite(heading)
     ? Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0 : fallback;
-  const v3Payload = (prev, payload) => isMap(payload) ? { ...(isMap(prev) ? prev : {}), ...payload } : payload;
+  // A missing or null payload leaves the stored one as it is: only an object changes it.
+  const v3Payload = (prev, payload) => payload === undefined || payload === null ? prev
+    : isMap(payload) ? { ...(isMap(prev) ? prev : {}), ...payload } : payload;
+  // Rented out (the lessor still has a claim) or promised on the market or as a gift.
+  function isEncumbered(thingId, time = now()) {
+    const thing = lookup(thingId);
+    if (siteFor(thing.site).lessor(thing.id)) return { encumbered: true, reason: 'rented' };
+    if (promised(thing.id, time)) return { encumbered: true, reason: 'promised' };
+    return { encumbered: false, reason: null };
+  }
 
   // A draw, checked before anything is written. Its time is clamped to now and
   // never runs back before what the thing has already settled.
@@ -4818,6 +4831,11 @@ export async function makeWorld(store, providers, {
       }
       return energy;
     },
+    /** Where a thing was made and the energy it came with there, or null for a thing the world no longer has. */
+    thingBirth(id) {
+      const thing = things.get(id);
+      return thing ? { site: thing.born_site ?? thing.site, mJ: thing.born_mJ ?? 0 } : null;
+    },
     /** Every thing's battery at a site at `time`, settled as a read would show it: Map(id -> mJ). */
     batteryLevels(id, time = now()) {
       const site = siteFor(id), levels = new Map();
@@ -4922,6 +4940,8 @@ export async function makeWorld(store, providers, {
     // and Orch 4 (methalox flights) never need to edit server/world.js directly.
     v3: {
       siteIds: () => [...sites.keys()],
+      /** Whether a deal holds the thing where it is: `{ encumbered, reason: 'rented' | 'promised' | null }`. */
+      isEncumbered: (thingId) => isEncumbered(thingId),
       siteThings(siteId, time = now()) {
         const site = siteFor(siteId);
         const out = [];
@@ -5001,7 +5021,10 @@ export async function makeWorld(store, providers, {
       /**
        * The site's ground around (cx, cz) as a bubble should collide with it: a `grid` x `grid`
        * lattice of surface heights (edits and digs included) over +-`halfExtentM`, row by row
-       * (z outer, x inner), and the edited voxel chunks it overlaps.
+       * (z outer, x inner); `voxel_boxes`, the solid voxels placed above the natural ground
+       * there (a 1 m lattice can step over a 0.5 m block), as `{ pos, size }` in ADF Y-up
+       * metres (centre and full edge lengths, as physics-worker/mjcf_builder.py reads them),
+       * runs along +X merged, nearest first, at most 128; and `edited_chunks`, where edits are.
        */
       getTerrainPatch(siteId, cx, cz, halfExtentM = 16, grid = 33) {
         const site = siteFor(siteId);
@@ -5018,11 +5041,40 @@ export async function makeWorld(store, providers, {
           heights[j * n + i] = Number.isFinite(h) ? Math.round(h * 1000) / 1000 : 0;
         }
         const chunkM = CHUNK_SIZE * VOXEL_M;
-        const voxel_boxes = (site.voxels?.chunksInBox(cx - half, cz - half, cx + half, cz + half) ?? []).map((c) => ({
+        const edited = site.voxels?.chunksInBox(cx - half, cz - half, cx + half, cz + half) ?? [];
+        const edited_chunks = edited.map((c) => ({
           cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev ?? 0,
           min: [c.cx * chunkM, c.cy * chunkM, c.cz * chunkM], max: [(c.cx + 1) * chunkM, (c.cy + 1) * chunkM, (c.cz + 1) * chunkM],
         }));
-        return { site: site.id, origin: [cx, cz], half_extent_m: half, grid: n, step_m: step, heights, voxel_boxes };
+        const runs = [];
+        // A placed voxel is a solid override where the natural ground is air; dug cells and
+        // changed materials below the surface are already in the heights.
+        const placed = (vx, vy, vz, id) => isSolidVoxel(id) && !isSolidVoxel(site.voxels.virginVoxel(vx, vy, vz));
+        const inside = (lo, hi, c) => hi > c - half && lo < c + half;
+        for (const chunk of edited) {
+          if (!chunk.data) continue;
+          const bx = chunk.cx * CHUNK_SIZE, by = chunk.cy * CHUNK_SIZE, bz = chunk.cz * CHUNK_SIZE;
+          for (let ly = 0; ly < CHUNK_SIZE; ly++) for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+            const vz = bz + lz;
+            if (!inside(vz * VOXEL_M, (vz + 1) * VOXEL_M, cz)) continue;
+            let start = -1;
+            for (let lx = 0; lx <= CHUNK_SIZE; lx++) {
+              const vx = bx + lx;
+              const solid = lx < CHUNK_SIZE && inside(vx * VOXEL_M, (vx + 1) * VOXEL_M, cx)
+                && placed(vx, by + ly, vz, chunk.data[(ly << 8) | (lz << 4) | lx]);
+              if (solid && start < 0) start = vx;
+              if (!solid && start >= 0) {
+                const x0 = start * VOXEL_M, x1 = vx * VOXEL_M, y0 = (by + ly) * VOXEL_M, z0 = vz * VOXEL_M;
+                const pos = [(x0 + x1) / 2, y0 + VOXEL_M / 2, z0 + VOXEL_M / 2];
+                runs.push({ pos, size: [x1 - x0, VOXEL_M, VOXEL_M], d: Math.hypot(pos[0] - cx, pos[2] - cz) });
+                start = -1;
+              }
+            }
+          }
+        }
+        const voxel_boxes = runs.sort((a, b) => a.d - b.d || a.pos[1] - b.pos[1] || a.pos[2] - b.pos[2] || a.pos[0] - b.pos[0])
+          .slice(0, 128).map(({ pos, size }) => ({ pos, size }));
+        return { site: site.id, origin: [cx, cz], half_extent_m: half, grid: n, step_m: step, heights, voxel_boxes, edited_chunks };
       },
       /**
        * Validate whether `ownerId` may land a flyer at `pos` on `siteId` without colliding
@@ -5129,6 +5181,9 @@ export async function makeWorld(store, providers, {
           if (original.kind !== 'machine') refuse(409, 'not_machine');
           if (original.booksHold || original.designHold) refuse(409, 'held');
           if (original.fabrication || original.refining || original.link && original.link.until > t) refuse(409, 'busy');
+          // A rented or promised machine stays where its deal can reach it.
+          const encumbered = isEncumbered(original.id, t);
+          if (encumbered.encumbered) refuse(409, encumbered.reason);
         }
         const cutoff = Math.min(t, cutoffOf(original));
         settleNow(fromSite, original, cutoff);
@@ -5151,16 +5206,19 @@ export async function makeWorld(store, providers, {
           const left = { ...settled.thing, due: null, wait: null };
           write(fromSite, t, left, { ...settled, cut: cutoff });
           const id = original.id, departed = fromSite.things.get(id);
-          const arrived = { ...departed, site: targetSite.id, plan: null, plan_seq: null, ...flag, state: nextState };
+          // The site it was made at, kept from its first move: the books start a thing made since
+          // their mark from its born energy there, wherever the thing is now.
+          const arrived = { ...departed, site: targetSite.id, born_site: departed.born_site ?? fromSite.id,
+            plan: null, plan_seq: null, ...flag, state: nextState };
           const moved_mJ = millijoules(arrived.state.battery_Wh ?? 0);
-          if (moved_mJ > 0) {
-            const sol = marsTime(t).sol, row = { owner_id: original.owner.id, thing_id: id, sol, mJ: moved_mJ, ms: 0 };
-            const carried = [
-              ...(t >= fromSite.meterStart ? [{ site: fromSite.id, ...row, kind: 'relocate_out' }] : []),
-              ...(t >= targetSite.meterStart ? [{ site: targetSite.id, ...row, kind: 'relocate_in' }] : []),
-            ];
-            if (carried.length) emitMeter(carried, null, null, { id, time: t });
-          }
+          // Every move across sites is metered, a flat battery too: the books find a thing that left
+          // by its relocate_out row. The row carries 1 ms so the meter keeps it at 0 mJ.
+          const sol = marsTime(t).sol, row = { owner_id: original.owner.id, thing_id: id, sol, mJ: moved_mJ, ms: 1 };
+          const carried = [
+            ...(t >= fromSite.meterStart ? [{ site: fromSite.id, ...row, kind: 'relocate_out' }] : []),
+            ...(t >= targetSite.meterStart ? [{ site: targetSite.id, ...row, kind: 'relocate_in' }] : []),
+          ];
+          if (carried.length) emitMeter(carried, null, null, { id, time: t });
           // The caches follow the transaction: a rollback puts the thing back where it was.
           turn.undo.push(() => {
             if (targetSite.things.has(id)) updateThing(targetSite, id, null);

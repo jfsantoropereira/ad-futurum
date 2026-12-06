@@ -413,10 +413,11 @@ export function attachUpgrade(server, ctx) {
         }
       }, {
         // The worker's control socket went away: end the client's socket too.
-        onClose: (reason) => {
+        onClose: (reason, opts = {}) => {
           workerHandle = null;
           if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
-            ws.close(1011, String(reason || 'worker_closed').slice(0, 120));
+            const closeCode = Number.isInteger(opts?.code) && opts.code >= 1000 && opts.code <= 4999 ? opts.code : 1011;
+            ws.close(closeCode, String(reason || 'worker_closed').slice(0, 120));
           }
         },
       });

@@ -428,11 +428,24 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
 
   // Advance clock past arrival and tick flights
   clock.now = launch.arrives_at + 1000;
+  // With ADF_THERMAL_AUTO off, a landing must not settle survival heat for bystanders at the
+  // destination: the idle Korolev rover's battery and the Korolev heat meter stay put.
+  const korHeatSum = () => store.econ.meterRows('korolev').filter((r) => r.kind === 'heat').reduce((s, r) => s + r.mJ, 0);
+  const bystanderBatteryBefore = world.v3.getMachineSnapshot('kor-rover-1', clock.now).battery_mJ;
+  const korHeatBefore = korHeatSum();
+  const bystanderSettledBefore = thermal.getEntry('kor-rover-1')?.cum_settled_mJ;
   const arrival = flights.tickFlights(clock.now);
   assert.equal(arrival.completed.length, 1);
+  assert.equal(
+    world.v3.getMachineSnapshot('kor-rover-1', clock.now).battery_mJ,
+    bystanderBatteryBefore,
+    'landing with ADF_THERMAL_AUTO off must not drain an idle bystander battery',
+  );
+  assert.equal(korHeatSum(), korHeatBefore, 'landing with ADF_THERMAL_AUTO off must not meter heat at Korolev');
+  assert.equal(thermal.getEntry('kor-rover-1')?.cum_settled_mJ, bystanderSettledBefore);
 
   // Verify flyer landed cleanly at Korolev with 100% conserved cargo, emitted `flyer_landed`,
-  // and had its thermal entry re-evaluated at Korolev by mount.js onLand wiring
+  // and reads its thermal state at Korolev lazily (no site-wide tick with the auto loop off)
   const landedSnap = world.v3.getMachineSnapshot('jez-flyer-1', clock.now);
   assert.equal(landedSnap.siteId, 'korolev');
   assert.deepEqual(landedSnap.state.pos, [40, -30]);
@@ -445,11 +458,10 @@ test('Full live V3 cross-workstream integration: Orch 2 <-> Orch 3 <-> Orch 4 wi
     site: 'korolev',
     pos: [40, -30],
   });
-  assert.equal(
-    thermal.getEntry('jez-flyer-1')?.site,
-    'korolev',
-    'expected mount.js onLand hook to re-evaluate landed flyer at Korolev in worldThermal',
-  );
+  const landedThermal = thermal.machineThermal('jez-flyer-1', clock.now);
+  assert.equal(landedThermal.site, 'korolev');
+  assert.equal(thermal.getEntry('jez-flyer-1')?.site, 'korolev', 'expected a lazy read to move the flyer thermal entry to Korolev');
+  assert.equal(korHeatSum(), korHeatBefore, 'a thermal read must not settle heat');
 
   // --- Post-Flight Conservation Audit: books.check() MUST be clean on BOTH Jezero & Korolev (with cross-site battery relocation)! ---
   const audit = books.check({ time: clock.now });

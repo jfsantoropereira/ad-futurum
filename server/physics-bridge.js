@@ -105,18 +105,23 @@ export function terrainPatchToWorkerCfg(patch) {
     return null;
   }
   rows.reverse();
-  // The heights already include digs and placed voxels. Only solid boxes (`{ pos, size }`, as
-  // extractVoxelBoxesFromChunks makes) become colliders: chunk descriptors (`{ cx, cy, cz,
-  // min, max }`) say where edits are, not that the whole chunk is solid.
+  // The heights already include digs, but a 1 m lattice can step over a placed 0.5 m block, so
+  // the solid placed voxels go to the worker as box colliders: `{ pos, size }` in ADF Y-up
+  // metres (centre and full edge lengths, as getTerrainPatch and mjcf_builder.py use them).
+  // Chunk descriptors (`{ cx, cy, cz, min, max }`) say where edits are, not that a whole chunk
+  // is solid, so anything without a valid pos/size is dropped.
   const voxels = (Array.isArray(patch.voxel_boxes) ? patch.voxel_boxes : []).filter((b) => b
     && Array.isArray(b.pos) && b.pos.length === 3 && b.pos.every(Number.isFinite)
-    && Array.isArray(b.size) && b.size.length === 3 && b.size.every((v) => Number.isFinite(v) && v > 0));
+    && Array.isArray(b.size) && b.size.length === 3 && b.size.every((v) => Number.isFinite(v) && v > 0))
+    .map((b) => ({ pos: [Number(b.pos[0]), Number(b.pos[1]), Number(b.pos[2])], size: [Number(b.size[0]), Number(b.size[1]), Number(b.size[2])] }));
   return {
     kind: 'site',
     size_m: 2 * half,
     grid: rows.length,
     heights: rows,
+    // The worker reads `voxels`; `voxel_boxes` carries the same boxes under the patch's name.
     voxels,
+    voxel_boxes: voxels,
   };
 }
 
@@ -433,6 +438,7 @@ export function createPhysicsBridge({
     let site = machineInput.site;
     let design = machineInput.design;
     let links_physics = machineInput.links_physics;
+    let committedSoilKg = 0;
     if (stage?.v3 && typeof stage.v3.getMachineSnapshot === 'function') {
       try {
         const snap = stage.v3.getMachineSnapshot(id);
@@ -442,6 +448,7 @@ export function createPhysicsBridge({
         site ??= snap.siteId;
         design ??= snap.spec?.design;
         links_physics ??= snap.spec?.v3?.links_physics;
+        committedSoilKg = committedSoilOf(snap);
       } catch { /* machine may not exist in test-only mock stage */ }
     }
     return {
@@ -451,10 +458,31 @@ export function createPhysicsBridge({
       heading: heading ?? 0,
       battery_mJ: battery_mJ ?? 500 * 3_600_000,
       control_mode: machineModes.get(id) ?? machineInput.control_mode ?? 'stock_firmware',
+      committed_soil_kg: committedSoilKg,
       site,
       ...(design !== undefined && { design }),
       ...(links_physics !== undefined && { links_physics }),
     };
+  }
+
+  /** Soil the world has committed for a machine (its v3 payload), 0 when none. */
+  function committedSoilOf(snap) {
+    const p = snap?.thing?.state?.v3_payload ?? snap?.state?.v3_payload;
+    const kg = p && typeof p === 'object' ? p.soil_kg : undefined;
+    return Number.isFinite(kg) && kg > 0 ? kg : 0;
+  }
+
+  /**
+   * The worker counts `soil_kg` from zero in a freshly built bubble, while the world merges
+   * the reported payload over the committed one. A bubble built without a worker snapshot
+   * (new, or rebuilt after a refused checkpoint) keeps the committed soil as a base that is
+   * added to what its worker reports, so a rebuild never shrinks or forgets the load.
+   */
+  function payloadWithBase(bubble, machineId, payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    const base = bubble?.soil_base?.get(machineId) ?? 0;
+    if (!(base > 0) || !Number.isFinite(payload.soil_kg)) return payload;
+    return { ...payload, soil_kg: Math.round((base + payload.soil_kg) * 10_000) / 10_000 };
   }
 
   /** Sample the site's authoritative terrain + voxels around `pos` for a new bubble, or null. */
@@ -571,6 +599,14 @@ export function createPhysicsBridge({
 
     if (resync) lastCheckpoints.delete(bid);
     worker.active_bubbles += 1;
+    // A worker restored from its own snapshot already carries the soil it counted; a fresh
+    // one starts at zero and is offset by what the world has committed.
+    const restored = Boolean(openMsg.snapshot);
+    const soilBase = new Map();
+    for (const m of machineSpecs) {
+      const kept = restored ? existing?.soil_base?.get(m.id) : undefined;
+      soilBase.set(m.id, kept ?? (restored ? 0 : (m.committed_soil_kg ?? 0)));
+    }
     const entry = {
       bubble_id: bid,
       site: resolvedSite,
@@ -586,6 +622,7 @@ export function createPhysicsBridge({
       machines: machineSpecs.map((m) => m.id),
       machine_specs: machineSpecs,
       machine_states: existing?.machine_states || new Map(),
+      soil_base: soilBase,
       last_activity_ms: now(),
       last_t_ms: tStartMs,
       snapshot: null,
@@ -628,9 +665,30 @@ export function createPhysicsBridge({
     return { ok: true, bubble_id: bubbleId, arch: entry.arch, status: entry.status };
   }
 
+  /**
+   * End every control session bound to `machineId`: the upstream worker socket is closed and
+   * each client is told through its `onClose(reason, { code })`, so it reconnects wherever the
+   * machine is now. Used when a flyer leaves (launch) and lands at another site.
+   */
+  function closeControlHandles(machineId, reason = 'machine_detached') {
+    const set = activeCtrlHandles.get(machineId);
+    if (!set) return 0;
+    let closedCount = 0;
+    for (const h of [...set]) {
+      try {
+        h.terminate(reason);
+        closedCount += 1;
+      } catch { /* one bad handle must not keep the others open */ }
+    }
+    activeCtrlHandles.delete(machineId);
+    return closedCount;
+  }
+
   async function detachMachine(machineId) {
+    // Control sockets go first, even with no bubble bound: none may survive a launch.
+    const handlesClosed = closeControlHandles(machineId, 'machine_detached');
     const bid = machineToBubble.get(machineId);
-    if (!bid) return { ok: true, detached: false };
+    if (!bid) return { ok: true, detached: false, handles_closed: handlesClosed };
     const entry = bubbles.get(bid);
     // The final receipt covers time up to the detach (a launch): it may settle even though
     // the world already has the machine in flight.
@@ -654,7 +712,7 @@ export function createPhysicsBridge({
       }
     }
     events.emit('machine_detached', { machine_id: machineId, bubble_id: bid });
-    return { ok: true, detached: true, bubble_id: bid };
+    return { ok: true, detached: true, bubble_id: bid, handles_closed: handlesClosed };
   }
 
   function wakeMachine(machineId, opts = {}) {
@@ -871,11 +929,13 @@ export function createPhysicsBridge({
         ms,
         tStartMs: msg.t_start_ms,
         tEndMs: msg.t_end_ms,
+        // A refused pose or voxel write settles energy alone: no pose, and no payload, so a
+        // refused dig never credits soil it did not take from the ground.
         ...(item.energyOnly ? {} : {
           pos: [m.root_pos[0], m.root_pos[2]],
           heading: headingDegFromAdfQuat(m.root_quat),
+          ...(m.payload !== undefined ? { payload: payloadWithBase(bubble, m.id, m.payload) } : {}),
         }),
-        payload: m.payload,
         ...(launchedAt !== undefined ? { allowInFlightBeforeMs: launchedAt } : {}),
       };
     });
@@ -964,7 +1024,7 @@ export function createPhysicsBridge({
         root_pos: m.root_pos,
         root_quat: m.root_quat,
         joint_q: m.joint_q,
-        payload: m.payload,
+        payload: item.energyOnly ? (bubble.machine_states.get(m.id)?.payload ?? null) : payloadWithBase(bubble, m.id, m.payload),
         battery_mJ: settled ? settled.battery_mJ : m.ext?.battery_mJ,
         t_ms: msg.t_end_ms,
       });
@@ -1034,7 +1094,9 @@ export function createPhysicsBridge({
     if (opts.arch !== undefined && opts.arch !== null && !SUPPORTED_ARCHS.includes(opts.arch)) {
       throw new RangeError(`Unsupported arch "${opts.arch}" (expected ${SUPPORTED_ARCHS.join(' or ')})`);
     }
-    machineModes.set(machineId, mode);
+    // The mode is recorded only once the worker has it: a wake, arch pin or RPC failure leaves
+    // the old mode in place (a bubble opened by the wake starts in the old mode, and the RPC
+    // below switches it), so bridge and worker never disagree after a refused switch.
     const bubble = await wakeMachine(machineId, opts);
     if (opts.arch && bubble.arch !== opts.arch) {
       throw new Error(`arch_mismatch: bubble ${bubble.bubble_id} is pinned to ${bubble.arch}, cannot run on ${opts.arch}`);
@@ -1052,6 +1114,9 @@ export function createPhysicsBridge({
         ...(opts.manual !== undefined ? { manual: opts.manual } : {}),
       });
     }
+    machineModes.set(machineId, mode);
+    const spec = bubble.machine_specs?.find((m) => m.id === machineId);
+    if (spec) spec.control_mode = mode;
     return {
       machine_id: machineId,
       mode,
@@ -1091,7 +1156,7 @@ export function createPhysicsBridge({
     let handle;
     let finished = false;
     // Idempotent: the handle leaves activeCtrlHandles exactly once, however it ends.
-    const finish = (reason, byClient) => {
+    const finish = (reason, byClient, code = 1011) => {
       if (finished) return;
       finished = true;
       if (handle) {
@@ -1099,7 +1164,7 @@ export function createPhysicsBridge({
         dropCtrlHandle(machineId, handle);
       }
       if (!byClient && typeof onClose === 'function') {
-        try { onClose(reason); } catch { /* caller error isolated */ }
+        try { onClose(reason, { code }); } catch { /* caller error isolated */ }
       }
     };
 
@@ -1124,6 +1189,12 @@ export function createPhysicsBridge({
         close() {
           if (finished) return;
           finish('client_closed', true);
+          adapterCtrl.close?.();
+        },
+        // Server-side end (the machine left): the client hears it, then the worker side closes.
+        terminate(reason = 'machine_detached') {
+          if (finished) return;
+          finish(reason, false, 4409);
           adapterCtrl.close?.();
         },
       };
@@ -1165,6 +1236,25 @@ export function createPhysicsBridge({
           onObsBytes(data instanceof Uint8Array ? data : new Uint8Array(data));
         }
       });
+      const closeUpstream = () => {
+        // Send an emergency_stop frame first so the robot enters brake_hold.
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            const stopFrame = encodeControlFrame({
+              seq: 0,
+              client_ts_ms: now(),
+              robot_slot: 0,
+              ttl_ms: 0,
+              ctrl: [],
+              emergency_stop: true,
+            });
+            ws.send(stopFrame, { binary: true });
+          } catch { /* ignore */ }
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          try { ws.terminate(); } catch { /* ignore */ }
+        }
+      };
       handle = {
         bubble_id: bubble.bubble_id,
         arch: bubble.arch,
@@ -1189,23 +1279,13 @@ export function createPhysicsBridge({
         close() {
           if (finished) return;
           finish('client_closed', true);
-          // Immediately transmit emergency_stop frame on disconnect so robot enters brake_hold
-          if (ws.readyState === WebSocket.OPEN) {
-            try {
-              const stopFrame = encodeControlFrame({
-                seq: 0,
-                client_ts_ms: now(),
-                robot_slot: 0,
-                ttl_ms: 0,
-                ctrl: [],
-                emergency_stop: true,
-              });
-              ws.send(stopFrame, { binary: true });
-            } catch { /* ignore */ }
-            ws.close();
-          } else if (ws.readyState === WebSocket.CONNECTING) {
-            try { ws.terminate(); } catch { /* ignore */ }
-          }
+          closeUpstream();
+        },
+        // Server-side end (the machine left): the client hears it, then the worker side closes.
+        terminate(reason = 'machine_detached') {
+          if (finished) return;
+          finish(reason, false, 4409);
+          closeUpstream();
         },
       };
       if (ws.readyState !== WebSocket.OPEN) finish('worker_closed', false);
@@ -1334,6 +1414,7 @@ export function createPhysicsBridge({
     retryPendingSettles: (bubbleId) => drainPendingSettles(bubbleId),
     pendingSettleCount: (bubbleId) => pendingSettles.get(bubbleId)?.length ?? 0,
     activeControlHandles: (machineId) => activeCtrlHandles.get(machineId)?.size ?? 0,
+    closeControlHandles,
     setControlMode,
     attachControlClient,
     subscribeSitePoses,

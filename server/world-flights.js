@@ -197,6 +197,12 @@ function assertWithinTransferReach(flyerSnap, peerSnap, field) {
   }
 }
 
+// A capacity field that is present is a real bound, zero included: a buggy with
+// `tank_m3: 0` has no tank. Only an absent field (minimal mock specs) means unchecked.
+function capacityBound(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function assertTargetCapacity(targetSnap, items) {
   const spec = targetSnap?.spec ?? {};
   const state = targetSnap?.state ?? {};
@@ -216,9 +222,7 @@ function assertTargetCapacity(targetSnap, items) {
     }
   }
 
-  const tankCapM3 = Number.isFinite(spec.tank_m3) && spec.tank_m3 > 0
-    ? spec.tank_m3
-    : (Number.isFinite(spec.capacity?.tank_m3) && spec.capacity.tank_m3 > 0 ? spec.capacity.tank_m3 : null);
+  const tankCapM3 = capacityBound(spec.tank_m3) ?? capacityBound(spec.capacity?.tank_m3);
   if (addFluidM3 > EPS && tankCapM3 !== null) {
     const usedFluidM3 = Number.isFinite(state.fluid_m3)
       ? state.fluid_m3
@@ -232,9 +236,7 @@ function assertTargetCapacity(targetSnap, items) {
     }
   }
 
-  const hopperCapM3 = Number.isFinite(spec.hopper_m3) && spec.hopper_m3 > 0
-    ? spec.hopper_m3
-    : (Number.isFinite(spec.capacity?.hopper_m3) && spec.capacity.hopper_m3 > 0 ? spec.capacity.hopper_m3 : null);
+  const hopperCapM3 = capacityBound(spec.hopper_m3) ?? capacityBound(spec.capacity?.hopper_m3);
   if (addSolidM3 > EPS && hopperCapM3 !== null) {
     const usedSolidM3 = Number.isFinite(state.load_m3)
       ? state.load_m3
@@ -248,9 +250,7 @@ function assertTargetCapacity(targetSnap, items) {
     }
   }
 
-  const hopperCapKg = Number.isFinite(spec.hopper_kg) && spec.hopper_kg > 0
-    ? spec.hopper_kg
-    : (Number.isFinite(spec.capacity?.hopper_kg) && spec.capacity.hopper_kg > 0 ? spec.capacity.hopper_kg : null);
+  const hopperCapKg = capacityBound(spec.hopper_kg) ?? capacityBound(spec.capacity?.hopper_kg);
   if (addSolidKg > EPS && hopperCapKg !== null) {
     const fluidKg = stockMass_kg(state.stock, { phase: 'fluid' });
     const usedSolidKg = Number.isFinite(state.load_kg)
@@ -265,7 +265,7 @@ function assertTargetCapacity(targetSnap, items) {
     }
   }
 
-  const flatCapKg = Number.isFinite(spec.capacity) && spec.capacity > 0 ? spec.capacity : null;
+  const flatCapKg = capacityBound(spec.capacity);
   if (addTotalKg > EPS && flatCapKg !== null) {
     const usedKg = Number.isFinite(state.load_kg)
       ? state.load_kg
@@ -289,7 +289,6 @@ export function makeFlightManager({
   onBeforeLaunch = null,
   onBubbleDetach = null,
   onBubbleAttach = null,
-  autoBoiloff = false,
 } = {}) {
   if (!stage?.v3) {
     throw new TypeError('makeFlightManager requires a world stage exposing stage.v3');
@@ -326,11 +325,12 @@ export function makeFlightManager({
     }
   }
 
-  function assertMachineReady(snap, field, nowMs, { role = 'machine', inFlightCode = 'in_flight' } = {}) {
+  function assertMachineReady(snap, field, nowMs, { role = 'machine', inFlightCode = 'in_flight', leaving = false } = {}) {
     const thing = snap.thing;
     if (activeFlights.has(thing.id) || thing.inFlight) {
       throw refusal(409, inFlightCode, { field, reason: `${role} "${thing.id}" is in flight` });
     }
+    if (leaving) assertNotEncumbered(thing.id, field, role);
     if (thing.booksHold || thing.designHold) {
       throw refusal(409, 'held', { field, reason: `${role} "${thing.id}" is held (design or books hold)` });
     }
@@ -339,6 +339,16 @@ export function makeFlightManager({
     }
     if (Array.isArray(thing.plan) && thing.plan.some((s) => s && Number.isFinite(s.t1) && s.t1 > nowMs)) {
       throw refusal(409, 'busy', { field, reason: `${role} "${thing.id}" has an active unfinished plan` });
+    }
+  }
+
+  // A rented or promised machine must stay where its renter or buyer expects it: it may
+  // not fly off (or leave its site) while that claim is open.
+  function assertNotEncumbered(thingId, field, role = 'machine') {
+    const enc = stage.v3?.isEncumbered?.(thingId);
+    if (enc?.encumbered) {
+      const reason = typeof enc.reason === 'string' && enc.reason ? enc.reason : 'encumbered';
+      throw refusal(409, reason, { field, reason: `${role} "${thingId}" is ${reason} and cannot launch` });
     }
   }
 
@@ -597,6 +607,8 @@ export function makeFlightManager({
     if (activeFlights.has(flyerId) || snap.thing.inFlight) {
       return { ok: true, detached: false };
     }
+    // Refuse before the bubble is torn down, so an encumbered flyer keeps running.
+    assertNotEncumbered(flyerId, 'flyer_id', 'flyer');
     return await preLaunchHook({ flyerId, siteId: snap.siteId });
   }
 
@@ -679,19 +691,23 @@ export function makeFlightManager({
 
     const entry = ensureFlyerState(flyerSnap, t);
     const prop = computePropulsionForThing(flyerSnap.thing);
+    // Copy-then-commit: compute next flyer state on a clone and mutate in-memory state ONLY after DB commit succeeds.
+    // Boil-off owed since the last accounting is taken before the clock is reset to `t`.
+    const nextEntry = cloneFlyerEntry(entry);
+    applyBoiloffToEntry(nextEntry, prop, t);
 
-    if (lox_kg > EPS && entry.tanks.lox_kg + lox_kg > prop.lox_capacity_kg + EPS) {
+    if (lox_kg > EPS && nextEntry.tanks.lox_kg + lox_kg > prop.lox_capacity_kg + EPS) {
       throw refusal(409, 'tank_capacity_exceeded', {
         field: 'lox_kg',
         reason: 'LOX transfer exceeds flyer tank capacity',
-        detail: { current_lox_kg: entry.tanks.lox_kg, requested_lox_kg: lox_kg, lox_capacity_kg: prop.lox_capacity_kg },
+        detail: { current_lox_kg: nextEntry.tanks.lox_kg, requested_lox_kg: lox_kg, lox_capacity_kg: prop.lox_capacity_kg },
       });
     }
-    if (ch4_kg > EPS && entry.tanks.ch4_kg + ch4_kg > prop.ch4_capacity_kg + EPS) {
+    if (ch4_kg > EPS && nextEntry.tanks.ch4_kg + ch4_kg > prop.ch4_capacity_kg + EPS) {
       throw refusal(409, 'tank_capacity_exceeded', {
         field: 'ch4_kg',
         reason: 'CH4 transfer exceeds flyer tank capacity',
-        detail: { current_ch4_kg: entry.tanks.ch4_kg, requested_ch4_kg: ch4_kg, ch4_capacity_kg: prop.ch4_capacity_kg },
+        detail: { current_ch4_kg: nextEntry.tanks.ch4_kg, requested_ch4_kg: ch4_kg, ch4_capacity_kg: prop.ch4_capacity_kg },
       });
     }
 
@@ -721,8 +737,11 @@ export function makeFlightManager({
       const sourceFlyer = readFlyerStateIfPresent(sourceSnap, t);
       const sourceHasFlyerTanks = Boolean(sourceFlyer && (sourceFlyer.tanks.lox_kg > EPS || sourceFlyer.tanks.ch4_kg > EPS));
       if (sourceHasFlyerTanks) {
-        const availLox = sourceFlyer.tanks.lox_kg;
-        const availCh4 = sourceFlyer.tanks.ch4_kg;
+        // The source flyer's tanks also boil off up to `t` before anything is drawn from them.
+        nextSourceEntry = cloneFlyerEntry(sourceFlyer);
+        applyBoiloffToEntry(nextSourceEntry, computePropulsionForThing(sourceSnap.thing), t);
+        const availLox = nextSourceEntry.tanks.lox_kg;
+        const availCh4 = nextSourceEntry.tanks.ch4_kg;
         if (lox_kg > availLox + EPS || ch4_kg > availCh4 + EPS) {
           throw refusal(409, 'insufficient_propellant', {
             field: 'source_id',
@@ -730,16 +749,14 @@ export function makeFlightManager({
             detail: { available_lox_kg: availLox, available_ch4_kg: availCh4, requested_lox_kg: lox_kg, requested_ch4_kg: ch4_kg },
           });
         }
-        movedLox_mJ = proportionInt(sourceFlyer.tanks_mJ.oxygen, lox_kg, availLox);
-        movedCh4_mJ = proportionInt(sourceFlyer.tanks_mJ.methane, ch4_kg, availCh4);
-        nextSourceEntry = cloneFlyerEntry(sourceFlyer);
+        movedLox_mJ = proportionInt(nextSourceEntry.tanks_mJ.oxygen, lox_kg, availLox);
+        movedCh4_mJ = proportionInt(nextSourceEntry.tanks_mJ.methane, ch4_kg, availCh4);
         nextSourceEntry.tanks.lox_kg = Math.max(0, availLox - lox_kg);
         nextSourceEntry.tanks.ch4_kg = Math.max(0, availCh4 - ch4_kg);
         if (nextSourceEntry.tanks.lox_kg <= EPS) nextSourceEntry.tanks.lox_kg = 0;
         if (nextSourceEntry.tanks.ch4_kg <= EPS) nextSourceEntry.tanks.ch4_kg = 0;
         nextSourceEntry.tanks_mJ.oxygen -= movedLox_mJ;
         nextSourceEntry.tanks_mJ.methane -= movedCh4_mJ;
-        nextSourceEntry.last_boiloff_ms = t;
         // Commit source and destination flyer updates in ONE SINGLE transferStock transaction.
         sourcePatch = {
           v3_payload: buildPayload(sourceSnap, nextSourceEntry, null),
@@ -805,13 +822,10 @@ export function makeFlightManager({
       };
     }
 
-    // Copy-then-commit: compute next flyer state on a clone and mutate in-memory state ONLY after DB commit succeeds.
-    const nextEntry = cloneFlyerEntry(entry);
     nextEntry.tanks.lox_kg += lox_kg;
     nextEntry.tanks.ch4_kg += ch4_kg;
     nextEntry.tanks_mJ.oxygen += movedLox_mJ;
     nextEntry.tanks_mJ.methane += movedCh4_mJ;
-    nextEntry.last_boiloff_ms = t;
 
     const flyerPayload = buildPayload(flyerSnap, nextEntry, null);
     if (sourcePatch && typeof stage.v3.transferStock === 'function') {
@@ -908,6 +922,8 @@ export function makeFlightManager({
     }
 
     const nextEntry = cloneFlyerEntry(entry);
+    // Persisting the flyer stamps `last_boiloff_ms`; take the boil-off owed up to `t` first.
+    applyBoiloffToEntry(nextEntry, prop, t);
     let loadSourcePatch = null;
     let commitSourceStock = null;
 
@@ -1248,7 +1264,7 @@ export function makeFlightManager({
     const snap = getSnapshotOrThrow(flyerId, t);
     const ownerId = requireOwner(owner, snap.thing, 'flyer_id');
 
-    assertMachineReady(snap, 'flyer_id', t, { role: 'flyer', inFlightCode: 'already_in_flight' });
+    assertMachineReady(snap, 'flyer_id', t, { role: 'flyer', inFlightCode: 'already_in_flight', leaving: true });
 
     const fromSite = snap.siteId;
     const targetSite = toSite ?? fromSite;
@@ -1281,9 +1297,8 @@ export function makeFlightManager({
     const prop = computePropulsionForThing(snap.thing);
     const nextEntry = cloneFlyerEntry(entry);
 
-    if (autoBoiloff) {
-      applyBoiloffToEntry(nextEntry, prop, t);
-    }
+    // Always settle boil-off owed up to `t` before the burn: the clock is reset to `t` below.
+    applyBoiloffToEntry(nextEntry, prop, t);
 
     if (prop.thruster_count <= 0 || !(prop.thrust_n > 0)) {
       throw refusal(409, 'no_thruster', { field: 'flyer_id', reason: 'flyer has no methalox thruster' });
@@ -1343,7 +1358,6 @@ export function makeFlightManager({
     nextEntry.tanks.ch4_kg = Math.max(0, prevCh4 - plan.burn_ch4_kg);
     if (nextEntry.tanks.lox_kg <= EPS) nextEntry.tanks.lox_kg = 0;
     if (nextEntry.tanks.ch4_kg <= EPS) nextEntry.tanks.ch4_kg = 0;
-    nextEntry.last_boiloff_ms = t;
 
     const flight = {
       flight_id: 'flt-' + randomUUID(),
@@ -1427,7 +1441,8 @@ export function makeFlightManager({
         }
 
         const nextEntry = cloneFlyerEntry(entry);
-        nextEntry.last_boiloff_ms = t;
+        // Residual propellant boiled off during the flight (since launch reset the clock).
+        applyBoiloffToEntry(nextEntry, computePropulsionForThing(snap.thing), t);
 
         // Commit relocation & flight completion BEFORE mutating activeFlights / flyers.
         persistFlyer(snap, nextEntry, {

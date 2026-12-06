@@ -721,13 +721,20 @@ test('checkpoints: membership, stale worker, unknown bubble, atomic settle, 503 
   assert.equal(thermal.length, 6);
 
   // 409 blocked: the energy is still charged, without the pose; the bubble hibernates to resync.
+  // The refused receipt carried a dig: neither its voxels nor the soil it reported settle.
   refuseNext = 'blocked';
-  const r3 = bridge.handleCheckpoint(receipt('bb', 3, ['m-1', 'm-2']));
+  const ck3 = receipt('bb', 3, ['m-1', 'm-2'], {
+    voxel_edits: [{ op: 'dig', spec: { shape: 'box', min: [0, 0, 0], max: [0.5, 0.2, 0.5] }, machine_id: 'm-1' }],
+  });
+  ck3.machines[0].payload = { soil_kg: 2.5 };
+  const r3 = bridge.handleCheckpoint(ck3);
   assert.equal(r3.ok, true);
   assert.equal(r3.energy_only, true);
   const last = ledger[ledger.length - 1];
   assert.equal(last.entries[0].mJ, 4000);
   assert.equal(last.entries[0].pos, undefined);
+  assert.ok(last.entries.every((e) => !('payload' in e)), 'a refused dig must not credit soil');
+  assert.deepEqual(last.voxelEdits, []);
   assert.equal(ledger.length, 4);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(bridge.getBubbleForMachine('m-1').status, 'hibernated');
@@ -772,6 +779,137 @@ test('parseWorkerEnv survives malformed JSON and terrain patches seed bubble_ope
   assert.equal(open.terrain.grid, 3);
   assert.equal(open.terrain.size_m, 32);
   assert.deepEqual(open.center, [1, 2]);
+});
+
+test('rebuilt bubbles keep the committed soil, and a failed control-mode switch keeps the old mode', async (t) => {
+  // The world holds 7 kg of soil from an earlier bubble.
+  const committed = { soil_kg: 7 };
+  const { stage, ledger } = makeMockStage();
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => {
+    const snap = baseSnap(id);
+    return { ...snap, state: { ...snap.state, v3_payload: { ...committed } } };
+  };
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-s', 'x86_64');
+  let failMode = false;
+  const rpc = mock.adapter.rpc;
+  mock.adapter.rpc = (msg) => {
+    if (failMode && msg.type === 'machine_control_mode') throw new Error('worker_refused_mode');
+    return rpc(msg);
+  };
+  bridge.registerWorker({ worker_id: 'w-s', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  // A fresh bubble's worker counts soil from zero; the bridge adds the committed 7 kg.
+  const b = await bridge.wakeMachine('m-soil');
+  const r0 = bridge.handleCheckpoint({ ...receipt(b.bubble_id, 0, ['m-soil']), machines: [{ ...receipt(b.bubble_id, 0, ['m-soil']).machines[0], payload: { soil_kg: 1.5 } }] });
+  assert.equal(r0.ok, true);
+  assert.equal(ledger.at(-1).entries[0].payload.soil_kg, 8.5);
+  committed.soil_kg = 8.5;
+
+  // Restored from the worker's own snapshot, the worker already carries its count: no second base.
+  await bridge.hibernateBubble(b.bubble_id);
+  await bridge.wakeMachine('m-soil');
+  const restoredOpen = mock.rpcs.filter((m) => m.type === 'bubble_open').at(-1);
+  assert.ok(restoredOpen.snapshot, 'expected a snapshot restore');
+  const r1 = bridge.handleCheckpoint({ ...receipt(b.bubble_id, 1, ['m-soil']), machines: [{ ...receipt(b.bubble_id, 1, ['m-soil']).machines[0], payload: { soil_kg: 2 } }] });
+  assert.equal(r1.ok, true);
+  assert.equal(ledger.at(-1).entries[0].payload.soil_kg, 9);
+
+  // Control mode: the worker refuses the switch, so the bridge keeps the old mode.
+  await bridge.setControlMode('m-soil', 'brake_hold');
+  assert.equal(bridge.getControlMode('m-soil'), 'brake_hold');
+  failMode = true;
+  await assert.rejects(bridge.setControlMode('m-soil', 'manual_drive'), /worker_refused_mode/);
+  assert.equal(bridge.getControlMode('m-soil'), 'brake_hold');
+  // An arch mismatch is refused the same way.
+  failMode = false;
+  await assert.rejects(bridge.setControlMode('m-soil', 'manual_drive', { arch: 'arm64' }), /arch_mismatch/);
+  assert.equal(bridge.getControlMode('m-soil'), 'brake_hold');
+  // A machine with no prior mode goes back to having none (the default).
+  failMode = true;
+  await assert.rejects(bridge.setControlMode('m-fresh', 'manual_drive'), /worker_refused_mode/);
+  assert.equal(bridge.getControlMode('m-fresh'), 'stock_firmware');
+  const reopened = await bridge.wakeMachine('m-fresh');
+  assert.equal(reopened.machine_specs[0].control_mode, 'stock_firmware');
+});
+
+test('detaching a flyer closes its origin control handles; it controls cleanly at the destination', async (t) => {
+  const { stage } = makeMockStage();
+  let site = 'jezero';
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => ({ ...baseSnap(id), siteId: site, state: { pos: site === 'jezero' ? [1, 2] : [40, -30], heading: 0 } });
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-d', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-d', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  const closes = [];
+  const h1 = await bridge.attachControlClient('m-flyer', () => {}, { onClose: (reason, info) => closes.push({ reason, ...info }) });
+  const h2 = await bridge.attachControlClient('m-flyer', () => {}, { onClose: (reason, info) => closes.push({ reason, ...info }) });
+  assert.equal(bridge.activeControlHandles('m-flyer'), 2);
+  const origin = bridge.getBubbleForMachine('m-flyer');
+  assert.equal(origin.site, 'jezero');
+
+  // Launch: detach hibernates the origin bubble and ends every control session on it.
+  const det = await bridge.detachMachine('m-flyer');
+  assert.equal(det.detached, true);
+  assert.equal(det.handles_closed, 2);
+  assert.equal(bridge.activeControlHandles('m-flyer'), 0);
+  assert.deepEqual(closes, [
+    { reason: 'machine_detached', code: 4409 },
+    { reason: 'machine_detached', code: 4409 },
+  ]);
+  assert.equal(h1.closed, true);
+  assert.equal(h2.closed, true);
+  assert.equal(bridge.getBubbleForMachine('m-flyer'), null);
+  // Old handles are inert: a late client close does not report again.
+  h1.close();
+  assert.equal(closes.length, 2);
+
+  // A session opened while airborne is also closed on landing.
+  const closesInFlight = [];
+  await bridge.attachControlClient('m-flyer', () => {}, { onClose: (reason, info) => closesInFlight.push({ reason, ...info }) });
+  assert.equal(bridge.closeControlHandles('m-flyer', 'flyer_landed'), 1);
+  assert.deepEqual(closesInFlight, [{ reason: 'flyer_landed', code: 4409 }]);
+  assert.equal(bridge.activeControlHandles('m-flyer'), 0);
+  await bridge.detachMachine('m-flyer');
+
+  // Landed at Korolev: the flyer wakes there in a fresh bubble and takes control frames.
+  site = 'korolev';
+  const h3 = await bridge.attachControlClient('m-flyer', () => {});
+  assert.equal(bridge.activeControlHandles('m-flyer'), 1);
+  const dest = bridge.getBubbleForMachine('m-flyer');
+  assert.equal(dest.site, 'korolev');
+  assert.notEqual(dest.bubble_id, origin.bubble_id);
+  const before = mock.receivedFrames.length;
+  h3.sendControlFrame(encodeControlFrame({ seq: 1, robot_slot: 0, ttl_ms: 100, ctrl: [0.1, 0.2] }));
+  assert.equal(mock.receivedFrames.length, before + 1);
+  h3.close();
+  assert.equal(bridge.activeControlHandles('m-flyer'), 0);
+});
+
+test('solid voxel boxes from getTerrainPatch reach bubble_open; chunk descriptors do not', async (t) => {
+  const { stage } = makeMockStage();
+  const solid = [
+    { pos: [1.25, 0.25, 2.25], size: [0.5, 0.5, 0.5] },
+    { pos: [2, 0.75, 2.25], size: [1.5, 0.5, 0.5] },
+  ];
+  stage.v3.getTerrainPatch = (_site, x, z) => ({
+    origin: [x, z], half_extent_m: 16, grid: 3, heights: new Array(9).fill(0),
+    voxel_boxes: [...solid, { pos: [0, 0, 0], size: [0, 1, 1] }, { cx: 0, cy: 0, cz: 0, min: [0, 0, 0], max: [8, 8, 8] }],
+    edited_chunks: [{ cx: 0, cy: 0, cz: 0, min: [0, 0, 0], max: [8, 8, 8] }],
+  });
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-v', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-v', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+  await bridge.wakeMachine('m-vox');
+  const open = mock.rpcs.find((m) => m.type === 'bubble_open');
+  assert.deepEqual(open.terrain.voxel_boxes, solid);
+  // The worker (mjcf_builder.py) reads the same boxes from `voxels`.
+  assert.deepEqual(open.terrain.voxels, solid);
 });
 
 test('founder mode refuses control-mode and control sockets; bodies and frames are allowlisted', async (t) => {
@@ -921,6 +1059,21 @@ test('upstream worker control socket error or close tears down the handle and th
   b.upstream.ws._socket.write(Buffer.from([0x83, 0x00]));
   assert.equal(await b.closed, 1011);
   assert.equal(bridge.activeControlHandles('m-error'), 0);
+
+  // 3. A flyer launches: detach closes the upstream worker socket and the client socket.
+  const c = await session('m-launch');
+  const upstreamClosed = new Promise((resolve) => c.upstream.ws.once('close', () => resolve(true)));
+  const det = await bridge.detachMachine('m-launch');
+  assert.equal(det.handles_closed, 1);
+  assert.equal(bridge.activeControlHandles('m-launch'), 0);
+  assert.ok(await c.closed >= 1000);
+  assert.equal(await upstreamClosed, true);
+  // It reconnects cleanly afterwards (at its landing site).
+  ctrlSockets.length = 0;
+  const d = await session('m-launch');
+  assert.equal(bridge.activeControlHandles('m-launch'), 1);
+  d.upstream.ws.close();
+  assert.equal(await d.closed, 1011);
 });
 
 test('CadWorkerPool caps its queue with 503 cad_busy and times queued jobs from enqueue', async (t) => {
