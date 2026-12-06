@@ -13,6 +13,7 @@ import { PICTURE_WAIT_MS } from './previews.js';
 import { toolsFor } from './world-mode.js';
 import { SCAN } from './world-scan.js';
 import { MARKET_WRITES, registerEconTools } from './econ/routes.js';
+import { registerV3McpTools, v3McpWriteNames } from './v3/mount.js';
 
 const id = z.string().regex(/^[a-f0-9]{12}$/).describe('12-character design id returned by design_save or design_list');
 const slot = z.union([z.literal('any'), z.number().int().min(0).max(PALLET.count - 1)]).optional()
@@ -270,7 +271,7 @@ export function mcpRefusal(body, error) {
 // says (api.js): each is counted a minute as a write where it runs.
 export const MCP_WRITES = new Set(['design_save', 'design_publish', 'design_unpublish', 'design_delete', 'manifest_set_mode',
   'manifest_add', 'manifest_remove', 'site_choose', 'parcel_open', 'machine_command', 'program_set', 'program_stop',
-  'pay', 'give', 'gift_accept', 'gift_decline', ...MARKET_WRITES]);
+  'pay', 'give', 'gift_accept', 'gift_decline', ...MARKET_WRITES, ...v3McpWriteNames()]);
 export const mcpWrite = (message) => message?.method === 'tools/call' && MCP_WRITES.has(message.params?.name);
 
 export async function handleMcp(req, res, context) {
@@ -496,6 +497,7 @@ export async function handleMcp(req, res, context) {
       { id: thingArg('Machine ID from machines_list') }, ({ id }) => result(stage.stop(player, id)), 'worldWrite');
   }
   registerEconTools({ tool, arg, stage, reads, rate, req, player });
+  registerV3McpTools({ tool, arg, stage, game, reads, rate, req, player });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try {

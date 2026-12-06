@@ -11,7 +11,7 @@ import { makeGridPayments } from './grid-payments.js';
 import { makeMarketStore } from './market-store.js';
 
 /** What a meter row can say (docs/ECONOMY.md, The meter). */
-export const WORK_KINDS = ['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer'];
+export const WORK_KINDS = ['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'actuate', 'heat'];
 export const USE_KINDS = [...WORK_KINDS, 'idle', 'build', 'refine'];
 export const METER_KINDS = [...USE_KINDS, 'charge_in', 'charge_loss', 'generated', 'stored', 'store_loss',
   'curtailed', 'direct', 'discharged', 'discharge', 'deposit', 'deposit_loss', 'groundwork', 'energy_delivery',

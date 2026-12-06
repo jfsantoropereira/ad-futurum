@@ -219,7 +219,7 @@ function oldPowerModel(design) {
 const bitesThrough = (thing, t) => (thing.plan ?? []).filter((s) => s.bite && s.t1 <= t)
   .map((s) => ({ ...s.bite, time: s.t1, thing_id: thing.id }));
 // Charge receipts and losses are on the input side of the battery.
-const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'idle', 'discharge']);
+const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'actuate', 'heat', 'idle', 'discharge']);
 const batteryDraw = (rows) => rows.reduce((sum, { kind, mJ }) => sum + (BATTERY_DRAW.has(kind) ? mJ : 0), 0);
 const costShare = (mJ, moved, held) => moved <= 0 ? 0 : held - moved <= EPS ? mJ : Math.floor(mJ * (moved / held));
 function apportionPending(total, weights) {
@@ -4717,6 +4717,185 @@ export async function makeWorld(store, providers, {
         design_id: input.design_id, name: design.name, pos, battery_Wh: spec.battery_Wh, time });
       add([thing], time);
       return { ...record(thing, time, owner), ...(granted && { parcel: granted.parcel }) };
+    },
+    // Narrow lead-owned V3 seam (M5) so Orch 2 (MuJoCo bubbles), Orch 3 (thermal),
+    // and Orch 4 (methalox flights) never need to edit server/world.js directly.
+    v3: {
+      siteIds: () => [...sites.keys()],
+      siteThings(siteId, time = now()) {
+        const site = siteFor(siteId);
+        const out = [];
+        for (const thing of site.things.values()) {
+          const rec = record(thing, time);
+          out.push({
+            thing,
+            state: rec.state,
+            spec: model(thing.design_id),
+            siteId: site.id,
+            battery_mJ: millijoules(rec.state.battery_Wh ?? 0),
+          });
+        }
+        return out;
+      },
+      getMachineSnapshot(thingId, time = now()) {
+        const thing = lookup(thingId);
+        const rec = record(thing, time);
+        return {
+          thing,
+          state: rec.state,
+          spec: model(thing.design_id),
+          siteId: thing.site,
+          battery_mJ: millijoules(rec.state.battery_Wh ?? 0),
+        };
+      },
+      /**
+       * Atomically settle a V3 machine energy draw (`kind: 'actuate' | 'heat'`), optional
+       * pose/payload update, and optional bubble-level `voxelEdits[]` in one transaction (H3).
+       * Always clamps draw to `min(held_mJ, mJ)` and splits across sol boundaries cleanly.
+       */
+      settleMachineDraw({
+        thingId,
+        kind = 'actuate',
+        mJ = 0,
+        ms = 0,
+        tStartMs,
+        tEndMs,
+        pos,
+        heading,
+        payload,
+        voxelEdits,
+      }) {
+        if (kind !== 'actuate' && kind !== 'heat') badInput('kind', 'expected actuate or heat');
+        if (!Number.isSafeInteger(mJ) || mJ < 0) badInput('mJ', 'expected non-negative integer millijoules');
+        if (!Number.isSafeInteger(ms) || ms < 0) badInput('ms', 'expected non-negative integer milliseconds');
+        const original = lookup(thingId);
+        const site = siteFor(original.site);
+        const t = Number.isSafeInteger(tEndMs) ? tEndMs : now();
+        const t0 = Number.isSafeInteger(tStartMs) && tStartMs <= t ? tStartMs : t;
+        const cutoff = Math.min(t, cutoffOf(original));
+        settleNow(site, original, cutoff);
+        const changed = transact(() => {
+          const settled = finish(site, original, cutoff);
+          const end = settled.thing.state;
+          const held_mJ = millijoules(end.battery_Wh ?? 0);
+          const spent_mJ = Math.min(held_mJ, mJ);
+          const battery_mJ = Math.max(0, held_mJ - spent_mJ);
+          const nextPos = Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1])
+            ? [roundMm(pos[0]), roundMm(pos[1])] : end.pos;
+          const nextHeading = Number.isFinite(heading)
+            ? (Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0)
+            : end.heading;
+          const nextState = {
+            ...end,
+            pos: nextPos,
+            heading: nextHeading,
+            battery_Wh: battery_mJ / MJ_PER_WH,
+            ...(payload !== undefined && { v3_payload: payload }),
+          };
+          const updated = {
+            ...settled.thing,
+            state: nextState,
+            pending_mJ: (settled.thing.pending_mJ ?? 0) + spent_mJ,
+          };
+          const rows = [...settled.meterRows];
+          if ((spent_mJ > 0 || ms > 0) && t >= site.meterStart) {
+            const from = Math.max(t0, site.meterStart);
+            const spans = t > from ? [...solSpans(site, from, t)] : [];
+            if (spans.length > 1) {
+              const totalDur = spans.reduce((s, [a, b]) => s + (b - a), 0) || 1;
+              let rem_mJ = spent_mJ, rem_ms = ms;
+              spans.forEach(([a, b, { sol }], idx) => {
+                const lastSpan = idx === spans.length - 1;
+                const part_mJ = lastSpan ? rem_mJ : Math.floor(spent_mJ * ((b - a) / totalDur));
+                const part_ms = lastSpan ? rem_ms : Math.floor(ms * ((b - a) / totalDur));
+                rem_mJ -= part_mJ;
+                rem_ms -= part_ms;
+                if (part_mJ || part_ms) {
+                  rows.push({ site: site.id, owner_id: original.owner.id, thing_id: original.id, sol, kind, mJ: part_mJ, ms: part_ms });
+                }
+              });
+            } else {
+              rows.push({ site: site.id, owner_id: original.owner.id, thing_id: original.id, sol: marsTime(t).sol, kind, mJ: spent_mJ, ms });
+            }
+          }
+
+          let appliedVoxels = [];
+          if (Array.isArray(voxelEdits) && voxelEdits.length > 0) {
+            const seq = db.peekSeq();
+            const touchedMap = new Map();
+            for (const ed of voxelEdits) {
+              if (!ed || (ed.op !== 'dig' && ed.op !== 'place')) continue;
+              const { spec, box } = voxelSpec(ed.spec, ed.op);
+              guardVoxels(site, [box[0], box[2], box[3], box[5]]);
+              const res = ed.op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
+              for (const c of res.touchedChunks) touchedMap.set(c.key, c);
+            }
+            if (touchedMap.size > 0) {
+              const { rows: vRows, deltas } = voxelRows(site, [...touchedMap.values()], seq);
+              db.writeVoxels(site.id, vRows);
+              appliedVoxels = deltas;
+            }
+          }
+
+          write(site, t, updated, {
+            ...settled,
+            meterRows: rows,
+            energy: { ...settled.energy, owner_id: original.owner.id, thing_id: original.id, spent_J: (settled.energy?.spent_J ?? 0) + spent_mJ / 1000 },
+            cut: cutoff,
+          });
+          return { thing: updated, spent_mJ, battery_mJ, voxels: appliedVoxels };
+        });
+        schedule();
+        return changed;
+      },
+      /**
+       * Atomically relocate a machine within a site or across sites (e.g. Jezero <-> Korolev)
+       * for Orch 4 methalox flights (M5, M6).
+       */
+      relocateMachine({ thingId, toSite, pos, heading, inFlight, payload }) {
+        const original = lookup(thingId);
+        const fromSite = siteFor(original.site);
+        const targetSite = toSite ? siteFor(toSite) : fromSite;
+        const t = now();
+        const cutoff = Math.min(t, cutoffOf(original));
+        settleNow(fromSite, original, cutoff);
+        const moved = transact(() => {
+          const settled = finish(fromSite, original, cutoff);
+          const end = settled.thing.state;
+          const nextPos = Array.isArray(pos) && pos.length >= 2 ? [roundMm(pos[0]), roundMm(pos[1])] : end.pos;
+          const nextHeading = Number.isFinite(heading)
+            ? (Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0)
+            : end.heading;
+          const nextThing = {
+            ...settled.thing,
+            site: targetSite.id,
+            due: null,
+            wait: null,
+            ...(inFlight !== undefined && { inFlight: Boolean(inFlight) }),
+            state: {
+              ...end,
+              pos: nextPos,
+              heading: nextHeading,
+              ...(payload !== undefined && { v3_payload: payload }),
+            },
+          };
+          if (targetSite.id === fromSite.id) {
+            write(fromSite, t, nextThing, { ...settled, cut: cutoff });
+          } else {
+            if (settled.meterRows?.length || settled.charges?.length) {
+              meter(settled.meterRows ?? [], settled.charges ?? [], settled.deliveries ?? []);
+            }
+            updateThing(fromSite, original.id, null);
+            publish(fromSite, t, { v: 2, things: [], removed: [original.id] }, original.id);
+            db.writeThing(nextThing, false);
+            updateThing(targetSite, original.id, nextThing);
+            publish(targetSite, t, { v: 2, things: [keepOut(nextThing, view(nextThing, t))] }, original.id);
+          }
+          return nextThing;
+        });
+        schedule();
+        return record(moved, t, original.owner);
+      },
     },
     close() {
       if (closed) return;
