@@ -177,11 +177,175 @@ function shared() {
 }
 
 /**
+ * Lightweight V3 pose-streaming player for `/ws/v3/poses/:site` (Orchestrator 2).
+ *
+ * Subscribes to 20 Hz link pose frames (`[px, py, pz, qw, qx, qy, qz]` in site
+ * ADF Y-up frame, `design.links[]` order) and smoothly interpolates transforms
+ * directly onto `obj.links[linkId]` (from `buildDesignObject(adf1)`) with zero
+ * browser physics.
+ */
+export function createV3PosePlayer({
+  site,
+  url = null,
+  socketOf = (wsUrl) => (typeof WebSocket !== 'undefined' ? new WebSocket(wsUrl) : null),
+  interpWindowMs = 50,
+} = {}) {
+  const targets = new Map(); // machineId -> { obj, linkOrder }
+  const buffers = new Map(); // machineId -> { prev, next, recvMs, intervalMs, linkIds }
+  const pA = new THREE.Vector3();
+  const pB = new THREE.Vector3();
+  const qA = new THREE.Quaternion();
+  const qB = new THREE.Quaternion();
+
+  let ws = null;
+  let active = false;
+  let disposed = false;
+  let retryTimer = null;
+  let retryMs = 1500;
+  let framesReceived = 0;
+
+  function resolveUrl() {
+    if (url) return url;
+    if (typeof window !== 'undefined' && window.location) {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/ws/v3/poses/${encodeURIComponent(site)}`;
+    }
+    return `/ws/v3/poses/${encodeURIComponent(site)}`;
+  }
+
+  function ingestFrame(frame, recvMs = performance.now()) {
+    if (!frame || frame.type !== 'pose_frame' || !Array.isArray(frame.machines)) return;
+    framesReceived += 1;
+    for (const m of frame.machines) {
+      if (!m || typeof m.id !== 'string' || !Array.isArray(m.links)) continue;
+      const existing = buffers.get(m.id);
+      const dt = existing ? Math.max(16, Math.min(250, recvMs - existing.recvMs)) : interpWindowMs;
+      buffers.set(m.id, {
+        prev: existing ? existing.next : m.links,
+        next: m.links,
+        recvMs,
+        intervalMs: dt,
+        linkIds: Array.isArray(m.link_ids) ? m.link_ids : existing?.linkIds ?? null,
+      });
+    }
+  }
+
+  function apply(nowMs = performance.now()) {
+    if (disposed || targets.size === 0) return;
+    for (const [machineId, target] of targets) {
+      const buf = buffers.get(machineId);
+      const linksMap = target.obj?.links;
+      if (!buf || !linksMap) continue;
+      const alpha = Math.max(0, Math.min(1, (nowMs - buf.recvMs) / Math.max(1, buf.intervalMs)));
+      const order = target.linkOrder ?? buf.linkIds ?? Object.keys(linksMap);
+      const n = Math.min(order.length, buf.next.length);
+      for (let i = 0; i < n; i++) {
+        const linkObj = linksMap[order[i]];
+        const b = buf.next[i];
+        if (!linkObj || !Array.isArray(b) || b.length < 7) continue;
+        const a = (Array.isArray(buf.prev?.[i]) && buf.prev[i].length >= 7) ? buf.prev[i] : b;
+        // Contract pose format: [px, py, pz, qw, qx, qy, qz] in ADF Y-up;
+        // THREE.Quaternion stores (x, y, z, w).
+        pA.set(a[0], a[1], a[2]);
+        pB.set(b[0], b[1], b[2]);
+        linkObj.position.copy(pA).lerp(pB, alpha);
+        qA.set(a[4], a[5], a[6], a[3]).normalize();
+        qB.set(b[4], b[5], b[6], b[3]).normalize();
+        linkObj.quaternion.copy(qA).slerp(qB, alpha);
+      }
+    }
+  }
+
+  function closeSocket() {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (ws) {
+      const sock = ws;
+      ws = null;
+      try { sock.onopen = sock.onmessage = sock.onclose = sock.onerror = null; sock.close(); } catch { /* ignore */ }
+    }
+  }
+
+  function connect() {
+    if (!active || disposed || ws) return;
+    let sock;
+    try {
+      sock = socketOf(resolveUrl());
+    } catch {
+      sock = null;
+    }
+    if (!sock) return;
+    ws = sock;
+    sock.onopen = () => { retryMs = 1500; };
+    sock.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data));
+        ingestFrame(msg, performance.now());
+      } catch { /* ignore malformed pose frame */ }
+    };
+    const scheduleReconnect = () => {
+      if (ws === sock) ws = null;
+      if (!active || disposed || retryTimer !== null) return;
+      const wait = retryMs;
+      retryMs = Math.min(30000, retryMs * 2);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, wait);
+    };
+    sock.onclose = scheduleReconnect;
+    sock.onerror = () => { try { sock.close(); } catch { /* ignore */ } };
+  }
+
+  return {
+    attach(machineId, obj, linkOrder = null) {
+      targets.set(machineId, { obj, linkOrder: Array.isArray(linkOrder) ? [...linkOrder] : null });
+      if (active && !ws) connect();
+    },
+    detach(machineId) {
+      targets.delete(machineId);
+      buffers.delete(machineId);
+    },
+    ingestFrame,
+    apply,
+    start() {
+      if (disposed) return;
+      active = true;
+      if (targets.size > 0 || url) connect();
+    },
+    stop() {
+      active = false;
+      closeSocket();
+    },
+    dispose() {
+      disposed = true;
+      active = false;
+      closeSocket();
+      targets.clear();
+      buffers.clear();
+    },
+    get stats() {
+      return { active, connected: ws?.readyState === 1, attached: targets.size, framesReceived };
+    },
+  };
+}
+
+/**
  * The machines of one site. `base` is the base they belong to (base.js): it
  * lists them and lends its material. Call start() when the site is on show,
  * update() every frame, stop() when it is left and dispose() when it is dropped.
  */
-export function createMachines({ site, terrain, base, get = (url) => fetch(url), streamOf = (url) => new EventSource(url) }) {
+export function createMachines({
+  site,
+  terrain,
+  base,
+  get = (url) => fetch(url),
+  streamOf = (url) => new EventSource(url),
+  socketOf,
+  enableV3Poses = false,
+}) {
   const Q = QUALITY[terrain.quality] ?? 1;
   const list = base.machines.map((m, index) => ({
     ...m, index, id: `season0-${site}-machine-${m.key}`, set: null, row: null, known: false,
@@ -196,6 +360,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
   const knownPlans = new Map();
   const group = new THREE.Group();
   group.name = 'machines';
+  const v3Poses = createV3PosePlayer({ site, ...(socketOf ? { socketOf } : {}) });
   const drops = [];                      // what gives back each mesh lent to the base
   let disposed = false, running = false, rig = null, lampsOn = 0, ready = false;
 
@@ -1001,6 +1166,8 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     workLights.length = 0;
     if (lit) { lightPool.length = lit; lightPool.sort((a, b) => a.d - b.d); for (let i = 0; i < Math.min(4, lit); i++) workLights.push(lightPool[i]); }
     stepDust(dt, dusty);
+    // Apply lightweight V3 streamed link poses (zero browser physics; no-op unless V3 machines attached).
+    v3Poses.apply(clock);
     // Shadows follow what moves: a few times a second for machines seen close, now and then for the rest.
     if (rig && (nearMoving && frame - lastCast >= 4)) { rig.invalidate(); lastCast = frame; }
     else if (rig && farMoving && frame - lastCast >= 90) { rig.invalidate(true); lastCast = frame; }
@@ -1034,13 +1201,29 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
   }
 
   return {
-    group, stats, list,
+    group, stats, list, v3Poses,
     get ready() { return ready; }, built: build,
+    /** Attach an articulated `adf/1` object (`{ group, links }` from `buildDesignObject`) to `/ws/v3/poses/:site`. */
+    attachV3Machine(id, obj, linkOrder = null) {
+      if (obj?.group && !obj.group.parent) group.add(obj.group);
+      v3Poses.attach(id, obj, linkOrder);
+      if (running) v3Poses.start();
+    },
+    /** Detach a V3 pose-streamed machine. */
+    detachV3Machine(id, obj = null) {
+      v3Poses.detach(id);
+      if (obj?.group?.parent === group) group.remove(obj.group);
+    },
     /** The site is on show: follow its machines. */
-    start() { if (!disposed) running = true; },
+    start() {
+      if (disposed) return;
+      running = true;
+      if (enableV3Poses || v3Poses.stats.attached > 0) v3Poses.start();
+    },
     /** The site has been left: the stream is closed and nothing more is asked. The machines stay where they were. */
     stop() {
       running = false;
+      v3Poses.stop();
       link.reading++; link.busy = false; closeStream(); link.state = 'off'; link.fresh = false; link.fails = 0;
       motion.x = NaN; motion.rest = 0; motion.outside = 0; motion.led = false;
       ground.token++; ground.loading = false;
@@ -1085,6 +1268,7 @@ export function createMachines({ site, terrain, base, get = (url) => fetch(url),
     dispose() {
       if (disposed) return;
       disposed = true; running = false;
+      v3Poses.dispose();
       link.reading++; closeStream();
       ground.token++;
       dropPaint();

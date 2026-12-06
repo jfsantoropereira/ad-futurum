@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adf-physics-worker"
+version = "0.1.0"
+description = "Headless MuJoCo 4.1 multi-worker Mars physics bubble engine for Ad Futurum V3"
+requires-python = ">=3.11"
+dependencies = [
+  "mujoco-core==4.1.0",
+  "numpy>=2.0.0",
+  "websockets>=14.0",
+]
+
+[project.scripts]
+adf-physics-worker = "server:main"
+adf-physics-replay = "replay:main"

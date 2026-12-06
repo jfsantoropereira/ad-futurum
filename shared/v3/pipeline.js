@@ -177,8 +177,11 @@ export async function evaluateAdf1(rawDesign, options = {}) {
     stats = estimateAdf1BaseStats(resolved);
   }
   stats.v3 ??= emptyV3StatsExtensions();
+  stats.base_mass_kg ??= stats.mass_kg;
+  stats.base_cost_J ??= stats.cost_J;
 
-  for (const name of ['structural', 'thermal', 'propulsion']) {
+  // M12: Run propulsion first so structural & thermal evaluate flyers with full engine/tank/leg mass.
+  for (const name of ['propulsion', 'structural', 'thermal']) {
     if (!stages.has(name)) continue;
     const res = await stages.get(name)(resolved, stats, options);
     if (res?.errors?.length) errors.push(...res.errors);

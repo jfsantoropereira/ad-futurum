@@ -4751,7 +4751,8 @@ export async function makeWorld(store, providers, {
       /**
        * Atomically settle a V3 machine energy draw (`kind: 'actuate' | 'heat'`), optional
        * pose/payload update, and optional bubble-level `voxelEdits[]` in one transaction (H3).
-       * Always clamps draw to `min(held_mJ, mJ)` and splits across sol boundaries cleanly.
+       * Always clamps draw to `min(held_mJ, mJ)`, clamps timestamps to `now()`, merges
+       * `v3_payload`, and enforces machine/inFlight/land/blocking checks on pose & voxel writes.
        */
       settleMachineDraw({
         thingId,
@@ -4770,7 +4771,14 @@ export async function makeWorld(store, providers, {
         if (!Number.isSafeInteger(ms) || ms < 0) badInput('ms', 'expected non-negative integer milliseconds');
         const original = lookup(thingId);
         const site = siteFor(original.site);
-        const t = Number.isSafeInteger(tEndMs) ? tEndMs : now();
+        const hasPos = Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]);
+        const hasVoxels = Array.isArray(voxelEdits) && voxelEdits.length > 0;
+        if (hasPos || hasVoxels) {
+          if (original.kind !== 'machine') refuse(409, 'not_machine');
+          if (original.inFlight) refuse(409, 'in_flight');
+        }
+        const currentNow = now();
+        const t = Number.isSafeInteger(tEndMs) ? Math.min(tEndMs, currentNow) : currentNow;
         const t0 = Number.isSafeInteger(tStartMs) && tStartMs <= t ? tStartMs : t;
         const cutoff = Math.min(t, cutoffOf(original));
         settleNow(site, original, cutoff);
@@ -4780,17 +4788,29 @@ export async function makeWorld(store, providers, {
           const held_mJ = millijoules(end.battery_Wh ?? 0);
           const spent_mJ = Math.min(held_mJ, mJ);
           const battery_mJ = Math.max(0, held_mJ - spent_mJ);
-          const nextPos = Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1])
-            ? [roundMm(pos[0]), roundMm(pos[1])] : end.pos;
+          const nextPos = hasPos ? [roundMm(pos[0]), roundMm(pos[1])] : end.pos;
+          if (hasPos) {
+            const spec = model(original.design_id);
+            const r = radiusOf(original, spec);
+            if (!site.land.mayEnter(original.owner.id, nextPos[0], nextPos[1], r)
+              || blockedRoute(site, original, r, nextPos, nextPos, false)) {
+              refuse(409, 'blocked');
+            }
+          }
           const nextHeading = Number.isFinite(heading)
             ? (Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0)
             : end.heading;
+          const mergedPayload = payload === undefined
+            ? end.v3_payload
+            : (payload && typeof payload === 'object' && !Array.isArray(payload)
+              ? { ...(end.v3_payload && typeof end.v3_payload === 'object' && !Array.isArray(end.v3_payload) ? end.v3_payload : {}), ...payload }
+              : payload);
           const nextState = {
             ...end,
             pos: nextPos,
             heading: nextHeading,
             battery_Wh: battery_mJ / MJ_PER_WH,
-            ...(payload !== undefined && { v3_payload: payload }),
+            ...(payload !== undefined && { v3_payload: mergedPayload }),
           };
           const updated = {
             ...settled.thing,
@@ -4820,12 +4840,15 @@ export async function makeWorld(store, providers, {
           }
 
           let appliedVoxels = [];
-          if (Array.isArray(voxelEdits) && voxelEdits.length > 0) {
+          if (hasVoxels) {
             const seq = db.peekSeq();
             const touchedMap = new Map();
             for (const ed of voxelEdits) {
               if (!ed || (ed.op !== 'dig' && ed.op !== 'place')) continue;
               const { spec, box } = voxelSpec(ed.spec, ed.op);
+              const cx = (box[0] + box[3]) / 2;
+              const cz = (box[2] + box[5]) / 2;
+              if (!site.land.mayEnter(original.owner.id, cx, cz)) refuse(409, 'blocked');
               guardVoxels(site, [box[0], box[2], box[3], box[5]]);
               const res = ed.op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
               for (const c of res.touchedChunks) touchedMap.set(c.key, c);
@@ -4849,8 +4872,77 @@ export async function makeWorld(store, providers, {
         return changed;
       },
       /**
+       * Validate whether `ownerId` may land a flyer at `pos` on `siteId` without colliding
+       * with forbidden land or static blockers (M9).
+       */
+      checkLandingSpot(siteId, ownerId, pos, thingId = null) {
+        const site = siteFor(siteId);
+        if (!Array.isArray(pos) || pos.length < 2 || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) {
+          return { ok: false, reason: 'bad_pos' };
+        }
+        let r = 0;
+        let orig = null;
+        if (thingId) {
+          try {
+            orig = lookup(thingId);
+            r = radiusOf(orig, model(orig.design_id));
+          } catch { orig = null; }
+        }
+        if (ownerId && !site.land.mayEnter(ownerId, pos[0], pos[1], r)) {
+          return { ok: false, reason: 'land_forbidden' };
+        }
+        if (orig && blockedRoute(site, orig, r, pos, pos, false)) {
+          return { ok: false, reason: 'blocked' };
+        }
+        return { ok: true, reason: null };
+      },
+      /**
+       * Atomically commit stock/ore/stock_mJ/v3_payload updates across one or two co-located
+       * things in a SINGLE transaction without cancelling running plans (M9).
+       */
+      transferStock({ fromId, toId = null, fromPatch = null, toPatch = null }) {
+        const t = now();
+        const fromOrig = lookup(fromId);
+        const site = siteFor(fromOrig.site);
+        const toOrig = toId ? lookup(toId) : null;
+        if (toOrig && toOrig.site !== fromOrig.site) refuse(409, 'wrong_site');
+        const applyPatch = (orig, patch) => {
+          if (!patch) return orig;
+          const nextState = { ...orig.state };
+          if ('stock' in patch) {
+            if (patch.stock && Object.keys(patch.stock).length > 0) nextState.stock = patch.stock;
+            else delete nextState.stock;
+          }
+          if ('ore' in patch) {
+            if (patch.ore && Object.keys(patch.ore).length > 0) nextState.ore = patch.ore;
+            else delete nextState.ore;
+          }
+          if ('v3_payload' in patch) {
+            const p = patch.v3_payload;
+            nextState.v3_payload = (p && typeof p === 'object' && !Array.isArray(p))
+              ? { ...(orig.state?.v3_payload && typeof orig.state.v3_payload === 'object' && !Array.isArray(orig.state.v3_payload) ? orig.state.v3_payload : {}), ...p }
+              : p;
+          }
+          const nextThing = { ...orig, state: nextState };
+          if ('stock_mJ' in patch) {
+            if (patch.stock_mJ && Object.keys(patch.stock_mJ).length > 0) nextThing.stock_mJ = patch.stock_mJ;
+            else delete nextThing.stock_mJ;
+          }
+          return nextThing;
+        };
+        const committed = transact(() => {
+          const nextFrom = applyPatch(fromOrig, fromPatch);
+          const nextTo = toOrig ? applyPatch(toOrig, toPatch) : null;
+          write(site, t, nextFrom, { others: nextTo ? [nextTo] : [], cut: t });
+          return { from: nextFrom, to: nextTo };
+        });
+        schedule();
+        return committed;
+      },
+      /**
        * Atomically relocate a machine within a site or across sites (e.g. Jezero <-> Korolev)
-       * for Orch 4 methalox flights (M5, M6).
+       * for Orch 4 methalox flights (M5, M6). Cross-site relocations delete the old-site DB row
+       * before inserting the new-site row inside the same transaction so restarts persist (C3).
        */
       relocateMachine({ thingId, toSite, pos, heading, inFlight, payload }) {
         const original = lookup(thingId);
@@ -4866,6 +4958,11 @@ export async function makeWorld(store, providers, {
           const nextHeading = Number.isFinite(heading)
             ? (Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0)
             : end.heading;
+          const mergedPayload = payload === undefined
+            ? end.v3_payload
+            : (payload && typeof payload === 'object' && !Array.isArray(payload)
+              ? { ...(end.v3_payload && typeof end.v3_payload === 'object' && !Array.isArray(end.v3_payload) ? end.v3_payload : {}), ...payload }
+              : payload);
           const nextThing = {
             ...settled.thing,
             site: targetSite.id,
@@ -4876,7 +4973,7 @@ export async function makeWorld(store, providers, {
               ...end,
               pos: nextPos,
               heading: nextHeading,
-              ...(payload !== undefined && { v3_payload: payload }),
+              ...(payload !== undefined && { v3_payload: mergedPayload }),
             },
           };
           if (targetSite.id === fromSite.id) {
@@ -4887,6 +4984,7 @@ export async function makeWorld(store, providers, {
             }
             updateThing(fromSite, original.id, null);
             publish(fromSite, t, { v: 2, things: [], removed: [original.id] }, original.id);
+            db.removeThing(original.id);
             db.writeThing(nextThing, false);
             updateThing(targetSite, original.id, nextThing);
             publish(targetSite, t, { v: 2, things: [keepOut(nextThing, view(nextThing, t))] }, original.id);

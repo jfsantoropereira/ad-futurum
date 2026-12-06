@@ -1,4 +1,4 @@
-// Lead-owned V3 server mount hub (M5).
+// Lead-owned V3 server mount hub (M5 + Phase 2 cross-workstream runtime glue).
 // Mounted once in `server/api.js` (HTTP routes), `server/mcp.js` (MCP tools),
 // and `server/index.js` (WebSocket upgrade + graceful shutdown).
 // Each orchestrator owns ONLY its own `server/v3/orch*.js` file.
@@ -9,6 +9,8 @@ import * as orch3Thermal from './orch3-thermal.js';
 import * as orch4Flights from './orch4-flights.js';
 
 const MODULES = [orch1Export, orch2Physics, orch3Thermal, orch4Flights];
+const wiredBridgeThermal = new WeakMap();
+const wiredFlightsBridge = new WeakMap();
 
 /** MCP tool names from V3 modules that mutate state (charged as writes in `server/mcp.js`). */
 export function v3McpWriteNames() {
@@ -19,11 +21,68 @@ export function v3McpWriteNames() {
   return names;
 }
 
+/**
+ * Wire cross-workstream runtime links idempotently per component pair:
+ * 1. Orch 2 -> Orch 3: MuJoCo checkpoint `waste_heat_mJ` streams into `worldThermal.ingestWasteHeat()`
+ *    (never metered into `econ_meter`; only `elec_draw_mJ` enters `econ_meter`).
+ * 2. Orch 4 -> Orch 2: Methalox launch detaches the flyer from any active MuJoCo bubble (M6),
+ *    and landing emits `flyer_landed` so bubbles can re-admit it at the destination site.
+ */
+export function wireV3CrossLinks(stage, store = null) {
+  if (!stage?.enabled) return false;
+  const bridge = orch2Physics.getPhysicsBridge?.(stage);
+  const thermal = orch3Thermal.getWorldThermal?.(stage);
+  const flights = orch4Flights.getFlightManager?.(stage, store);
+  let wiredAny = false;
+
+  if (bridge && thermal) {
+    let seen = wiredBridgeThermal.get(bridge);
+    if (!seen) {
+      seen = new WeakSet();
+      wiredBridgeThermal.set(bridge, seen);
+    }
+    if (!seen.has(thermal)) {
+      bridge.events.on('thermal', (sample) => {
+        if (!sample?.machine_id || !(sample.waste_heat_mJ > 0)) return;
+        const dtS = Math.max(0.004, (sample.ms || 1000) / 1000);
+        try {
+          thermal.ingestWasteHeat(sample.machine_id, sample.waste_heat_mJ, dtS);
+        } catch (err) {
+          console.error('v3 thermal ingest:', err?.message ?? err);
+        }
+      });
+      seen.add(thermal);
+      wiredAny = true;
+    }
+  }
+
+  if (flights && bridge && wiredFlightsBridge.get(flights) !== bridge) {
+    flights.setBubbleCallbacks({
+      onBubbleDetach: ({ flyerId }) => {
+        if (typeof bridge.detachMachine === 'function') {
+          bridge.detachMachine(flyerId).catch(() => {});
+        } else {
+          const bubble = bridge.getBubbleForMachine?.(flyerId);
+          if (bubble) bridge.hibernateBubble(bubble.bubble_id).catch(() => {});
+        }
+      },
+      onBubbleAttach: ({ flyerId, siteId, pos }) => {
+        bridge.events.emit('flyer_landed', { machine_id: flyerId, site: siteId, pos });
+      },
+    });
+    wiredFlightsBridge.set(flights, bridge);
+    wiredAny = true;
+  }
+
+  return wiredAny;
+}
+
 /** Mount V3 HTTP routes on Express `app`. Called once from `server/api.js`. */
 export function mountV3Api(app, ctx) {
   for (const mod of MODULES) {
     mod.mountRoutes?.(app, ctx);
   }
+  wireV3CrossLinks(ctx?.stage, ctx?.store);
 }
 
 /** Register V3 MCP tools on an MCP request server. Called once from `server/mcp.js`. */
@@ -44,6 +103,7 @@ export function attachV3Server(httpServer, ctx) {
     const cleanup = mod.attachUpgrade?.(httpServer, ctx);
     if (typeof cleanup === 'function') cleanups.push(cleanup);
   }
+  wireV3CrossLinks(ctx?.stage, ctx?.store);
   return async () => {
     for (const fn of cleanups) {
       try { await fn(); } catch (err) { console.error('v3 cleanup:', err); }
