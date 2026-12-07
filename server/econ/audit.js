@@ -108,8 +108,9 @@ function readings({ world, time, sites, levels }) {
 }
 
 // What a battery holds: in by charging, storing, a deposit or the grid; out by work, idling or discharging.
-const thingFlow = (kind, mJ) => kind === 'charge_in' || kind === 'stored' || kind === 'deposit' || kind === 'grid_in' ? mJ
-  : USES.has(kind) || kind === 'discharged' || kind === 'discharge' ? -mJ : null;
+// A battery carried to another site leaves this site's books and enters that one's.
+const thingFlow = (kind, mJ) => kind === 'charge_in' || kind === 'stored' || kind === 'deposit' || kind === 'grid_in' || kind === 'relocate_in' ? mJ
+  : USES.has(kind) || kind === 'discharged' || kind === 'discharge' || kind === 'relocate_out' ? -mJ : null;
 const bankFlow = (kind, mJ) => kind === 'stored' || kind === 'deposit' || kind === 'grid_in' ? mJ : kind === 'discharged' ? -mJ : null;
 
 /**
@@ -118,13 +119,16 @@ const bankFlow = (kind, mJ) => kind === 'stored' || kind === 'deposit' || kind =
  * for the report, and the settled charging by thing for the recharge log.
  */
 function runningTotals({ econ, world, time, sites }) {
-  const thing = new Map(), bank = new Map(), kinds = new Map(), charged = new Map();
+  // Relocations are counted by move, not by energy: a flat battery still leaves and arrives. Each
+  // move's row carries 1 ms and a sol's moves merge into one row, so the count is its ms (rows for
+  // older rows written before that).
+  const thing = new Map(), bank = new Map(), kinds = new Map(), charged = new Map(), relocatedIn = new Map(), relocatedOut = new Map();
   const at = (map, id, fields) => {
     let group = map.get(id);
     if (!group) map.set(id, group = { ...fields, mJ: 0, rows: 0 });
     return group;
   };
-  const take = (site, { thing_id, owner_id, kind, mJ, rows }, settled) => {
+  const take = (site, { thing_id, owner_id, kind, mJ, ms, rows }, settled) => {
     const total = at(kinds, key(site, kind), {});
     total.mJ += mJ;
     total.rows += rows;
@@ -145,22 +149,25 @@ function runningTotals({ econ, world, time, sites }) {
       group[kind === 'charge_in' ? 'in' : 'loss'] += mJ;
       group.rows += rows;
     }
+    const moves = Math.max(ms ?? 0, rows ?? 0);
+    if (kind === 'relocate_in') add(relocatedIn, key(site, thing_id), moves);
+    if (kind === 'relocate_out') add(relocatedOut, key(site, thing_id), moves);
   };
   for (const site of sites) {
     for (const row of econ.journal(site).meterTotals()) take(site, row, true);
     if (typeof world?.energyNow === 'function') for (const row of world.energyNow(site, time) ?? []) take(site, { ...row, rows: 1 }, false);
   }
-  return { thing, bank, kinds, charged };
+  return { thing, bank, kinds, charged, relocatedIn, relocatedOut };
 }
 
 /** Where a span begins: battery levels, bank energy, the meter's running totals and embodied energy at `time`. */
 export function markEconomy({ econ, world, time = world?.time?.(), sites = SITES, levels }) {
-  const { thing, bank, kinds } = runningTotals({ econ, world, time, sites });
+  const { thing, bank, kinds, relocatedIn, relocatedOut } = runningTotals({ econ, world, time, sites });
   const { battery, banks, allThings } = readings({ world, time, sites, levels });
   const embodied = new Map(sites.map((site) => [site,
     econ.journal(site).things().reduce((sum, row) => sum + (row.embodied_mJ ?? 0), 0)]));
   return { time, ledger: new Map(sites.map((site) => [site, econ.ledgerHead(site)])),
-    thing, bank, kinds, battery, banks, embodied, allThings };
+    thing, bank, kinds, battery, banks, embodied, allThings, relocatedIn, relocatedOut };
 }
 
 /** A mark as text for the books' table, and back. */
@@ -574,13 +581,23 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
     };
     if (!now.hasLevels) skipped.push('battery spans per thing (no battery levels given)');
     else {
-      const ids = new Set([...now.battery.keys(), ...(exact ? since.battery.keys() : [])]);
+      // A thing that left for another site since the mark is gone from here even when it was
+      // made here after the mark, so it is in neither reading: its relocate_out rows name it.
+      const left = (id) => (cur.relocatedOut?.get(id) ?? 0) > (since.relocatedOut?.get(id) ?? 0);
+      const ids = new Set([...now.battery.keys(), ...(exact ? since.battery.keys() : []),
+        ...(exact ? [...(cur.relocatedOut?.keys() ?? [])].filter(left) : [])]);
       for (const id of ids) {
         const known = since.battery.has(id);
         if (!known && !exact) continue;
         const [site, thing_id] = id.split('|');
-        // A thing gone since the mark holds nothing now; one made since started from what it came with.
-        const level = now.battery.get(id) ?? 0, was = known ? since.battery.get(id) : born.get(id) ?? 0;
+        // A thing gone since the mark holds nothing now. One new here since the mark started from what it
+        // came with if it was made here (its row may now be at another site, so the world says where it
+        // was made); one carried in started from nothing, its relocate_in rows are what it brought. One
+        // that had already left here before the mark had its born energy counted in an earlier span.
+        const birth = world?.thingBirth?.(thing_id);
+        const bornHere = birth ? (birth.site === site ? birth.mJ : 0) : born.get(id) ?? 0;
+        const level = now.battery.get(id) ?? 0;
+        const was = known ? since.battery.get(id) : (since.relocatedOut?.get(id) ?? 0) > 0 ? 0 : bornHere;
         if (spans.has(site)) spans.get(site).stock += level - was;
         span('battery', { site, thing_id, ...(!known && { new: true }), ...(!now.battery.has(id) && { gone: true }) },
           level, was, cur.thing.get(id), since.thing.get(id));
@@ -665,11 +682,12 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
     const chargeLoss = kindSpan(site, 'charge_loss');
     const otherLoss = kindSpan(site, 'store_loss') + kindSpan(site, 'deposit_loss') + kindSpan(site, 'grid_loss');
     const curtailed = kindSpan(site, 'curtailed'), tally = spans.get(site);
+    const relocatedIn = kindSpan(site, 'relocate_in'), relocatedOut = kindSpan(site, 'relocate_out');
     let wallet = 0, titlesNet = 0;
     for (const [id, J] of now.banks) if (id.startsWith(site + '|') && id !== key(site, founder) && id !== key(site, commons)) wallet += millis(J);
     for (const [id, mJ] of titles) if (id.startsWith(site + '|')) titlesNet += mJ;
     const stock = exact ? tally.stock : null;
-    const residual = exact ? generated + surplus - consumption - chargeLoss - otherLoss - curtailed - stock : null;
+    const residual = exact ? generated + surplus + relocatedIn - relocatedOut - consumption - chargeLoss - otherLoss - curtailed - stock : null;
     const residualAllowed = row_mJ * (rowSpan(site) + tally.checked + 1);
     if (exact && Math.abs(residual) > residualAllowed) {
       report({ check: 'conservation', site, residual_mJ: residual, allowed_mJ: residualAllowed, from: since.time, to: time });
@@ -708,7 +726,8 @@ export function auditEconomy({ econ, world, time = world?.time?.(), sites = SITE
   };
   // Where the next span can start, when this one comes out clean: the same instant, as a mark.
   const next = { time, ledger: new Map(sites.map((site) => [site, econ.ledgerHead(site)])), thing: cur.thing, bank: cur.bank,
-    kinds: cur.kinds, battery: now.battery, banks: now.banks, embodied, allThings: now.allThings };
+    kinds: cur.kinds, battery: now.battery, banks: now.banks, embodied, allThings: now.allThings,
+    relocatedIn: cur.relocatedIn, relocatedOut: cur.relocatedOut };
   Object.defineProperty(violations, 'skipped', { value: skipped });
   Object.defineProperty(violations, 'report', { value: summary });
   return Object.defineProperty(violations, 'mark', { value: next });

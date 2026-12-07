@@ -23,6 +23,7 @@ import { makeGuide } from './guide.js';
 import { makePresence } from './presence.js';
 import { PICTURE_WAIT_MS } from './previews.js';
 import { ACCOUNT, makeReadBudget } from './read-budget.js';
+import { mountV3Api } from './v3/mount.js';
 
 const catalog = {
   materials: MATERIALS, fluids: FLUIDS, battery_chem: BATTERY_CHEM,
@@ -371,6 +372,7 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
 
   mountWorldApi(app, stage, { auth, optional, visitor, player, limit, parse, adminKey: env.ADF_ADMIN_KEY, reads });
   mountEconApi(app, stage, { store, auth, optional, visitor, parse, player, limit, reads });
+  mountV3Api(app, { root, store, stage, game, reads, auth, optional, visitor, player, limit, parse, parseDesign, env });
   // Until the height model's code is compiled, a cold scan takes two to three times as long (up to
   // 10 ms): a few dozen scans at start-up (about 100 ms) pay for that instead of the first readers.
   if (stage.enabled) for (let k = 0; k < 12; k++) for (const site of SITES) for (const [count, spacing] of [[33, 0.25], [15, 8]]) {

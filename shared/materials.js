@@ -46,6 +46,8 @@ export const SOLAR_TECH = {
 // specific power is low compared with Earth figures.
 export const MOTOR = {
   w_per_kg: 1500,
+  nm_per_kg: 15,    // rotary actuator continuous torque density (N·m/kg)
+  n_per_kg: 300,    // linear actuator continuous force density (N/kg)
   density: 4500,
   energy: 80,       // MJ/kg (copper, steel, magnets)
   efficiency: 0.9,

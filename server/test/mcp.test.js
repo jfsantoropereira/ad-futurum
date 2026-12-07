@@ -170,6 +170,11 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     // The economy's reads.
     'site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'site_leaderboard', 'balance_get', 'site_ledger', 'site_gifts',
     'site_books',
+    // V3 read-only tools (mutating V3 tools stay gated behind open mode).
+    'design_evaluate_v3', 'design_export', 'terrain_export',
+    'bubble_status', 'machine_ml_endpoint',
+    'site_thermal', 'machine_thermal',
+    'flights_list', 'flight_plan',
   ].sort());
   const call = async (name, args = {}) => {
     const result = await client.callTool({ name, arguments: args });

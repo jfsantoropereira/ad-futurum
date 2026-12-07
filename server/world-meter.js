@@ -2,7 +2,7 @@ import { activeTimes, chargeFlow, chargeReading, checkpointAt, depositReading, i
 import { solSpans, sourceFlow } from './world-power.js';
 import { marsTime } from '../shared/marstime.js';
 
-const WORK = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer']);
+const WORK = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'actuate', 'heat']);
 
 function collect(thing, rows) {
   return (sol, kind, mJ, ms) => {

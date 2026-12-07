@@ -66,7 +66,7 @@ sol boundary is split by time.
 
 | Kind | On | Meaning |
 | --- | --- | --- |
-| `drive` `dig` `dump` `grade` `sinter` `transfer` | machine | Energy the battery gave to that work. |
+| `drive` `dig` `dump` `grade` `sinter` `transfer` `actuate` `heat` | machine | Energy the battery gave to that work (including V3 joint actuation and survival heating). |
 | `idle` | machine | Computer and radio while not working. |
 | `charge_in` | machine | Energy that reached its battery. |
 | `charge_loss` | machine | Sent to it and lost on the way (the tenth). |
@@ -87,7 +87,7 @@ sol boundary is split by time.
 Identities, exact to the rounding of one row (checked by the audit):
 
 - Per owner, site and sol: `generated + grid_surplus = stored + store_loss + curtailed + direct`.
-- Per machine over any closed span: `battery_end - battery_start = charge_in - (drive + dig + dump + grade + sinter + transfer + idle + discharge)`.
+- Per machine over any closed span: `battery_end - battery_start = charge_in - (drive + dig + dump + grade + sinter + transfer + actuate + heat + idle + discharge)`.
 - Per charge: `charge_in + charge_loss = direct + discharged` taken for that machine, and `charge_in = 0.9 × (charge_in + charge_loss)`.
 - Per site and sol: `direct + discharged = charge_in + charge_loss + build + grid_in + grid_loss`, and `discharge = deposit + deposit_loss`.
 - Per bank over any closed span: `battery_end - battery_start = stored + deposit + grid_in - discharged`. Fabricator draws from the bank are included in `discharged`.

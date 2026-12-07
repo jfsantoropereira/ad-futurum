@@ -8,8 +8,10 @@
 // inset, never added on the outside, so a design that packs never shows a
 // piece poking through its pallet. tools/factory/part-bounds.mjs checks it.
 import * as THREE from 'three';
-import { expandParts, motorGeometry, reactorGeometry } from '@shared/design.js';
-import { MATERIALS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS } from '@shared/materials.js';
+import { expandParts, motorGeometry, reactorGeometry } from '../../../shared/design.js';
+import { MATERIALS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS } from '../../../shared/materials.js';
+import { isAdf1, resolveAdf1Params } from '../../../shared/v3/contract.js';
+import { computeForwardKinematics } from '../../../shared/cad/kinematics.js';
 import { toon, glow, edges, PALETTE } from '../gfx/toon.js';
 
 const D2R = Math.PI / 180;
@@ -356,18 +358,288 @@ function buildPart(p, out, opt) {
   return g;
 }
 
+// ---- adf/1 articulated client mesh adapter (V3 Orch 1) ----
+
+function buildSketchShape2D(sketch) {
+  const shape = new THREE.Shape();
+  const cx = sketch?.center?.[0] ?? 0;
+  const cy = sketch?.center?.[1] ?? 0;
+  if (!sketch) return shape;
+  switch (sketch.kind) {
+    case 'rect': {
+      const [w, h] = sketch.size;
+      shape.moveTo(cx - w / 2, cy - h / 2);
+      shape.lineTo(cx + w / 2, cy - h / 2);
+      shape.lineTo(cx + w / 2, cy + h / 2);
+      shape.lineTo(cx - w / 2, cy + h / 2);
+      shape.closePath();
+      break;
+    }
+    case 'rounded_rect': {
+      const [w, h] = sketch.size;
+      const r = Math.max(0.001, Math.min(sketch.radius, w / 2 - 1e-4, h / 2 - 1e-4));
+      const x0 = cx - w / 2, y0 = cy - h / 2, x1 = cx + w / 2, y1 = cy + h / 2;
+      shape.moveTo(x0 + r, y0);
+      shape.lineTo(x1 - r, y0);
+      shape.absarc(x1 - r, y0 + r, r, -Math.PI / 2, 0, false);
+      shape.lineTo(x1, y1 - r);
+      shape.absarc(x1 - r, y1 - r, r, 0, Math.PI / 2, false);
+      shape.lineTo(x0 + r, y1);
+      shape.absarc(x0 + r, y1 - r, r, Math.PI / 2, Math.PI, false);
+      shape.lineTo(x0, y0 + r);
+      shape.absarc(x0 + r, y0 + r, r, Math.PI, Math.PI * 1.5, false);
+      shape.closePath();
+      break;
+    }
+    case 'circle': {
+      shape.absarc(cx, cy, sketch.radius, 0, Math.PI * 2, false);
+      break;
+    }
+    case 'polygon': {
+      const pts = sketch.points ?? [];
+      if (pts.length >= 3) {
+        shape.moveTo(pts[0][0] + cx, pts[0][1] + cy);
+        for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0] + cx, pts[i][1] + cy);
+        shape.closePath();
+      }
+      break;
+    }
+    case 'path': {
+      const st = sketch.start ?? [0, 0];
+      shape.moveTo(st[0] + cx, st[1] + cy);
+      for (const s of sketch.segments ?? []) {
+        if (Array.isArray(s.to)) shape.lineTo(s.to[0] + cx, s.to[1] + cy);
+      }
+      if (sketch.closed !== false) shape.closePath();
+      break;
+    }
+    default:
+      break;
+  }
+  return shape;
+}
+
+function buildCadNodeFallback(cad, color, opt) {
+  const g = new THREE.Group();
+  if (!cad || typeof cad !== 'object') return g;
+  const E = opt.edges, k = opt.detail;
+
+  switch (cad.op) {
+    case 'box':
+      g.add(mesh(new THREE.BoxGeometry(...cad.size), color, E));
+      break;
+    case 'wedge':
+      g.add(mesh(wedgeGeometry(...cad.size), color, E));
+      break;
+    case 'cylinder':
+      g.add(mesh(new THREE.CylinderGeometry(cad.radius_top ?? cad.radius, cad.radius, cad.height, seg(20, k)), color, E));
+      break;
+    case 'capsule':
+      g.add(mesh(new THREE.CapsuleGeometry(cad.radius, Math.max(0.001, cad.height - 2 * cad.radius), seg(6, k, 3), seg(18, k)), color, false));
+      break;
+    case 'sphere':
+      g.add(mesh(new THREE.SphereGeometry(cad.radius, seg(20, k), seg(12, k, 4)), color, false));
+      break;
+    case 'hemisphere': {
+      const r = cad.radius;
+      g.add(mesh(new THREE.SphereGeometry(r, seg(20, k), seg(10, k, 4), 0, Math.PI * 2, 0, Math.PI / 2), color, false));
+      const base = mesh(new THREE.CircleGeometry(r, seg(20, k)), color, false);
+      base.rotation.x = Math.PI / 2;
+      g.add(base);
+      break;
+    }
+    case 'extrude': {
+      const shape = buildSketchShape2D(cad.sketch);
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: cad.depth, bevelEnabled: false, curveSegments: seg(10, k, 4) });
+      geo.translate(0, 0, -cad.depth / 2);
+      const plane = cad.plane ?? 'XZ';
+      if (plane === 'XZ') geo.rotateX(Math.PI / 2);
+      else if (plane === 'YZ') geo.rotateY(Math.PI / 2);
+      g.add(mesh(geo, color, E));
+      break;
+    }
+    case 'revolve': {
+      const pts = [];
+      const sk = cad.sketch;
+      if (sk?.kind === 'polygon' && Array.isArray(sk.points)) {
+        for (const p of sk.points) pts.push(new THREE.Vector2(Math.max(0, p[0]), p[1]));
+        if (sk.points.length) pts.push(new THREE.Vector2(Math.max(0, sk.points[0][0]), sk.points[0][1]));
+      } else if (sk?.kind === 'rect' || sk?.kind === 'rounded_rect') {
+        const [w, h] = sk.size;
+        const cx = sk.center?.[0] ?? w / 2, cy = sk.center?.[1] ?? 0;
+        const r0 = Math.max(0, cx - w / 2), r1 = Math.max(0.001, cx + w / 2);
+        pts.push(new THREE.Vector2(r0, cy - h / 2), new THREE.Vector2(r1, cy - h / 2), new THREE.Vector2(r1, cy + h / 2), new THREE.Vector2(r0, cy + h / 2), new THREE.Vector2(r0, cy - h / 2));
+      } else {
+        const r = sk?.radius ?? 0.2;
+        pts.push(new THREE.Vector2(0, -r), new THREE.Vector2(r, -r), new THREE.Vector2(r, r), new THREE.Vector2(0, r));
+      }
+      const angleRad = ((cad.angle ?? 360) * D2R);
+      const geo = new THREE.LatheGeometry(pts, seg(20, k), 0, angleRad);
+      if (cad.axis === 'X') geo.rotateZ(-Math.PI / 2);
+      else if (cad.axis === 'Z') geo.rotateX(Math.PI / 2);
+      g.add(mesh(geo, color, false));
+      break;
+    }
+    case 'loft': {
+      const secs = [...(cad.sections ?? [])].sort((a, b) => a.offset - b.offset);
+      const h = secs.length >= 2 ? Math.max(0.01, secs[secs.length - 1].offset - secs[0].offset) : 0.2;
+      const mid = secs.length >= 2 ? 0.5 * (secs[0].offset + secs[secs.length - 1].offset) : 0;
+      const sizeOf = (sk) => {
+        if (sk?.kind === 'circle') return sk.radius;
+        if (sk?.size) return 0.5 * Math.max(sk.size[0], sk.size[1]);
+        return 0.2;
+      };
+      const rBot = sizeOf(secs[0]?.sketch);
+      const rTop = sizeOf(secs[secs.length - 1]?.sketch);
+      const geo = new THREE.CylinderGeometry(rTop, rBot, h, seg(16, k));
+      const plane = cad.plane ?? 'XZ';
+      if (plane === 'XY') { geo.rotateX(Math.PI / 2); geo.translate(0, 0, mid); }
+      else if (plane === 'YZ') { geo.rotateZ(-Math.PI / 2); geo.translate(mid, 0, 0); }
+      else { geo.translate(0, mid, 0); }
+      g.add(mesh(geo, color, E));
+      break;
+    }
+    case 'boolean': {
+      if (cad.a) g.add(buildCadNodeFallback(cad.a, color, opt));
+      if (cad.mode === 'union') {
+        const bs = Array.isArray(cad.b) ? cad.b : [cad.b];
+        for (const b of bs) if (b) g.add(buildCadNodeFallback(b, color, opt));
+      }
+      break;
+    }
+    case 'shell':
+    case 'fillet':
+    case 'chamfer':
+    case 'transform': {
+      if (cad.target) g.add(buildCadNodeFallback(cad.target, color, opt));
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (Array.isArray(cad.pos)) g.position.set(cad.pos[0], cad.pos[1], cad.pos[2]);
+  if (Array.isArray(cad.rot)) g.rotation.set(cad.rot[0] * D2R, cad.rot[1] * D2R, cad.rot[2] * D2R, 'XYZ');
+  return g;
+}
+
+function buildTessellatedSolidMesh(solidMesh, fallbackColor, withEdges) {
+  const geo = new THREE.BufferGeometry();
+  const verts = solidMesh.vertices instanceof Float32Array ? solidMesh.vertices : new Float32Array(solidMesh.vertices);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  if (solidMesh.normals && solidMesh.normals.length === verts.length) {
+    const norms = solidMesh.normals instanceof Float32Array ? solidMesh.normals : new Float32Array(solidMesh.normals);
+    geo.setAttribute('normal', new THREE.BufferAttribute(norms, 3));
+  }
+  if (solidMesh.triangles && solidMesh.triangles.length >= 3) {
+    const idx = solidMesh.triangles instanceof Uint32Array ? solidMesh.triangles : new Uint32Array(solidMesh.triangles);
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  }
+  if (!geo.attributes.normal) geo.computeVertexNormals();
+  const color = solidMesh.color || fallbackColor || MATERIALS[solidMesh.material]?.color || '#8a8f96';
+  // Keep edge overlays fast & within client triangle budget
+  const triCount = (solidMesh.triangles?.length ?? verts.length / 3) / 3;
+  return mesh(geo, color, withEdges && triCount <= 1500);
+}
+
+function buildAdf1DesignObject(design, opt = {}) {
+  const state = opt.state === 'stowed' ? 'stowed' : 'deployed';
+  const paramRes = resolveAdf1Params(design);
+  const resolved = paramRes.ok && paramRes.resolved ? paramRes.resolved : design;
+  const linkMeshes = opt.linkMeshes ?? design.link_meshes ?? design._linkMeshes ?? null;
+  const poses = computeForwardKinematics(resolved, state);
+
+  const out = {
+    group: new THREE.Group(),
+    links: {},
+    wheels: [],
+    rotors: [],
+    scoops: [],
+    hoppers: [],
+    lights: [],
+    box: new THREE.Box3(),
+    parts: [],
+    nodes: [],
+  };
+  const o = { edges: opt.edges ?? (resolved.links?.length ?? 0) <= 32, detail: opt.detail ?? 0.85, seams: false };
+
+  const compsByLink = new Map();
+  for (const c of resolved.components ?? []) {
+    if (!compsByLink.has(c.link)) compsByLink.set(c.link, []);
+    compsByLink.get(c.link).push(c);
+  }
+
+  for (const link of resolved.links ?? []) {
+    const linkGroup = new THREE.Group();
+    linkGroup.name = link.id;
+    linkGroup.userData.link = link;
+
+    const pose = poses.get(link.id);
+    if (pose) {
+      linkGroup.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
+      linkGroup.quaternion.set(pose.quat[1], pose.quat[2], pose.quat[3], pose.quat[0]);
+    }
+
+    const prebuilt = linkMeshes?.[link.id];
+    if (Array.isArray(prebuilt) && prebuilt.length > 0) {
+      for (let i = 0; i < prebuilt.length; i++) {
+        const solidSpec = link.solids?.[i];
+        const fallbackColor = solidSpec?.color || MATERIALS[solidSpec?.material]?.color;
+        linkGroup.add(buildTessellatedSolidMesh(prebuilt[i], fallbackColor, o.edges));
+      }
+    } else {
+      for (const solid of link.solids ?? []) {
+        const color = solid.color || MATERIALS[solid.material]?.color || '#8a8f96';
+        linkGroup.add(buildCadNodeFallback(solid.cad, color, o));
+      }
+    }
+
+    // Lightweight visual cues for mounted components on this link
+    for (const comp of compsByLink.get(link.id) ?? []) {
+      const cPos = comp.pos ?? [0, 0, 0];
+      const cRot = comp.rot ?? [0, 0, 0];
+      if (
+        comp.type === 'battery' || comp.type === 'computer' || comp.type === 'starlink' ||
+        comp.type === 'solar_panel' || comp.type === 'tank' || comp.type === 'light' ||
+        comp.type === 'antenna' || comp.type === 'reactor' || comp.type === 'fabricator' ||
+        (comp.type in ISRU_APPARATUS)
+      ) {
+        const partOut = { wheels: [], rotors: [], scoops: [], hoppers: [], lights: out.lights, links: [] };
+        linkGroup.add(buildPart({ ...comp, pos: cPos, rot: cRot }, partOut, o));
+      } else if (comp.type === 'radiator') {
+        const s = comp.size ?? [1.0, 0.03, 0.8];
+        const rad = plate(s[0], s[1], s[2], PALETTE.paper, cPos[0], cPos[1], cPos[2], o.edges);
+        rad.rotation.set(cRot[0] * D2R, cRot[1] * D2R, cRot[2] * D2R, 'XYZ');
+        linkGroup.add(rad);
+      } else if (comp.type === 'lidar') {
+        const lid = mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.1, 12), PALETTE.ink, false);
+        lid.position.set(cPos[0], cPos[1], cPos[2]);
+        linkGroup.add(lid);
+      }
+    }
+
+    out.group.add(linkGroup);
+    out.links[link.id] = linkGroup;
+    out.nodes.push(linkGroup);
+  }
+
+  out.group.name = resolved.name || 'adf1_design';
+  out.box.setFromObject(out.group);
+  return out;
+}
+
 /**
  * opt.state: 'deployed' (default, as on Mars) or 'stowed' (as it ships).
  * opt.edges: draw the thin edge lines (default when the design is small).
  * opt.detail: 0..1, fewer segments on round parts (default 1, full).
  * opt.seams: gores and seam lines on big fabric shells (default off).
- * @returns {{ group: THREE.Group, wheels: Array, rotors: Array, scoops: Array, hoppers: Array, lights: Array, box: THREE.Box3, parts: Array, nodes: Array }}
- * wheels[i]: { pivot (rotate .y to steer), spin (rotate .z to roll), part }
- * rotors[i]: { pivot, spin (rotate .y), part }
- * parts[i] is the expanded part drawn by nodes[i] (a direct child of group).
- * The same design gives the same part order in both states.
+ * opt.linkMeshes: optional pre-tessellated B-Rep link meshes map for `adf/1` designs.
+ * @returns {{ group: THREE.Group, wheels: Array, rotors: Array, scoops: Array, hoppers: Array, lights: Array, links: Array | Record<string, THREE.Object3D>, box: THREE.Box3, parts: Array, nodes: Array }}
  */
 export function buildDesignObject(design, opt = {}) {
+  if (isAdf1(design)) {
+    return buildAdf1DesignObject(design, opt);
+  }
   const state = opt.state === 'stowed' ? 'stowed' : 'deployed';
   const parts = expandParts(design, state);
   if (state === 'stowed') {

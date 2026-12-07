@@ -8,7 +8,7 @@ import { biteBounds, CELL_M, createGround, encodeTile } from '../shared/ground.j
 import { addOre, isMineralKey, MINERAL_KEYS, MINERALS, oreFromSoil, sanitizeOre, stockMass_kg, subtractOre, takeOreShare } from '../shared/resources.js';
 import { createSiteMineralMap } from '../shared/terrain/minerals.js';
 import { lattice, LATTICE_M, terrainProvider } from '../shared/sim/terrain.js';
-import { createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
+import { CHUNK_SIZE, createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, isSolidVoxel, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
 import { Heap } from '../shared/sim/heap.js';
 import { driveRates, EPS, hopperSpace, machineModel, massOf, soilDensity, volumeOf } from '../shared/sim/model.js';
 import { point, PROGRAM_LIMITS, thingId, validAction } from '../shared/sim/program.js';
@@ -219,7 +219,7 @@ function oldPowerModel(design) {
 const bitesThrough = (thing, t) => (thing.plan ?? []).filter((s) => s.bite && s.t1 <= t)
   .map((s) => ({ ...s.bite, time: s.t1, thing_id: thing.id }));
 // Charge receipts and losses are on the input side of the battery.
-const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'idle', 'discharge']);
+const BATTERY_DRAW = new Set(['drive', 'dig', 'dump', 'grade', 'sinter', 'transfer', 'actuate', 'heat', 'idle', 'discharge']);
 const batteryDraw = (rows) => rows.reduce((sum, { kind, mJ }) => sum + (BATTERY_DRAW.has(kind) ? mJ : 0), 0);
 const costShare = (mJ, moved, held) => moved <= 0 ? 0 : held - moved <= EPS ? mJ : Math.floor(mJ * (moved / held));
 function apportionPending(total, weights) {
@@ -266,6 +266,27 @@ const wireOf = (thing) => {
   return wire;
 };
 
+// A flight's trajectory samples are kept in the stored row (a restart resumes the
+// flight from them) but are too heavy for every event and snapshot row.
+function lightFlight(flight) {
+  if (!flight || typeof flight !== 'object' || Array.isArray(flight) || !('samples' in flight)) return flight;
+  const { samples: _samples, ...rest } = flight;
+  return rest;
+}
+function viewState(state) {
+  const payload = state?.v3_payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return state;
+  const fs = payload.flight_state;
+  const hasFlight = (f) => f && typeof f === 'object' && !Array.isArray(f) && 'samples' in f;
+  const nested = fs && typeof fs === 'object' && !Array.isArray(fs) && hasFlight(fs.active_flight);
+  if (!nested && !hasFlight(payload.active_flight)) return state;
+  return { ...state, v3_payload: {
+    ...payload,
+    ...(hasFlight(payload.active_flight) && { active_flight: lightFlight(payload.active_flight) }),
+    ...(nested && { flight_state: { ...fs, active_flight: lightFlight(fs.active_flight) } }),
+  } };
+}
+
 // A thing as everyone sees it. `time` is when the row is true: the event's time
 // in the stream, the present in a read.
 function view(thing, time, live = false) {
@@ -287,7 +308,7 @@ function view(thing, time, live = false) {
     ...(thing.refining && { refining: { recipe: thing.refining.recipe, apparatus: thing.refining.apparatus,
       batches: thing.refining.batches, started: thing.refining.started,
       total_mJ: thing.refining.total_mJ, used_mJ: refineAt(thing, time).used_mJ } }),
-    state: thing.state, plan: wireOf(thing), plan_seq: thing.plan_seq ?? null, reservation: thing.lease ?? null,
+    state: viewState(thing.state), plan: wireOf(thing), plan_seq: thing.plan_seq ?? null, reservation: thing.lease ?? null,
     ...(live && { current: publicSegment(current), next: publicSegment(plan[i + 1] ?? null) }),
     ...(thing.gap && { gap: thing.gap }),
     ...(thing.outcome && { outcome: thing.outcome }),
@@ -333,6 +354,8 @@ function disabledWorld() {
 export async function makeWorld(store, providers, {
   now: clock = () => new Date().getTime(), auto = true, onTurn, onStep, seeds = null, meter = null, owed = () => 0,
   timers, socket = () => null, lessor = () => null, delivery = () => null, energyDelivery = () => null, ownerChanged = () => {},
+  // Whether a thing is promised on the market or as a gift; by default the store's market says.
+  promised = (id, time) => Boolean(store.econ?.market?.promised?.('thing', id, time)),
   landingAt: reservedLanding = null,
   mode = worldMode(), enabled = mode !== 'off',
   devPlacement = process.env.ADF_DEV_PLACE === '1' && mode === 'open',
@@ -1864,6 +1887,10 @@ export async function makeWorld(store, providers, {
     const planTags = {};
     const canonical = (item) => {
       keepIdle(site, item);
+      // Nothing but the v3 seam sets the v3 payload, and it never removes it: a
+      // state rebuilt from a legacy plan keeps the payload the row had.
+      const held = site.things.get(item.id)?.state?.v3_payload;
+      if (held !== undefined && item.state && item.state.v3_payload === undefined) item.state = { ...item.state, v3_payload: held };
       if (!item.plan?.length) return item;
       // Keep exactly what a reader of the packed plan will rebuild; store commercial
       // tags only in internal_json so public events and snapshots never expose them.
@@ -2322,7 +2349,10 @@ export async function makeWorld(store, providers, {
   // and the energy that moved.
   function finishPart(site, original, time) {
     const bin = site.feeds.has(original.id) ? binAt(site, original, time) : null;
-    const end = bin?.state ?? checkpointAt(original, time);
+    const reached = bin?.state ?? checkpointAt(original, time);
+    // Legacy plans only carry the legacy keys: keep the v3 payload through them.
+    const end = original.state?.v3_payload !== undefined && reached.v3_payload === undefined
+      ? { ...reached, v3_payload: original.state.v3_payload } : reached;
     const bites = bitesThrough(original, time);
     const power = last(original.plan)?.power;
     const elapsed = (s) => Math.max(0, Math.min(1, (time - s.t0) / (s.t1 - s.t0)));
@@ -3302,6 +3332,8 @@ export async function makeWorld(store, providers, {
     }
     // What a command or program_set replaced is the owner's business, as the program is.
     if (thing.replaced && owner?.id === thing.owner.id) data.replaced = thing.replaced;
+    // Airborne: the market and gifts refuse it, so a deal cannot strand it mid-flight.
+    if (thing.inFlight) data.inFlight = true;
     return { time, thing: data, state, ...(owner?.id === thing.owner.id && { program: thing.program ?? null }) };
   }
 
@@ -3313,7 +3345,14 @@ export async function makeWorld(store, providers, {
     if (due - done > SYNC_BITES) refuse(503, 'overloaded');
   }
 
-  function writable(time, thing, program, site = thing?.site) {
+  function writable(time, thing, program, site = thing?.site, options) {
+    // writable(t, thing, program, { allowInFlight }) is accepted too.
+    if (site && typeof site === 'object') {
+      options = site;
+      site = thing?.site;
+    }
+    // An airborne flyer belongs to its flight until relocateMachine lands it.
+    if (thing?.inFlight && !options?.allowInFlight) refuse(409, 'in_flight');
     if (!Number.isSafeInteger(time) || time > now()) refuse(400, 'bad_input');
     if (turn && site) (turn.marketSites ??= new Set()).add(site);
     if (turn?.firing === time) return;
@@ -3385,6 +3424,7 @@ export async function makeWorld(store, providers, {
     if (original.owner.id !== owner.id) refuse(403, 'not_owner');
     if (original.designHold) refuse(409, 'invalid_design');
     if (original.booksHold) refuse(409, 'books_error');
+    if (original.inFlight) refuse(409, 'in_flight');
     writable(t, !deploy && original, program);
     const spec = model(original.design_id), cutoff = Math.min(t, cutoffOf(original));
     const state = checkpointAt(original, cutoff), step = program?.[0];
@@ -3510,6 +3550,7 @@ export async function makeWorld(store, providers, {
     if (original.kind !== 'machine' || original.deployed === false) refuse(409, 'not_a_machine');
     if (original.designHold) refuse(409, 'invalid_design');
     if (original.booksHold) refuse(409, 'books_error');
+    if (original.inFlight) refuse(409, 'in_flight');
     const pos = body?.pos, heading = body?.heading, energy_J = body?.energy_J, rawPath = body?.path;
     if (!Array.isArray(pos) || pos.length !== 2 || !pos.every(Number.isFinite)) {
       throw refusal(400, 'bad_input', { field: 'pos', reason: 'expected [x, z] in metres' });
@@ -3660,6 +3701,8 @@ export async function makeWorld(store, providers, {
   function setOwner(id, owner, time = now()) {
     const before = lookup(id), site = siteFor(before.site);
     writable(time, null, null, site.id);
+    // A flyer changes hands once it has landed, at the site it landed on.
+    if (before.inFlight) refuse(409, 'in_flight');
     if (reservedOwner(before.owner)) refuse(403, 'reserved_owner');
     owner = playerOwner(owner);
     if (owner.id === before.owner.id) return record(before, time, owner);
@@ -4571,6 +4614,178 @@ export async function makeWorld(store, providers, {
     });
   }
 
+  // ---- The v3 seam (world.v3) ------------------------------------------------
+  // Bubbles (MuJoCo), thermal and flights write through these. Every write is
+  // checked as a command would be, and lands in one transaction or not at all.
+  const isMap = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const v3Point = (pos) => Array.isArray(pos) && pos.length >= 2 && Number.isFinite(pos[0]) && Number.isFinite(pos[1]);
+  const v3Heading = (heading, fallback) => Number.isFinite(heading)
+    ? Math.round((((heading % 360) + 540) % 360 - 180) * 100) / 100 || 0 : fallback;
+  // A missing or null payload leaves the stored one as it is: only an object changes it.
+  const v3Payload = (prev, payload) => payload === undefined || payload === null ? prev
+    : isMap(payload) ? { ...(isMap(prev) ? prev : {}), ...payload } : payload;
+  // Rented out (the lessor still has a claim) or promised on the market or as a gift.
+  function isEncumbered(thingId, time = now()) {
+    const thing = lookup(thingId);
+    if (siteFor(thing.site).lessor(thing.id)) return { encumbered: true, reason: 'rented' };
+    if (promised(thing.id, time)) return { encumbered: true, reason: 'promised' };
+    return { encumbered: false, reason: null };
+  }
+
+  // A draw, checked before anything is written. Its time is clamped to now and
+  // never runs back before what the thing has already settled.
+  function v3Draw(input, currentNow) {
+    const { thingId, kind = 'actuate', mJ = 0, ms = 0, tStartMs, tEndMs, pos, heading, payload, allowInFlightBeforeMs } = input ?? {};
+    if (kind !== 'actuate' && kind !== 'heat') badInput('kind', 'expected actuate or heat');
+    if (!Number.isSafeInteger(mJ) || mJ < 0) badInput('mJ', 'expected non-negative integer millijoules');
+    if (!Number.isSafeInteger(ms) || ms < 0) badInput('ms', 'expected non-negative integer milliseconds');
+    const original = lookup(thingId);
+    const hasPos = v3Point(pos);
+    // Only a machine's battery pays for work or heat: a bank placement's energy is the power roster's.
+    if (original.kind !== 'machine' && (mJ > 0 || hasPos)) refuse(409, 'not_machine');
+    if (original.booksHold || original.designHold) refuse(409, 'held');
+    const asked = Number.isSafeInteger(tEndMs) ? Math.min(tEndMs, currentNow) : currentNow;
+    const t = Math.max(asked, Math.min(original.powerTime ?? -Infinity, currentNow));
+    const t0 = Number.isSafeInteger(tStartMs) && tStartMs <= t ? tStartMs : t;
+    // A flyer's last bubble checkpoint may end at or before its launch.
+    const allowInFlight = Number.isSafeInteger(allowInFlightBeforeMs) && t <= allowInFlightBeforeMs;
+    writable(t, original, null, { allowInFlight });
+    return { thingId: original.id, kind, mJ, ms, t, t0, pos: hasPos ? [roundMm(pos[0]), roundMm(pos[1])] : null,
+      heading, payload, siteId: original.site };
+  }
+
+  // Voxel edits, all checked before any chunk changes: shape, size, height band
+  // and the actor's right to work the whole footprint.
+  function v3Voxels(voxelEdits, actorOf) {
+    if (voxelEdits == null) return [];
+    if (!Array.isArray(voxelEdits)) badInput('voxelEdits', 'expected a list of { op, spec }');
+    const out = [];
+    for (const [i, edit] of voxelEdits.entries()) {
+      if (!isMap(edit) || (edit.op !== 'dig' && edit.op !== 'place')) badInput(`voxelEdits[${i}].op`, 'expected dig or place');
+      const actor = actorOf(edit);
+      if (actor.kind !== 'machine') refuse(409, 'not_machine');
+      if (actor.booksHold || actor.designHold) refuse(409, 'held');
+      if (actor.inFlight) refuse(409, 'in_flight');
+      const site = siteFor(actor.site);
+      const { spec, box } = voxelSpec(edit.spec, edit.op);
+      const estLimit = spec.shape === 'box' || spec.shape === 'voxels' ? VOXEL_LIMITS.voxels : VOXEL_LIMITS.voxels * 2;
+      const estVoxels = estimateShapeVoxels(spec);
+      if (estVoxels > estLimit) {
+        badInput(`voxelEdits[${i}].spec`, `shape spans ~${estVoxels} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
+      }
+      const surfaceY = site.voxels.virginHeightAt((box[0] + box[3]) * 0.5, (box[2] + box[5]) * 0.5);
+      if (box[1] < surfaceY - VOXEL_LIMITS.min_below_m || box[4] > surfaceY + VOXEL_LIMITS.max_above_m) {
+        badInput(`voxelEdits[${i}].spec`, `vertical bounds must stay within ${VOXEL_LIMITS.min_below_m} m below to ${VOXEL_LIMITS.max_above_m} m above the surface`);
+      }
+      const rect = [box[0], box[2], box[3], box[5]], owner = actor.owner.id;
+      if (!site.land.mayWork(owner, rect) || owner !== founder && site.land.closedIn(owner, rect).length) refuse(403, 'forbidden');
+      out.push({ site, op: edit.op, spec, rect });
+    }
+    return out;
+  }
+
+  // Inside a transaction: snapshot every chunk the edits can reach (undone on
+  // rollback), apply them, then save and publish the changed chunks per site as
+  // editVoxels does.
+  function v3ApplyVoxels(prepared, time) {
+    if (!prepared.length) return [];
+    for (const { site, rect } of prepared) guardVoxels(site, rect);
+    const bySite = new Map();
+    for (const { site, op, spec } of prepared) {
+      const result = op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
+      const count = op === 'dig' ? result.removedCount : result.placedCount;
+      if (count > VOXEL_LIMITS.voxels) badInput('voxelEdits', `changes ${count} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
+      if (result.touchedChunks.length > VOXEL_LIMITS.max_chunks_edit) {
+        badInput('voxelEdits', `touches ${result.touchedChunks.length} chunks; at most ${VOXEL_LIMITS.max_chunks_edit} a call`, { max: VOXEL_LIMITS.max_chunks_edit });
+      }
+      let entry = bySite.get(site);
+      if (!entry) bySite.set(site, entry = { keys: new Set(), box: null });
+      for (const key of result.touchedChunks) entry.keys.add(key);
+      if (result.bounds) entry.box = join(entry.box, [result.bounds[0], result.bounds[2], result.bounds[3], result.bounds[5]]);
+    }
+    const applied = [];
+    for (const [site, { keys, box }] of bySite) {
+      if (!devPlacement && site.voxels.stats().chunks > VOXEL_LIMITS.max_site_chunks) refuse(429, 'rate_limit');
+      if (!keys.size) continue;
+      const { rows: voxelRowsOut, deltas } = voxelRows(site, [...keys], db.peekSeq());
+      publish(site, time, { v: 2, things: [], ...(box && { box }), voxels: deltas }, '__voxels__');
+      db.writeVoxels(site.id, voxelRowsOut);
+      applied.push(...deltas.map((delta) => ({ site: site.id, ...delta })));
+    }
+    return applied;
+  }
+
+  // Inside a transaction: close the thing's plan at the draw's time, take the
+  // energy from its battery, meter it, and write the new pose and payload.
+  function v3Settle(draw) {
+    const original = lookup(draw.thingId), site = siteFor(original.site);
+    if (original.site !== draw.siteId) refuse(409, 'wrong_site');
+    const { kind, mJ, ms, t, t0, pos, heading, payload } = draw;
+    const cutoff = Math.min(t, cutoffOf(original));
+    settleNow(site, original, cutoff);
+    const settled = finish(site, original, cutoff);
+    const end = settled.thing.state;
+    const held_mJ = millijoules(end.battery_Wh ?? 0);
+    const spent_mJ = Math.min(held_mJ, mJ);
+    const battery_mJ = Math.max(0, held_mJ - spent_mJ);
+    const nextPos = pos ?? end.pos;
+    if (pos) {
+      const r = radiusOf(original, model(original.design_id));
+      if (!site.land.mayEnter(original.owner.id, nextPos[0], nextPos[1], r) || blockedRoute(site, original, r, nextPos, nextPos, false)) {
+        refuse(409, 'blocked');
+      }
+    }
+    const nextState = {
+      ...end,
+      pos: nextPos,
+      heading: v3Heading(heading, end.heading),
+      battery_Wh: battery_mJ / MJ_PER_WH,
+      ...(payload !== undefined && { v3_payload: v3Payload(end.v3_payload, payload) }),
+    };
+    const updated = {
+      ...settled.thing,
+      // finish() leaves a thing due to plan again: only one with a program has anything to plan.
+      ...(!settled.thing.program && { due: null, wait: null }),
+      state: nextState,
+      // Work goes into the load the machine carries; survival heat does not.
+      ...(original.kind === 'machine' && { pending_mJ: (settled.thing.pending_mJ ?? 0) + (kind === 'actuate' ? spent_mJ : 0) }),
+    };
+    const rows = [...settled.meterRows];
+    if ((spent_mJ > 0 || ms > 0) && t >= site.meterStart) {
+      const from = Math.max(t0, site.meterStart);
+      const spans = t > from ? [...solSpans(site, from, t)] : [];
+      if (spans.length > 1) {
+        const totalDur = spans.reduce((sum, [a, b]) => sum + (b - a), 0) || 1;
+        let rem_mJ = spent_mJ, rem_ms = ms;
+        spans.forEach(([a, b, { sol }], idx) => {
+          const lastSpan = idx === spans.length - 1;
+          const part_mJ = lastSpan ? rem_mJ : Math.floor(spent_mJ * ((b - a) / totalDur));
+          const part_ms = lastSpan ? rem_ms : Math.floor(ms * ((b - a) / totalDur));
+          rem_mJ -= part_mJ;
+          rem_ms -= part_ms;
+          if (part_mJ || part_ms) rows.push({ site: site.id, owner_id: original.owner.id, thing_id: original.id, sol, kind, mJ: part_mJ, ms: part_ms });
+        });
+      } else {
+        rows.push({ site: site.id, owner_id: original.owner.id, thing_id: original.id, sol: marsTime(t).sol, kind, mJ: spent_mJ, ms });
+      }
+    }
+    write(site, t, updated, {
+      ...settled,
+      meterRows: rows,
+      energy: { ...settled.energy, owner_id: original.owner.id, thing_id: original.id, spent_J: (settled.energy?.spent_J ?? 0) + spent_mJ / 1000 },
+      cut: cutoff,
+    });
+    return { thingId: original.id, thing: updated, spent_mJ, battery_mJ };
+  }
+
+  // A thing whose plan has ended can be patched once the plan is closed; one
+  // still working (a plan, a link, a build or a refine) is busy.
+  function v3Idle(thing, t) {
+    if (thing.inFlight) refuse(409, 'in_flight');
+    if (thing.booksHold || thing.designHold) refuse(409, 'held');
+    if (thing.refining || thing.fabrication || thing.link || (thing.plan ?? []).some((s) => s.t1 > t)) refuse(409, 'busy');
+  }
+
   schedule();
   return {
     enabled: true, mode, epoch, rateScale, land, limits: { budget, land: landConfig }, founder: { id: founder, name: 'FOUNDER' },
@@ -4617,6 +4832,11 @@ export async function makeWorld(store, providers, {
           chargeReading(quoting.leg, time).discharged) / 1000);
       }
       return energy;
+    },
+    /** Where a thing was made and the energy it came with there, or null for a thing the world no longer has. */
+    thingBirth(id) {
+      const thing = things.get(id);
+      return thing ? { site: thing.born_site ?? thing.site, mJ: thing.born_mJ ?? 0 } : null;
     },
     /** Every thing's battery at a site at `time`, settled as a read would show it: Map(id -> mJ). */
     batteryLevels(id, time = now()) {
@@ -4717,6 +4937,313 @@ export async function makeWorld(store, providers, {
         design_id: input.design_id, name: design.name, pos, battery_Wh: spec.battery_Wh, time });
       add([thing], time);
       return { ...record(thing, time, owner), ...(granted && { parcel: granted.parcel }) };
+    },
+    // Narrow lead-owned V3 seam (M5) so Orch 2 (MuJoCo bubbles), Orch 3 (thermal),
+    // and Orch 4 (methalox flights) never need to edit server/world.js directly.
+    v3: {
+      siteIds: () => [...sites.keys()],
+      /** Whether a deal holds the thing where it is: `{ encumbered, reason: 'rented' | 'promised' | null }`. */
+      isEncumbered: (thingId) => isEncumbered(thingId),
+      siteThings(siteId, time = now()) {
+        const site = siteFor(siteId);
+        const out = [];
+        for (const thing of site.things.values()) {
+          const rec = record(thing, time);
+          out.push({
+            thing,
+            state: rec.state,
+            spec: model(thing.design_id),
+            siteId: site.id,
+            battery_mJ: millijoules(rec.state.battery_Wh ?? 0),
+          });
+        }
+        return out;
+      },
+      getMachineSnapshot(thingId, time = now()) {
+        const thing = lookup(thingId);
+        const rec = record(thing, time);
+        return {
+          thing,
+          state: rec.state,
+          spec: model(thing.design_id),
+          siteId: thing.site,
+          battery_mJ: millijoules(rec.state.battery_Wh ?? 0),
+        };
+      },
+      /**
+       * Atomically settle a V3 machine energy draw (`kind: 'actuate' | 'heat'`), optional
+       * pose/payload update, and optional bubble-level `voxelEdits[]` in one transaction (H3).
+       * Clamps the draw to `min(held_mJ, mJ)` and its time to `now()`, merges `v3_payload`,
+       * and checks it as a command: machines only, not held, not in flight (unless the draw
+       * ends by `allowInFlightBeforeMs`), land and blockers for a pose, work rights over each
+       * edit's whole footprint. Voxel edits are published as a `voxels` event.
+       */
+      settleMachineDraw({ voxelEdits, ...input } = {}) {
+        const draw = v3Draw(input, now());
+        const prepared = v3Voxels(voxelEdits, () => lookup(draw.thingId));
+        const changed = transact(() => {
+          const voxels = v3ApplyVoxels(prepared, draw.t);
+          const settled = v3Settle(draw);
+          return { thing: settled.thing, spent_mJ: settled.spent_mJ, battery_mJ: settled.battery_mJ, voxels };
+        });
+        schedule();
+        return changed;
+      },
+      /**
+       * Settle a whole bubble checkpoint: every machine's draw (`entries`, each as
+       * settleMachineDraw takes it) and every voxel edit (`[{ op, spec, actorId }]`, worked
+       * under the actor's land rights; the first entry's machine when no actor is named) in
+       * ONE transaction. Any refusal rolls back every machine and every chunk.
+       */
+      settleBubbleCheckpoint({ entries = [], voxelEdits = [] } = {}) {
+        if (!Array.isArray(entries)) badInput('entries', 'expected a list of machine draws');
+        const currentNow = now(), seen = new Set();
+        const draws = entries.map((entry) => {
+          const draw = v3Draw(entry, currentNow);
+          if (seen.has(draw.thingId)) badInput('entries', 'a machine may appear once per checkpoint');
+          seen.add(draw.thingId);
+          return draw;
+        });
+        const fallbackActor = draws[0]?.thingId;
+        const prepared = v3Voxels(voxelEdits, (edit) => {
+          const id = edit.actorId ?? fallbackActor;
+          if (id === undefined) badInput('voxelEdits', 'expected an actorId');
+          return lookup(id);
+        });
+        const voxelTime = draws.reduce((t, draw) => Math.max(t, draw.t), -Infinity);
+        const committed = transact(() => {
+          // The ground first: a machine refused after it puts every chunk back too.
+          const voxels = v3ApplyVoxels(prepared, Number.isFinite(voxelTime) ? voxelTime : currentNow);
+          const results = draws.map((draw) => v3Settle(draw));
+          return { results, voxels };
+        });
+        schedule();
+        return committed;
+      },
+      /**
+       * The site's ground around (cx, cz) as a bubble should collide with it: a `grid` x `grid`
+       * lattice of surface heights (edits and digs included) over +-`halfExtentM`, row by row
+       * (z outer, x inner); `voxel_boxes`, the solid voxels placed above the natural ground
+       * there (a 1 m lattice can step over a 0.5 m block), as `{ pos, size }` in ADF Y-up
+       * metres (centre and full edge lengths, as physics-worker/mjcf_builder.py reads them),
+       * runs along +X merged, nearest first, at most 128; and `edited_chunks`, where edits are.
+       */
+      getTerrainPatch(siteId, cx, cz, halfExtentM = 16, grid = 33) {
+        const site = siteFor(siteId);
+        if (!Number.isFinite(cx) || !Number.isFinite(cz)) badInput('pos', 'expected finite metres');
+        const half = Math.min(256, Math.max(0.5, Number.isFinite(halfExtentM) ? halfExtentM : 16));
+        const n = Math.min(129, Math.max(2, Number.isSafeInteger(grid) ? grid : 33));
+        const step = (2 * half) / (n - 1);
+        const surface = typeof site.voxels?.columnSurfaceY === 'function'
+          ? (x, z) => site.voxels.columnSurfaceY(x, z)
+          : typeof site.ground?.heightAt === 'function' ? (x, z) => site.ground.heightAt(x, z) : (x, z) => site.provider.heightAt(x, z);
+        const heights = new Array(n * n);
+        for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+          const h = surface(cx - half + i * step, cz - half + j * step);
+          heights[j * n + i] = Number.isFinite(h) ? Math.round(h * 1000) / 1000 : 0;
+        }
+        const chunkM = CHUNK_SIZE * VOXEL_M;
+        const edited = site.voxels?.chunksInBox(cx - half, cz - half, cx + half, cz + half) ?? [];
+        const edited_chunks = edited.map((c) => ({
+          cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev ?? 0,
+          min: [c.cx * chunkM, c.cy * chunkM, c.cz * chunkM], max: [(c.cx + 1) * chunkM, (c.cy + 1) * chunkM, (c.cz + 1) * chunkM],
+        }));
+        const runs = [];
+        // A placed voxel is a solid override where the natural ground is air; dug cells and
+        // changed materials below the surface are already in the heights.
+        const placed = (vx, vy, vz, id) => isSolidVoxel(id) && !isSolidVoxel(site.voxels.virginVoxel(vx, vy, vz));
+        const inside = (lo, hi, c) => hi > c - half && lo < c + half;
+        for (const chunk of edited) {
+          if (!chunk.data) continue;
+          const bx = chunk.cx * CHUNK_SIZE, by = chunk.cy * CHUNK_SIZE, bz = chunk.cz * CHUNK_SIZE;
+          for (let ly = 0; ly < CHUNK_SIZE; ly++) for (let lz = 0; lz < CHUNK_SIZE; lz++) {
+            const vz = bz + lz;
+            if (!inside(vz * VOXEL_M, (vz + 1) * VOXEL_M, cz)) continue;
+            let start = -1;
+            for (let lx = 0; lx <= CHUNK_SIZE; lx++) {
+              const vx = bx + lx;
+              const solid = lx < CHUNK_SIZE && inside(vx * VOXEL_M, (vx + 1) * VOXEL_M, cx)
+                && placed(vx, by + ly, vz, chunk.data[(ly << 8) | (lz << 4) | lx]);
+              if (solid && start < 0) start = vx;
+              if (!solid && start >= 0) {
+                const x0 = start * VOXEL_M, x1 = vx * VOXEL_M, y0 = (by + ly) * VOXEL_M, z0 = vz * VOXEL_M;
+                const pos = [(x0 + x1) / 2, y0 + VOXEL_M / 2, z0 + VOXEL_M / 2];
+                runs.push({ pos, size: [x1 - x0, VOXEL_M, VOXEL_M], d: Math.hypot(pos[0] - cx, pos[2] - cz) });
+                start = -1;
+              }
+            }
+          }
+        }
+        const voxel_boxes = runs.sort((a, b) => a.d - b.d || a.pos[1] - b.pos[1] || a.pos[2] - b.pos[2] || a.pos[0] - b.pos[0])
+          .slice(0, 128).map(({ pos, size }) => ({ pos, size }));
+        return { site: site.id, origin: [cx, cz], half_extent_m: half, grid: n, step_m: step, heights, voxel_boxes, edited_chunks };
+      },
+      /**
+       * Validate whether `ownerId` may land a flyer at `pos` on `siteId` without colliding
+       * with forbidden land or static blockers (M9).
+       */
+      checkLandingSpot(siteId, ownerId, pos, thingId = null) {
+        const site = siteFor(siteId);
+        if (!Array.isArray(pos) || pos.length < 2 || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) {
+          return { ok: false, reason: 'bad_pos' };
+        }
+        let r = 0;
+        let orig = null;
+        if (thingId) {
+          try {
+            orig = lookup(thingId);
+            r = radiusOf(orig, model(orig.design_id));
+          } catch { orig = null; }
+        }
+        if (ownerId && !site.land.mayEnter(ownerId, pos[0], pos[1], r)) {
+          return { ok: false, reason: 'land_forbidden' };
+        }
+        if (orig && blockedRoute(site, orig, r, pos, pos, false)) {
+          return { ok: false, reason: 'blocked' };
+        }
+        return { ok: true, reason: null };
+      },
+      /**
+       * Atomically commit stock/ore/stock_mJ/v3_payload updates across one or two co-located
+       * things in a SINGLE transaction (M9). Both must be writable, on the ground, not held and
+       * not busy; a plan that has already ended is closed first so the next plan starts from
+       * the patched state.
+       */
+      transferStock({ fromId, toId = null, fromPatch = null, toPatch = null }) {
+        const t = now();
+        if (toId && toId === fromId) refuse(400, 'same_thing');
+        const fromOrig = lookup(fromId);
+        const site = siteFor(fromOrig.site);
+        const toOrig = toId ? lookup(toId) : null;
+        if (toOrig && toOrig.site !== fromOrig.site) refuse(409, 'wrong_site');
+        for (const orig of [fromOrig, toOrig]) {
+          if (!orig) continue;
+          if (orig.inFlight) refuse(409, 'in_flight');
+          writable(t, orig, null);
+          v3Idle(orig, t);
+        }
+        const applyPatch = (orig, patch) => {
+          if (!patch) return orig;
+          const nextState = { ...orig.state };
+          if ('stock' in patch) {
+            if (patch.stock && Object.keys(patch.stock).length > 0) nextState.stock = patch.stock;
+            else delete nextState.stock;
+          }
+          if ('ore' in patch) {
+            if (patch.ore && Object.keys(patch.ore).length > 0) nextState.ore = patch.ore;
+            else delete nextState.ore;
+          }
+          if ('v3_payload' in patch) nextState.v3_payload = v3Payload(orig.state?.v3_payload, patch.v3_payload);
+          const nextThing = { ...orig, state: nextState };
+          if ('stock_mJ' in patch) {
+            if (patch.stock_mJ && Object.keys(patch.stock_mJ).length > 0) nextThing.stock_mJ = patch.stock_mJ;
+            else delete nextThing.stock_mJ;
+          }
+          return nextThing;
+        };
+        for (const orig of [fromOrig, toOrig]) if (orig?.plan?.length) settleNow(site, orig, Math.min(t, cutoffOf(orig)));
+        const committed = transact(() => {
+          // A finished plan is closed at its end before the patch, so starting the next
+          // plan cannot put the old state back over it.
+          const close = (orig) => {
+            if (!orig?.plan?.length) return { thing: orig, settled: null };
+            const cut = Math.min(t, cutoffOf(orig));
+            const settled = finish(site, orig, cut);
+            return { thing: { ...settled.thing, ...(!settled.thing.program && { due: null, wait: null }) }, settled: { ...settled, cut } };
+          };
+          const from = close(fromOrig), to = close(toOrig);
+          const nextFrom = applyPatch(from.thing, fromPatch);
+          const nextTo = to.thing ? applyPatch(to.thing, toPatch) : null;
+          if (!from.settled && !to.settled) {
+            write(site, t, nextFrom, { others: nextTo ? [nextTo] : [], cut: t });
+          } else {
+            write(site, t, nextFrom, from.settled ?? { cut: t });
+            if (nextTo) write(site, t, nextTo, to.settled ?? { cut: t });
+          }
+          return { from: nextFrom, to: nextTo };
+        });
+        schedule();
+        return committed;
+      },
+      /**
+       * Atomically relocate a machine within a site or across sites (e.g. Jezero <-> Korolev)
+       * for Orch 4 methalox flights (M5, M6). May land an airborne flyer. Across sites the plan
+       * is closed and metered at the old site, the row moves in place (its saved program kept),
+       * and the battery it carries leaves the old site's books (`relocate_out`) and enters the
+       * new site's (`relocate_in`) in the same transaction.
+       */
+      relocateMachine({ thingId, toSite, pos, heading, inFlight, payload }) {
+        const original = lookup(thingId);
+        const fromSite = siteFor(original.site);
+        const targetSite = toSite ? siteFor(toSite) : fromSite;
+        const cross = targetSite.id !== fromSite.id;
+        const t = now();
+        writable(t, original, null, { allowInFlight: true });
+        if (cross) {
+          if (original.kind !== 'machine') refuse(409, 'not_machine');
+          if (original.booksHold || original.designHold) refuse(409, 'held');
+          if (original.fabrication || original.refining || original.link && original.link.until > t) refuse(409, 'busy');
+          // A rented or promised machine stays where its deal can reach it. A flyer already in the
+          // air was checked when it took off: it must always be able to land.
+          if (!original.inFlight) {
+            const encumbered = isEncumbered(original.id, t);
+            if (encumbered.encumbered) refuse(409, encumbered.reason);
+          }
+        }
+        const cutoff = Math.min(t, cutoffOf(original));
+        settleNow(fromSite, original, cutoff);
+        const moved = transact(() => {
+          const settled = finish(fromSite, original, cutoff);
+          const end = settled.thing.state;
+          const nextState = {
+            ...end,
+            pos: v3Point(pos) ? [roundMm(pos[0]), roundMm(pos[1])] : end.pos,
+            heading: v3Heading(heading, end.heading),
+            ...(payload !== undefined && { v3_payload: v3Payload(end.v3_payload, payload) }),
+          };
+          const flag = inFlight !== undefined && { inFlight: Boolean(inFlight) };
+          if (!cross) {
+            const nextThing = { ...settled.thing, due: null, wait: null, ...flag, state: nextState };
+            write(fromSite, t, nextThing, { ...settled, cut: cutoff });
+            return nextThing;
+          }
+          // Close the plan and its energy where it ran, as any write would.
+          const left = { ...settled.thing, due: null, wait: null };
+          write(fromSite, t, left, { ...settled, cut: cutoff });
+          const id = original.id, departed = fromSite.things.get(id);
+          // The site it was made at, kept from its first move: the books start a thing made since
+          // their mark from its born energy there, wherever the thing is now.
+          const arrived = { ...departed, site: targetSite.id, born_site: departed.born_site ?? fromSite.id,
+            plan: null, plan_seq: null, ...flag, state: nextState };
+          const moved_mJ = millijoules(arrived.state.battery_Wh ?? 0);
+          // Every move across sites is metered, a flat battery too: the books find a thing that left
+          // by its relocate_out row. Each row carries 1 ms, so a sol's merged row counts its moves
+          // in ms (a 0 mJ row is kept for its ms).
+          const sol = marsTime(t).sol, row = { owner_id: original.owner.id, thing_id: id, sol, mJ: moved_mJ, ms: 1 };
+          const carried = [
+            ...(t >= fromSite.meterStart ? [{ site: fromSite.id, ...row, kind: 'relocate_out' }] : []),
+            ...(t >= targetSite.meterStart ? [{ site: targetSite.id, ...row, kind: 'relocate_in' }] : []),
+          ];
+          if (carried.length) emitMeter(carried, null, null, { id, time: t });
+          // The caches follow the transaction: a rollback puts the thing back where it was.
+          turn.undo.push(() => {
+            if (targetSite.things.has(id)) updateThing(targetSite, id, null);
+            if (!fromSite.things.has(id)) updateThing(fromSite, id, departed);
+          });
+          const box = extent(departed).box;
+          updateThing(fromSite, id, null);
+          publish(fromSite, t, { v: 2, things: [], ...(box && { box }), removed: id }, id);
+          db.moveThingSite(arrived);
+          updateThing(targetSite, id, arrived);
+          const row2 = keepOut(arrived, view(arrived, t));
+          rows.set(arrived, JSON.stringify(row2));
+          const arrivedBox = extent(arrived).box;
+          publish(targetSite, t, { v: 2, things: [row2], ...(arrivedBox && { box: arrivedBox }) }, id);
+          return arrived;
+        });
+        schedule();
+        return record(moved, t, original.owner);
+      },
     },
     close() {
       if (closed) return;

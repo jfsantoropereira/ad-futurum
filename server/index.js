@@ -18,6 +18,7 @@ import { makeMarketRuntime } from './econ/market.js';
 import { makeLanding, reserveLanding } from './landing.js';
 import { mountShare } from './share.js';
 import { makeReadBudget } from './read-budget.js';
+import { attachV3Server } from './v3/mount.js';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // `/mcp/` with nothing after it is the plain address, as it always was, and is left to Express.
@@ -60,13 +61,14 @@ export async function startServer({
   }
   let server;
   let vite;
-  let stage, landing;
+  let stage, landing, closeV3;
   const listenPort = () => server.address().port;
   const previews = makePreviews(dataDir, () => `http://127.0.0.1:${listenPort()}`, preview);
   let closing;
   function close() {
     closing ??= (async () => {
       landing?.stop();
+      await closeV3?.();
       stage?.close();
       await previews.close();
       if (server?.listening) {
@@ -157,6 +159,7 @@ export async function startServer({
       }
       app(req, res);
     });
+    closeV3 = attachV3Server(server, { store, stage, env });
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(port, '127.0.0.1', () => {
