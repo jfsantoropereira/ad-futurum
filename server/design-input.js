@@ -1,4 +1,7 @@
 import { LIMITS, computeDesign } from '../shared/design.js';
+import { isAdf1 } from '../shared/v3/contract.js';
+import { computeAdf1Design } from '../shared/v3/compat.js';
+import { evaluateAdf1WithCad } from '../shared/cad/evaluate.js';
 import { ApiError, DESIGN_BYTES, DESIGN_NAME, designContent, refusal, requireValue } from './input.js';
 
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -64,16 +67,26 @@ function lowerBound(value, limit, depth = 0) {
   return total;
 }
 
+function checkDesignName(design) {
+  requireValue(typeof design.name === 'string' && design.name === design.name.trim() &&
+    design.name.length <= LIMITS.max_name && DESIGN_NAME.pattern.test(design.name),
+  'bad_design_name');
+}
+
 // Only incoming designs use the storage schema. Previously stored content keeps
 // its original bytes and id and is recomputed by storage as needed.
 export function validateIncomingDesign(design) {
   if (lowerBound(design, DESIGN_BYTES) > DESIGN_BYTES) throw tooLarge();
+  if (isAdf1(design)) {
+    checkDesignName(design);
+    const content = designContent(design);
+    if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
+    return { ...content, stats: computeAdf1Design(design) };
+  }
   if (!object(design) || !Array.isArray(design.parts) || !design.parts.length ||
       design.parts.length > LIMITS.max_parts || !design.parts.every(object)) return { stats: computeDesign(design) };
   check(design, { format: text, name: text, kind: text, parts: Array.isArray }, '');
-  requireValue(typeof design.name === 'string' && design.name === design.name.trim() &&
-    design.name.length <= LIMITS.max_name && DESIGN_NAME.pattern.test(design.name),
-  'bad_design_name');
+  checkDesignName(design);
   for (const [i, part] of design.parts.entries()) {
     if (typeof part.type !== 'string' || !Object.hasOwn(parts, part.type)) return { stats: computeDesign(design) };
     const path = `parts[${i}].`;
@@ -86,8 +99,29 @@ export function validateIncomingDesign(design) {
   return { ...content, stats: computeDesign(design) };
 }
 
+/**
+ * Async validation that uses the full OCCT B-Rep CAD worker + staged V3 pipeline
+ * for `adf/1` designs (producing exact inertia & convex collider hulls) while keeping
+ * `adf/0` synchronous and untouched.
+ */
+export async function validateIncomingDesignAsync(design) {
+  if (lowerBound(design, DESIGN_BYTES) > DESIGN_BYTES) throw tooLarge();
+  if (!isAdf1(design)) return validateIncomingDesign(design);
+  checkDesignName(design);
+  const content = designContent(design);
+  if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
+  const cadEval = await evaluateAdf1WithCad(design, { includeStep: false, includeMeshes: false });
+  return { ...content, stats: computeAdf1Design(design, cadEval) };
+}
+
 export function newDesign(design) {
   const entry = validateIncomingDesign(design);
+  if (!entry.stats.ok) throw new ApiError(400, entry.stats.errors[0]);
+  return entry;
+}
+
+export async function newDesignAsync(design) {
+  const entry = await validateIncomingDesignAsync(design);
   if (!entry.stats.ok) throw new ApiError(400, entry.stats.errors[0]);
   return entry;
 }

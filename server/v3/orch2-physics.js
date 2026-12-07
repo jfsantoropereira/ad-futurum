@@ -113,13 +113,22 @@ function rejectUpgrade(socket, statusCode, message) {
   try { socket.destroy(); } catch { /* ignore */ }
 }
 
-function describeMlEndpoint(bridge, stage, machineId, snap = null) {
+function describeMlEndpoint(bridge, stage, machineId, snap = null, store = null) {
   const s = snap ?? (() => {
     try { return stage?.v3?.getMachineSnapshot?.(machineId) ?? null; } catch { return null; }
   })();
   const site = s?.siteId ?? bridge.getBubbleForMachine(machineId)?.site ?? 'jezero';
   const bubble = bridge.getBubbleForMachine(machineId);
-  const design = s?.spec?.design ?? null;
+  let design = s?.spec?.design ?? null;
+  if (!design && s?.thing?.design_id && store && typeof store.design === 'function') {
+    try {
+      const row = store.design(s.thing.design_id, s.thing.owner?.id);
+      if (row?.json) {
+        const parsed = typeof row.json === 'string' ? JSON.parse(row.json) : row.json;
+        if (parsed?.format === 'adf/1') design = parsed;
+      }
+    } catch { /* ignore */ }
+  }
   const joints = design ? actuatedJoints(design).map((j, idx) => ({
     slot: idx,
     joint_id: j.id,
@@ -219,7 +228,7 @@ export function mountRoutes(app, ctx) {
 }
 
 export function registerMcpTools(ctx) {
-  const { tool, arg, stage, reads, rate, req, player } = ctx;
+  const { tool, arg, stage, store, reads, rate, req, player } = ctx;
   if (!stage?.enabled || !stage?.v3) return;
   const bridge = getPhysicsBridge(stage);
   if (!bridge) return;
@@ -269,7 +278,7 @@ export function registerMcpTools(ctx) {
     {
       id: arg(z.string(), 'Machine ID from machines_list', { required: true }),
     },
-    read('machines', ({ id }) => describeMlEndpoint(bridge, stage, id)),
+    read('machines', ({ id }) => describeMlEndpoint(bridge, stage, id, null, store)),
     true,
   );
 }

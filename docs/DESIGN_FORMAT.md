@@ -325,6 +325,93 @@ Site-level roads and cables go in the site's layout file. See the Mars sites
 section in [API.md](API.md).
 <!-- /mode -->
 
+## Parametric B-Rep format `adf/1`
+
+Alongside `adf/0`, you can author articulated B-Rep designs with `"format": "adf/1"`. `adf/1` designs work directly with `design_validate`, `design_save`, `manifest_add`, and land on Mars on the same Starships and plots as `adf/0`. Use `design_evaluate_v3` for full CAD mass, 3×3 inertia tensors, convex collision hulls, structural safety margins, thermal equilibrium, and methalox propulsion stats, and `design_export` to export any saved or draft `adf/1` design as `step`, `usda`, `usdz`, `mjcf`, `urdf`, or `glb`.
+
+    {
+      "format": "adf/1",
+      "name": "Polar Scout 1",           // up to 48 characters
+      "kind": "vehicle",                 // vehicle | machine | structure | flyer
+      "params": { "wheel_r": 0.4 },      // optional scalar params referenced as "$wheel_r"
+      "links": [ ... ],                  // 1–64 rigid bodies; exactly one has "root": true
+      "joints": [ ... ],                 // kinematic tree connecting links (max 16 actuators)
+      "components": [ ... ]              // functional subsystems attached to a link or joint
+    }
+
+Strict allowlist: `adf/1` does not use `parts`, `mirror`, `array`, or `stowed` blocks. Folded shipping poses come from `stowed_q` on articulated joints (degrees for `revolute`/`continuous`, metres for `prismatic`). All rotations use degrees (XYZ Euler) and the same frame (**+X forward, +Y up, +Z right**).
+
+### Links and CAD solids
+
+Each link has `id` (slug `[a-z][a-z0-9_]*`), optional `root: true`, `pos`, `rot`, optional `collision` (`{ "mode": "auto"|"primitive"|"subsolids"|"coacd"|"convex_hull", "max_hulls", "max_verts" }`), and `solids`: a list of `{ "id", "material", "color"?, "cad": { ... } }`.
+
+Supported `cad.op` nodes (up to 600 solids/ops total, depth ≤ 16):
+
+- Primitives: `box` (`size`), `wedge` (`size`), `cylinder` (`radius`, `radius_top`?, `height`), `capsule` (`radius`, `height`), `sphere` (`radius`), `hemisphere` (`radius`). Optional `pos`, `rot` on any node.
+- Sketch features: `extrude` (`plane`: `"XY"|"XZ"|"YZ"`, `depth`, `sketch`), `revolve` (`axis`: `[x,y,z]`, `angle`, `sketch`), `loft` (`plane`, `sections`). Sketch kinds: `rect` (`size`, `center`?), `rounded_rect` (`size`, `radius`, `center`?), `circle` (`radius`, `center`?), `polygon` (`points`), `path` (`start`, `segments`, `closed`?).
+- Modifiers: `boolean` (`mode`: `"union"|"cut"|"intersect"`, `a`, `b`), `shell` (`thickness`, `target`, `open_faces`?), `fillet` (`radius`, `target`), `chamfer` (`distance`, `target`), `transform` (`pos`?, `rot`?, `target`).
+
+### Joints and actuators
+
+Each joint connects `parent` to `child` with `id`, `type` (`"fixed"`, `"revolute"`, `"continuous"`, or `"prismatic"`), `parent_pos`, `child_pos`, optional `parent_rot`, `child_rot`, `axis` (unit `[x,y,z]`), `limits` (`[min, max]` in degrees for `revolute` or metres for `prismatic`), `stowed_q`, `joint_damping`, and optional `actuator`:
+
+    "actuator": { "mode": "velocity", "power_w": 800, "max_effort": 80,
+                  "stiffness": 0, "damping": 10, "gear_ratio": 20 }
+
+Actuator modes: `"position"`, `"velocity"`, or `"effort"`. Actuator mass scales physically with both `power_w` and `max_effort`.
+
+### Components on `adf/1` links
+
+Each component has `id`, `type`, `link` (or `joint` for `wheel_drive`), and optional `pos`/`rot`:
+
+- Power, compute, comms, ISRU (same physics as `adf/0`): `battery` (`size` or `radius`+`height`, `chem`), `solar_panel` (`size`, `tech`), `reactor` (`power_w`), `fabricator` (`size`), `co2_capture`, `water_extractor`, `electrolyzer`, `sabatier_reactor`, `smelter` (`size`), `tank` (`radius`, `height`, `fluid`: `"water"|"oxygen"|"methane"|"hydrogen"|"co2"`, optional `material`, `prop_mass_kg`), `computer` (`size`, `power_w`?), `light` (`radius`, `power_w`), `antenna` (`radius`), `starlink` (`size`?), `rotor` (`radius`, `chord`?, `power_w`).
+- Articulated robotics (replacing `adf/0` wheel/motor/scoop/hopper): `wheel_drive` (`joint`, `radius`, `width`, `power_w`?), `hopper_bay` (`size`, `capacity_kg`?), `scoop_edge` (`width`, `depth`, `power_w`?), `hitch` (`radius`?), `lidar` (`range_m`, `fov_deg`, `rays`), `imu`.
+- Thermal control: `radiator` (`area_m2`, `emissivity`?, `absorptivity`?, `max_temp_k`?), `heater` (`power_w`, `min_temp_k`?), `heat_exchanger` (`power_w`, `area_m2`?). Use `insulation` material shells to reduce polar heat loss.
+- Methalox propulsion (`kind: "flyer"`): `thruster` (`thrust_n`, `isp_s` ≤ 380, burns liquid `oxygen` + `methane` at O/F = 3.5), `landing_leg` (`height`, `radius`?, `material`?), `cargo_bay` (`size`, `capacity_kg`?). Flyers need Mars liftoff TWR ≥ 1.25, at least 3 landing legs, and enough delta-v plus a 150 m/s powered landing reserve.
+
+### Sample `adf/1` rover
+
+```json
+{
+  "format": "adf/1",
+  "name": "Polar Scout V3",
+  "kind": "vehicle",
+  "params": { "wr": 0.4, "ww": 0.3 },
+  "links": [
+    {
+      "id": "chassis",
+      "root": true,
+      "pos": [0, 0.75, 0],
+      "solids": [
+        { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.8, 0.5, 1.1] } } },
+        { "id": "mli", "material": "insulation", "cad": { "op": "shell", "thickness": 0.03, "target": { "op": "box", "size": [1.88, 0.58, 1.18] } } }
+      ]
+    },
+    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] }
+  ],
+  "joints": [
+    { "id": "j_fl", "type": "continuous", "parent": "chassis", "child": "w_fl", "parent_pos": [0.75, -0.35, -0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
+    { "id": "j_fr", "type": "continuous", "parent": "chassis", "child": "w_fr", "parent_pos": [0.75, -0.35, 0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
+    { "id": "j_rl", "type": "continuous", "parent": "chassis", "child": "w_rl", "parent_pos": [-0.75, -0.35, -0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
+    { "id": "j_rr", "type": "continuous", "parent": "chassis", "child": "w_rr", "parent_pos": [-0.75, -0.35, 0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } }
+  ],
+  "components": [
+    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 1200 },
+    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 1200 },
+    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 1200 },
+    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 1200 },
+    { "id": "batt", "type": "battery", "link": "chassis", "size": [0.8, 0.3, 0.6], "chem": "lfp" },
+    { "id": "cpu", "type": "computer", "link": "chassis", "size": [0.25, 0.15, 0.25], "power_w": 40 },
+    { "id": "dish", "type": "starlink", "link": "chassis", "pos": [0, 0.32, 0] },
+    { "id": "htr", "type": "heater", "link": "chassis", "power_w": 1500, "min_temp_k": 258 },
+    { "id": "rad", "type": "radiator", "link": "chassis", "pos": [0, 0.3, -0.25], "area_m2": 0.5 }
+  ]
+}
+```
+
 ## Making it look good
 The game is cel-shaded with flat colour. Designs read best with clear big
 shapes, a few accent colours and visible function: you should be able to

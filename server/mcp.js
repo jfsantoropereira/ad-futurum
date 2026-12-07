@@ -18,14 +18,26 @@ import { registerV3McpTools, v3McpWriteNames } from './v3/mount.js';
 const id = z.string().regex(/^[a-f0-9]{12}$/).describe('12-character design id returned by design_save or design_list');
 const slot = z.union([z.literal('any'), z.number().int().min(0).max(PALLET.count - 1)]).optional()
   .describe('Pallet slot number, or "any" for the whole ship (default). In bay mode omit this or use "any".');
-const design = z.looseObject({
+const adf0Design = z.looseObject({
   format: z.literal('adf/0').optional().describe('Format tag, adf/0'),
   name: z.string().min(1).max(LIMITS.max_name).describe(`Design name: ${DESIGN_NAME.rule}. Saving the same name replaces your earlier version.`),
   kind: z.enum(['vehicle', 'structure', 'machine']).optional().describe('vehicle, structure (a placement on a plot) or machine'),
   parts: z.array(z.looseObject({
     type: z.enum(PART_TYPES).describe('Part type'),
   })).min(1).max(LIMITS.max_parts).describe('Geometry and part-specific fields from guide, including optional pos, rot, array and mirror.'),
-}).describe(`An adf/0 design. Use guide for exact fields and an example. Only those fields are accepted: any other (id, notes, description) is refused as unknown_design_field. At most ${DESIGN_BYTES / 1024} KiB of JSON.`);
+});
+const adf1Design = z.looseObject({
+  format: z.literal('adf/1').describe('Format tag, adf/1 (parametric B-Rep articulated CAD, thermal, MuJoCo physics, and methalox propulsion)'),
+  name: z.string().min(1).max(LIMITS.max_name).describe(`Design name: ${DESIGN_NAME.rule}. Saving the same name replaces your earlier version.`),
+  kind: z.enum(['vehicle', 'structure', 'machine', 'flyer']).optional().describe('vehicle, structure, machine, or flyer'),
+  links: z.array(z.looseObject({
+    id: z.string().min(1).describe('Link slug id'),
+    solids: z.array(z.looseObject({ material: z.string(), cad: z.looseObject({ op: z.string() }) })).min(1),
+  })).min(1).describe('Articulated rigid body links with parametric B-Rep CAD solids'),
+  joints: z.array(z.looseObject({ id: z.string(), type: z.string() })).optional().describe('Kinematics joints (fixed, revolute, continuous, prismatic) with optional actuators and stowed_q'),
+  components: z.array(z.looseObject({ id: z.string(), type: z.string(), link: z.string() })).optional().describe('Functional V3 components (battery, solar_panel, reactor, fabricator, ISRU, wheel_drive, hopper_bay, scoop_edge, radiator, heater, heat_exchanger, thruster, tank, landing_leg, cargo_bay, lidar, imu, computer, starlink, ...)'),
+});
+const design = z.union([adf0Design, adf1Design]).describe(`An adf/0 or adf/1 design. Use guide({topic:"design"}) for exact fields and examples. Only documented fields are accepted. At most ${DESIGN_BYTES / 1024} KiB of JSON.`);
 const ship = z.number().int().min(1).max(3).optional().describe('Ship number, 1 (default), 2 or 3. See ships_list.');
 const text = (text) => ({ type: 'text', text });
 const image = (png) => ({ type: 'image', mimeType: 'image/png', data: png.toString('base64') });
@@ -275,7 +287,7 @@ export const MCP_WRITES = new Set(['design_save', 'design_publish', 'design_unpu
 export const mcpWrite = (message) => message?.method === 'tools/call' && MCP_WRITES.has(message.params?.name);
 
 export async function handleMcp(req, res, context) {
-  const { auth, game, preview, previewUrl, rate, guide, catalog, publicUrl, stage, reads, active } = context;
+  const { auth, game, store, preview, previewUrl, rate, guide, catalog, publicUrl, stage, reads, active } = context;
   // MCP is game actions only: no tool here signs in, changes a password or manages keys.
   const player = auth?.player;
   const server = new GameServer({ name: 'adfuturum', version: '0.0.1' }, { instructions: instructionsFor(stage?.mode ?? 'off') });
@@ -304,15 +316,15 @@ export async function handleMcp(req, res, context) {
   if (player) {
     tool('catalog', 'List all materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, ISRU apparatus, raw ores, feedstocks and refined fluids, material and part fabrication rules (which feedstocks each is made of, which must come from Earth), refining recipes, and world constants.', {},
       () => result(catalog));
-    tool('design_validate', 'Check a draft or saved design for geometry errors and warnings. Returns mass, make-energy, deployed and packed dimensions, drive and cutting estimates for an empty machine on level loose soil, and can_ship: whether one copy can ever be loaded and landed (cannot_ship says why not). Applies the same field, name and size limits as design_save.',
-      { design: design.optional(), id: id.optional() }, ({ design, id }) => {
+    tool('design_validate', 'Check a draft or saved design (adf/0 or adf/1) for geometry, structural, thermal, and propulsion errors and warnings. Returns mass, make-energy, deployed and packed dimensions, drive and cutting estimates for an empty machine on level loose soil, V3 physics/thermal/propulsion stats for adf/1, and can_ship: whether one copy can ever be loaded and landed (cannot_ship says why not). Applies the same field, name and size limits as design_save.',
+      { design: design.optional(), id: id.optional() }, async ({ design, id }) => {
         if ((design === undefined) === (id === undefined)) throw refusal(400, 'bad_input', { field: 'design', reason: 'give either design or id' });
-        return id ? game.get(id, player, read('design'), ({ stats }) => result(stats))
-          : read('validate')(() => result(game.validate(design)));
+        if (id) return game.get(id, player, read('design'), ({ stats }) => result(stats));
+        return result(await read('validate')(() => game.validateAsync(design)));
       });
-    tool('design_save', `Validate and save a design under your player. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it. The response includes computed stats, a viewer URL, picture URLs (preview_urls) and the iso and side PNGs when ready. For a picture still being drawn, use design_preview. A design accepts only the fields the guide names and is at most ${DESIGN_BYTES / 1024} KiB. An account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB (${YOUNG_QUOTA.count} and ${YOUNG_QUOTA.bytes / 1024} KiB in its first day).`,
+    tool('design_save', `Validate and save an adf/0 or adf/1 design under your player. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it. The response includes computed stats, a viewer URL, picture URLs (preview_urls) and the iso and side PNGs when ready. For a picture still being drawn, use design_preview. A design accepts only the fields the guide names and is at most ${DESIGN_BYTES / 1024} KiB. An account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB (${YOUNG_QUOTA.count} and ${YOUNG_QUOTA.bytes / 1024} KiB in its first day).`,
       { design }, write(async ({ design }) => {
-        const saved = game.save(player, design, req);
+        const saved = await game.saveAsync(player, design, req);
         const { id, stats } = saved;
         const viewer_url = publicUrl() + '/#/factory/' + id;
         const { perf } = stats;
@@ -321,9 +333,17 @@ export async function handleMcp(req, res, context) {
           `${stats.name} (${id}), ${stats.parts_count} parts, ${formatMass(stats.mass_kg)}, ${formatJ(stats.cost_J)}, ${dimensions} m`,
           `Battery ${perf.battery_Wh.toFixed(0)} Wh, max ${perf.battery_max_W.toFixed(0)} W`,
         ];
-        if (perf.drive_W !== undefined) summary.push(`Drive budget ${perf.drive_W.toFixed(0)} W. Empty on level loose soil, ${perf.top_speed_mps.toFixed(2)} m/s and ${perf.range_km.toFixed(2)} km on a full battery.`);
+        if (perf.drive_W !== undefined) summary.push(`Drive budget ${perf.drive_W.toFixed(0)} W. Empty on level loose soil, ${(perf.top_speed_mps ?? 0).toFixed(2)} m/s and ${(perf.range_km ?? 0).toFixed(2)} km on a full battery.`);
         if (perf.dig) summary.push(`Empty-hopper cut on level loose soil, ${perf.dig.usable_depth_m.toFixed(3)} m deep at ${perf.dig.rate_m3_h.toFixed(2)} m³/h while cutting.`);
         if (perf.can_fly !== undefined) summary.push(`Can fly ${perf.can_fly ? 'yes' : 'no'}, hover ${perf.hover_minutes.toFixed(1)} min`);
+        if (stats.v3?.propulsion?.has_propulsion) {
+          const p = stats.v3.propulsion;
+          summary.push(`Methalox propulsion: ${(p.thrust_n / 1000).toFixed(1)} kN, Isp ${p.isp_s.toFixed(0)} s, Mars TWR ${(p.takeoff_twr ?? p.twr_mars ?? 0).toFixed(2)}, delta-v ${(p.delta_v_mps ?? 0).toFixed(0)} m/s`);
+        }
+        if (stats.v3?.thermal) {
+          const th = stats.v3.thermal;
+          summary.push(`Thermal: Korolev night heater ${(th.night_heater_W_korolev ?? 0).toFixed(0)} W, radiator ${(th.radiator_area_m2 ?? 0).toFixed(2)} m², max steady ${(th.max_steady_K ?? 0).toFixed(0)} K`);
+        }
         if (saved.can_ship === false) summary.push(`Cannot ship: ${saved.cannot_ship?.reason ?? 'it fits no Starship or landing plot'}`);
         for (const warning of stats.warnings) summary.push(`Warning: ${warning}`);
         summary.push(viewer_url);
@@ -497,7 +517,7 @@ export async function handleMcp(req, res, context) {
       { id: thingArg('Machine ID from machines_list') }, ({ id }) => result(stage.stop(player, id)), 'worldWrite');
   }
   registerEconTools({ tool, arg, stage, reads, rate, req, player });
-  registerV3McpTools({ tool, arg, stage, game, reads, rate, req, player });
+  registerV3McpTools({ tool, arg, stage, game, store, reads, rate, req, player });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try {

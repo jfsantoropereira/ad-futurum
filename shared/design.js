@@ -541,8 +541,17 @@ function hullRadii(geometry, center, onlyAxis, limit = Infinity) {
   return { x: radii[0], y: radii[1], z: radii[2] };
 }
 
+let adf1Bridge = null;
+/** Register `adf/1` evaluation, hull, and BOM handlers without circular imports. */
+export function registerAdf1Bridge(bridge) {
+  adf1Bridge = bridge;
+}
+
 /** Measure the same hull about axes through a different centre. */
 export function measureDesignHull(design, state) {
+  if (design?.format === 'adf/1' && adf1Bridge?.measureAdf1Hull) {
+    return adf1Bridge.measureAdf1Hull(design, state);
+  }
   const geometry = expandParts(design, state).map(partGeometry);
   return (center, axis, limit) => hullRadii(geometry, center, axis, limit);
 }
@@ -942,6 +951,9 @@ function addFlightStats(perf, rotors, weight, budget, mounted, warnings) {
 }
 
 export function computeDesign(design) {
+  if (design?.format === 'adf/1' && adf1Bridge?.computeAdf1Design) {
+    return adf1Bridge.computeAdf1Design(design);
+  }
   const v = validateDesign(design);
   if (!v.ok) return v;
   const { warnings } = v;
@@ -1111,6 +1123,9 @@ export function computeDesign(design) {
 
 /** Feedstocks and Earth-only mass of a design (see designBillOfMaterials in resources.js). */
 export function billOfMaterials(design) {
+  if (design?.format === 'adf/1' && adf1Bridge?.adf1BillOfMaterials) {
+    return adf1Bridge.adf1BillOfMaterials(design);
+  }
   const parts = expandParts(design);
   return designBillOfMaterials(parts, parts.map(computePart));
 }

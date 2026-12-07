@@ -455,6 +455,19 @@ export function createPhysicsBridge({
         site ??= snap.siteId;
         design ??= snap.spec?.design;
         links_physics ??= snap.spec?.v3?.links_physics;
+        if ((design === undefined || links_physics === undefined) && snap.thing?.design_id && store && typeof store.design === 'function') {
+          try {
+            const row = store.design(snap.thing.design_id, snap.thing.owner?.id);
+            if (row?.json && design === undefined) {
+              const parsed = typeof row.json === 'string' ? JSON.parse(row.json) : row.json;
+              if (parsed?.format === 'adf/1') design = parsed;
+            }
+            if (row?.stats_json && links_physics === undefined) {
+              const st = typeof row.stats_json === 'string' ? JSON.parse(row.stats_json) : row.stats_json;
+              if (Array.isArray(st?.v3?.links_physics)) links_physics = st.v3.links_physics;
+            }
+          } catch { /* keep fallback spec */ }
+        }
         committedSoilKg = committedSoilOf(snap);
       } catch { /* machine may not exist in test-only mock stage */ }
     }

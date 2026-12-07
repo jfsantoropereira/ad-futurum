@@ -95,13 +95,41 @@ export function registerMcpTools(ctx) {
   );
 }
 
+/**
+ * Parse `ADF_THERMAL_AUTO` env value:
+ * - `'on'` / `'all'` / `'true'` -> `{ enabled: true, sites: null }` (all sites)
+ * - comma-separated valid site names (e.g. `'korolev'`) -> `{ enabled: true, sites: ['korolev'] }`
+ * - empty / `'off'` / `'false'` / invalid -> `{ enabled: false, sites: [] }`
+ */
+export function parseThermalAutoSites(raw) {
+  if (typeof raw !== 'string') return { enabled: false, sites: [] };
+  const val = raw.trim().toLowerCase();
+  if (!val || val === 'off' || val === 'false' || val === '0') {
+    return { enabled: false, sites: [] };
+  }
+  if (val === 'on' || val === 'all' || val === 'true' || val === '1') {
+    return { enabled: true, sites: null };
+  }
+  const sites = [...new Set(
+    val.split(',').map((s) => s.trim()).filter((s) => SITES.includes(s)),
+  )];
+  return sites.length > 0 ? { enabled: true, sites } : { enabled: false, sites: [] };
+}
+
+export function isThermalAutoEnabledForSite(raw, siteId) {
+  const cfg = parseThermalAutoSites(raw);
+  if (!cfg.enabled) return false;
+  return cfg.sites === null || cfg.sites.includes(siteId);
+}
+
 export function attachUpgrade(_server, ctx) {
   const { stage, store, env } = ctx ?? {};
   if (!stage?.enabled || !stage?.v3) return;
   const thermal = ensureWorldThermal(stage, store);
-  // H5: Default auto-loop OFF until explicitly enabled via ADF_THERMAL_AUTO=on.
-  if (env?.ADF_THERMAL_AUTO === 'on') {
-    thermal.start();
+  // H5: Default auto-loop OFF until explicitly enabled via ADF_THERMAL_AUTO=on or site list (e.g. korolev).
+  const cfg = parseThermalAutoSites(env?.ADF_THERMAL_AUTO);
+  if (cfg.enabled) {
+    thermal.start(undefined, cfg.sites);
   }
   return () => {
     thermal.stop();

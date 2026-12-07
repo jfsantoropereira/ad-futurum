@@ -5,7 +5,7 @@ import { AGENT_KEY } from './auth.js';
 import { ApiError, designFilters, designId, int, MANIFEST_MODES, refusal, requireValue, shipNumber, siteName, SITES } from './input.js';
 import { PALLET, SITES as SITE_INFO, STARSHIP } from '../shared/constants.js';
 import { marsTime, SOL_MS, solStart, sunAtSite } from '../shared/marstime.js';
-import { newDesign, validateIncomingDesign } from './design-input.js';
+import { newDesign, newDesignAsync, validateIncomingDesign, validateIncomingDesignAsync } from './design-input.js';
 import { designCapabilities } from '../shared/design.js';
 import { summaryOf } from './storage.js';
 import { packLoad, PALLET_LOAD, pieceCount } from '../shared/packer.js';
@@ -472,6 +472,27 @@ export function makeGame(store, events, publicUrl, capacity = null,
     });
   }
 
+  function persistSavedDesign(player, entry, req) {
+    capacity?.requireDisk();
+    store.designChanges();
+    let changes;
+    try {
+      store.transaction(() => {
+        store.saveDesign(player.id, entry);
+        changes = store.designChanges();
+        capacity?.allow(req, changes);
+      });
+    } catch (error) {
+      // Counted for the owner (/api/admin/stats, `refused`): a full account is ordinary, a full site is not.
+      if (error instanceof ApiError && ['design_quota', 'storage_full'].includes(error.message)) capacity?.note(error.message);
+      throw error;
+    }
+    capacity?.changed(req, changes);
+    const { id, stats } = entry;
+    events.emit(player.id, 'design', { id, name: stats.name });
+    return { id, stats, ...shipCheck(id) };
+  }
+
   return {
     me,
     ships(player) {
@@ -557,27 +578,20 @@ export function makeGame(store, events, publicUrl, capacity = null,
       const summary = summaryOf(design, stats);
       return { ...stats, ...shipVerdict(id, summary).check, keep_out_m: keepOut(summary) };
     },
+    async validateAsync(design) {
+      const { id, stats } = await validateIncomingDesignAsync(design);
+      if (!stats.ok) return stats;
+      const summary = summaryOf(design, stats);
+      return { ...stats, ...shipVerdict(id, summary).check, keep_out_m: keepOut(summary) };
+    },
     /** `req` is the request the save came in on: its address group shares in the site's room for new designs. */
     save(player, design, req) {
       const entry = newDesign(design);
-      capacity?.requireDisk();
-      store.designChanges();
-      let changes;
-      try {
-        store.transaction(() => {
-          store.saveDesign(player.id, entry);
-          changes = store.designChanges();
-          capacity?.allow(req, changes);
-        });
-      } catch (error) {
-        // Counted for the owner (/api/admin/stats, `refused`): a full account is ordinary, a full site is not.
-        if (error instanceof ApiError && ['design_quota', 'storage_full'].includes(error.message)) capacity?.note(error.message);
-        throw error;
-      }
-      capacity?.changed(req, changes);
-      const { id, stats } = entry;
-      events.emit(player.id, 'design', { id, name: stats.name });
-      return { id, stats, ...shipCheck(id) };
+      return persistSavedDesign(player, entry, req);
+    },
+    async saveAsync(player, design, req) {
+      const entry = await newDesignAsync(design);
+      return persistSavedDesign(player, entry, req);
     },
     get: (id, player, run, output = (value) => value) =>
       withDesignStats(() => {

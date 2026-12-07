@@ -528,11 +528,17 @@ export function makeWorldThermal(stage, options = {}) {
     return true;
   }
 
-  function start(intervalMs = tickIntervalMs) {
+  function start(intervalMs = tickIntervalMs, sites = null) {
     if (timer) return;
+    const targetSites = Array.isArray(sites) && sites.length > 0 ? [...sites] : null;
     timer = setInterval(() => {
       try {
-        tick();
+        if (targetSites) {
+          const t = nowFn();
+          for (const siteId of targetSites) tickSite(siteId, t);
+        } else {
+          tick();
+        }
       } catch (err) {
         console.error('world-thermal tick:', err);
       }

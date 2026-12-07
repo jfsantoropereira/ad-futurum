@@ -3,6 +3,7 @@
 // and `server/index.js` (WebSocket upgrade + graceful shutdown).
 // Each orchestrator owns ONLY its own `server/v3/orch*.js` file.
 
+import '../../shared/v3/compat.js';
 import * as orch1Export from './orch1-export.js';
 import * as orch2Physics from './orch2-physics.js';
 import * as orch3Thermal from './orch3-thermal.js';
@@ -106,7 +107,7 @@ export function wireV3CrossLinks(stage, store = null, env = undefined) {
     }
     if (!seen.has(thermal)) {
       flights.onLand?.(({ siteId, landedAt }) => {
-        if (!siteId || envByStage.get(stage)?.ADF_THERMAL_AUTO !== 'on') return;
+        if (!siteId || !orch3Thermal.isThermalAutoEnabledForSite(envByStage.get(stage)?.ADF_THERMAL_AUTO, siteId)) return;
         try {
           thermal.tickSite(siteId, landedAt);
         } catch (err) {

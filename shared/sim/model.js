@@ -61,38 +61,63 @@ export function scoopGroundGeometry(part) {
   return { x, lip, depth };
 }
 
+let adf1ModelBridge = null;
+/** Register `adf/1` geometry extractor for `machineModel` without circular imports. */
+export function registerAdf1ModelBridge(fn) {
+  adf1ModelBridge = fn;
+}
+
 export function machineModel(stats, design) {
   let scoopReach = 0, minWheel = Infinity, maxWheel = -Infinity, track = 0;
   let contactRadius = 0, wheelRadius = Infinity, radioW = 0, hopperVolume = 0;
-  const wheels = [], hopper = [0, 0], parts = design ? expandParts(design) : [];
+  const wheels = [], hopper = [0, 0];
   let wheelBottom = Infinity;
+  let adf1Clearance = null;
   const perf = stats.perf;
   const ratedDrive = perf.drive_rated_W;
-  for (const part of parts) {
-    if (part.type === 'starlink') {
-      const [width, height] = part.size ?? [0.59, 0.38];
-      radioW += 335 * width * height;
+  if (design?.format === 'adf/1' && adf1ModelBridge) {
+    const g = adf1ModelBridge(design, stats);
+    wheels.push(...g.wheels);
+    wheelRadius = g.wheelRadius;
+    wheelBottom = g.wheelBottom;
+    contactRadius = g.contactRadius;
+    minWheel = g.minWheel;
+    maxWheel = g.maxWheel;
+    track = g.track;
+    adf1Clearance = g.clearance;
+    scoopReach = g.scoopReach;
+    radioW = g.radioW;
+    hopper[0] = g.hopper[0];
+    hopper[1] = g.hopper[1];
+    hopperVolume = g.hopperVolume;
+  } else {
+    const parts = design ? expandParts(design) : [];
+    for (const part of parts) {
+      if (part.type === 'starlink') {
+        const [width, height] = part.size ?? [0.59, 0.38];
+        radioW += 335 * width * height;
+      }
+      if (part.type === 'wheel') {
+        const { contact, bottom } = wheelGroundGeometry(part);
+        if (ratedDrive !== undefined && !contact) continue;
+        wheels.push({ radius: part.radius, width: part.width, load_limit_N: wheelRimLoadLimit(part) });
+        wheelRadius = Math.min(wheelRadius, part.radius);
+        wheelBottom = Math.min(wheelBottom, bottom);
+        contactRadius = Math.max(contactRadius, Math.hypot(part.pos[0], part.pos[2]) + Math.max(part.radius, part.width / 2));
+        minWheel = Math.min(minWheel, part.pos[0]);
+        maxWheel = Math.max(maxWheel, part.pos[0]);
+        track = Math.max(track, 2 * Math.abs(part.pos[2]));
+      }
+      if (part.type === 'hopper') {
+        const [sx, sy, sz] = part.size ?? [1, 0.5, 1], volume = sx * sy * sz;
+        hopper[0] += part.pos[0] * volume;
+        hopper[1] += (part.pos[1] + sy / 2) * volume;
+        hopperVolume += volume;
+      }
+      if (part.type !== 'scoop') continue;
+      const scoop = scoopGroundGeometry(part);
+      if (ratedDrive === undefined || scoop.depth > 0) scoopReach = Math.max(scoopReach, scoop.x);
     }
-    if (part.type === 'wheel') {
-      const { contact, bottom } = wheelGroundGeometry(part);
-      if (ratedDrive !== undefined && !contact) continue;
-      wheels.push({ radius: part.radius, width: part.width, load_limit_N: wheelRimLoadLimit(part) });
-      wheelRadius = Math.min(wheelRadius, part.radius);
-      wheelBottom = Math.min(wheelBottom, bottom);
-      contactRadius = Math.max(contactRadius, Math.hypot(part.pos[0], part.pos[2]) + Math.max(part.radius, part.width / 2));
-      minWheel = Math.min(minWheel, part.pos[0]);
-      maxWheel = Math.max(maxWheel, part.pos[0]);
-      track = Math.max(track, 2 * Math.abs(part.pos[2]));
-    }
-    if (part.type === 'hopper') {
-      const [sx, sy, sz] = part.size ?? [1, 0.5, 1], volume = sx * sy * sz;
-      hopper[0] += part.pos[0] * volume;
-      hopper[1] += (part.pos[1] + sy / 2) * volume;
-      hopperVolume += volume;
-    }
-    if (part.type !== 'scoop') continue;
-    const scoop = scoopGroundGeometry(part);
-    if (ratedDrive === undefined || scoop.depth > 0) scoopReach = Math.max(scoopReach, scoop.x);
   }
   const auxW = (perf.compute_W ?? 0) + radioW;
   const structureRadius = Math.max(radius(stats.bbox), perf.reactor_keep_out_radius_m ?? 0);
@@ -100,17 +125,20 @@ export function machineModel(stats, design) {
   // Ground clearance between the axles: from the wheel bottoms up to the lowest
   // part over the ground between them, each part's box as it is mounted. With
   // nothing there the axles themselves, at the hubs, are the belly.
-  let clearance = wheeled ? wheelRadius : 0, under = Infinity;
-  if (wheeled && maxWheel > minWheel) for (const part of parts) {
-    if (part.type === 'wheel') continue;
-    const h = partHalfExtents(part), o = partCenterOffset(part), m = eulerToMatrix(part.rot ?? [0, 0, 0]);
-    const x = part.pos[0] + m[0] * o[0] + m[1] * o[1] + m[2] * o[2];
-    const hx = Math.abs(m[0]) * h[0] + Math.abs(m[1]) * h[1] + Math.abs(m[2]) * h[2];
-    if (x + hx <= minWheel + EPS || x - hx >= maxWheel - EPS) continue;
-    const y = part.pos[1] + m[3] * o[0] + m[4] * o[1] + m[5] * o[2];
-    under = Math.min(under, y - Math.abs(m[3]) * h[0] - Math.abs(m[4]) * h[1] - Math.abs(m[5]) * h[2]);
+  let clearance = adf1Clearance ?? (wheeled ? wheelRadius : 0), under = Infinity;
+  if (adf1Clearance === null && wheeled && maxWheel > minWheel) {
+    const parts = design ? expandParts(design) : [];
+    for (const part of parts) {
+      if (part.type === 'wheel') continue;
+      const h = partHalfExtents(part), o = partCenterOffset(part), m = eulerToMatrix(part.rot ?? [0, 0, 0]);
+      const x = part.pos[0] + m[0] * o[0] + m[1] * o[1] + m[2] * o[2];
+      const hx = Math.abs(m[0]) * h[0] + Math.abs(m[1]) * h[1] + Math.abs(m[2]) * h[2];
+      if (x + hx <= minWheel + EPS || x - hx >= maxWheel - EPS) continue;
+      const y = part.pos[1] + m[3] * o[0] + m[4] * o[1] + m[5] * o[2];
+      under = Math.min(under, y - Math.abs(m[3]) * h[0] - Math.abs(m[4]) * h[1] - Math.abs(m[5]) * h[2]);
+    }
+    if (Number.isFinite(under)) clearance = Math.max(0, under - wheelBottom);
   }
-  if (Number.isFinite(under)) clearance = Math.max(0, under - wheelBottom);
   const machineRadius = wheeled ? Math.max(0.3, contactRadius) : structureRadius;
   const floor = ratedDrive !== undefined && wheeled ? 0 : stats.bbox.min[1];
   const com = stats.com ?? [0, floor + 0.5, 0];

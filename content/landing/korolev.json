@@ -18,51 +18,11 @@
  },
  "spots": [
   {
-   "id": "korolev-024",
-   "pos": [-450, 2200],
-   "gate_m": 665,
-   "reactor_m": 541,
-   "ground": {
-    "rough": 0.09,
-    "steep": 0.01
-   },
-   "reactors": [
-    1,
-    2,
-    3
-   ]
-  },
-  {
-   "id": "korolev-023",
-   "pos": [200, 1750],
-   "gate_m": 1023,
-   "reactor_m": 2265,
-   "ground": {
-    "rough": 0.04,
-    "steep": 0
-   },
-   "reactors": [
-    3
-   ]
-  },
-  {
-   "id": "korolev-031",
-   "pos": [-600, 2700],
-   "gate_m": 1077,
-   "reactor_m": 632,
-   "ground": {
-    "rough": 0.04,
-    "steep": 0.01
-   },
-   "reactors": [
-    1,
-    2,
-    3
-   ]
-  },
-  {
    "id": "korolev-032",
-   "pos": [-350, 2700],
+   "pos": [
+    -350,
+    2700
+   ],
    "gate_m": 1154,
    "reactor_m": 403,
    "ground": {
@@ -76,8 +36,187 @@
    ]
   },
   {
+   "id": "korolev-036",
+   "pos": [
+    50,
+    2900
+   ],
+   "gate_m": 1525,
+   "reactor_m": 403,
+   "ground": {
+    "rough": 0.03,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-037",
+   "pos": [
+    300,
+    2850
+   ],
+   "gate_m": 1643,
+   "reactor_m": 461,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-024",
+   "pos": [
+    -450,
+    2200
+   ],
+   "gate_m": 665,
+   "reactor_m": 541,
+   "ground": {
+    "rough": 0.09,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-041",
+   "pos": [
+    50,
+    3100
+   ],
+   "gate_m": 1694,
+   "reactor_m": 602,
+   "ground": {
+    "rough": 0.07,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-040",
+   "pos": [
+    550,
+    2250
+   ],
+   "gate_m": 1495,
+   "reactor_m": 604,
+   "ground": {
+    "rough": 0.12,
+    "steep": 0.04
+   },
+   "reactors": [
+    1,
+    2
+   ]
+  },
+  {
+   "id": "korolev-042",
+   "pos": [
+    250,
+    3050
+   ],
+   "gate_m": 1764,
+   "reactor_m": 604,
+   "ground": {
+    "rough": 0.05,
+    "steep": 0
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-035",
+   "pos": [
+    -150,
+    3100
+   ],
+   "gate_m": 1600,
+   "reactor_m": 618,
+   "ground": {
+    "rough": 0.09,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-031",
+   "pos": [
+    -600,
+    2700
+   ],
+   "gate_m": 1077,
+   "reactor_m": 632,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0.01
+   },
+   "reactors": [
+    1,
+    2,
+    3
+   ]
+  },
+  {
+   "id": "korolev-043",
+   "pos": [
+    450,
+    3000
+   ],
+   "gate_m": 1855,
+   "reactor_m": 673,
+   "ground": {
+    "rough": 0.12,
+    "steep": 0.02
+   },
+   "reactors": [
+    1,
+    2
+   ]
+  },
+  {
+   "id": "korolev-023",
+   "pos": [
+    200,
+    1750
+   ],
+   "gate_m": 1023,
+   "reactor_m": 2265,
+   "ground": {
+    "rough": 0.04,
+    "steep": 0
+   },
+   "reactors": [
+    3
+   ]
+  },
+  {
    "id": "korolev-033",
-   "pos": [-550, 2900],
+   "pos": [
+    -550,
+    2900
+   ],
    "gate_m": 1283,
    "reactor_m": 680,
    "ground": {
@@ -92,18 +231,27 @@
   },
   {
    "id": "korolev-026",
-   "pos": [450, 1900],
+   "pos": [
+    450,
+    1900
+   ],
    "gate_m": 1293,
    "reactor_m": 1997,
    "ground": {
     "rough": 0.06,
     "steep": 0.01
    },
-   "reactors": [1, 3]
+   "reactors": [
+    1,
+    3
+   ]
   },
   {
    "id": "korolev-030",
-   "pos": [-2150, 1450],
+   "pos": [
+    -2150,
+    1450
+   ],
    "gate_m": 1347,
    "reactor_m": 1325,
    "ground": {
@@ -116,7 +264,10 @@
   },
   {
    "id": "korolev-015",
-   "pos": [-1750, 2650],
+   "pos": [
+    -1750,
+    2650
+   ],
    "gate_m": 1370,
    "reactor_m": 443,
    "ground": {
@@ -130,45 +281,28 @@
    ]
   },
   {
-   "id": "korolev-040",
-   "pos": [550, 2250],
-   "gate_m": 1495,
-   "reactor_m": 604,
-   "ground": {
-    "rough": 0.12,
-    "steep": 0.04
-   },
-   "reactors": [1, 2]
-  },
-  {
    "id": "korolev-052",
-   "pos": [-2150, 2350],
+   "pos": [
+    -2150,
+    2350
+   ],
    "gate_m": 1507,
    "reactor_m": 426,
    "ground": {
     "rough": 0.15,
     "steep": 0.05
    },
-   "reactors": [1, 2]
-  },
-  {
-   "id": "korolev-036",
-   "pos": [50, 2900],
-   "gate_m": 1525,
-   "reactor_m": 403,
-   "ground": {
-    "rough": 0.03,
-    "steep": 0
-   },
    "reactors": [
     1,
-    2,
-    3
+    2
    ]
   },
   {
    "id": "korolev-034",
-   "pos": [-350, 3100],
+   "pos": [
+    -350,
+    3100
+   ],
    "gate_m": 1528,
    "reactor_m": 695,
    "ground": {
@@ -183,7 +317,10 @@
   },
   {
    "id": "korolev-020",
-   "pos": [-1450, 3100],
+   "pos": [
+    -1450,
+    3100
+   ],
    "gate_m": 1586,
    "reactor_m": 795,
    "ground": {
@@ -197,64 +334,28 @@
    ]
   },
   {
-   "id": "korolev-035",
-   "pos": [-150, 3100],
-   "gate_m": 1600,
-   "reactor_m": 618,
-   "ground": {
-    "rough": 0.09,
-    "steep": 0.01
-   },
-   "reactors": [
-    1,
-    2,
-    3
-   ]
-  },
-  {
-   "id": "korolev-037",
-   "pos": [300, 2850],
-   "gate_m": 1643,
-   "reactor_m": 461,
-   "ground": {
-    "rough": 0.04,
-    "steep": 0
-   },
-   "reactors": [
-    1,
-    2,
-    3
-   ]
-  },
-  {
    "id": "korolev-050",
-   "pos": [800, 2050],
+   "pos": [
+    800,
+    2050
+   ],
    "gate_m": 1667,
    "reactor_m": 1688,
    "ground": {
     "rough": 0.05,
     "steep": 0
    },
-   "reactors": [1, 3]
-  },
-  {
-   "id": "korolev-041",
-   "pos": [50, 3100],
-   "gate_m": 1694,
-   "reactor_m": 602,
-   "ground": {
-    "rough": 0.07,
-    "steep": 0
-   },
    "reactors": [
     1,
-    2,
     3
    ]
   },
   {
    "id": "korolev-053",
-   "pos": [-2300, 2500],
+   "pos": [
+    -2300,
+    2500
+   ],
    "gate_m": 1711,
    "reactor_m": 302,
    "ground": {
@@ -267,7 +368,10 @@
   },
   {
    "id": "korolev-044",
-   "pos": [-300, 3300],
+   "pos": [
+    -300,
+    3300
+   ],
    "gate_m": 1734,
    "reactor_m": 854,
    "ground": {
@@ -281,34 +385,28 @@
    ]
   },
   {
-   "id": "korolev-042",
-   "pos": [250, 3050],
-   "gate_m": 1764,
-   "reactor_m": 604,
-   "ground": {
-    "rough": 0.05,
-    "steep": 0
-   },
-   "reactors": [
-    1,
-    2,
-    3
-   ]
-  },
-  {
    "id": "korolev-054",
-   "pos": [-2450, 2350],
+   "pos": [
+    -2450,
+    2350
+   ],
    "gate_m": 1778,
    "reactor_m": 506,
    "ground": {
     "rough": 0.02,
     "steep": 0
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-045",
-   "pos": [-100, 3300],
+   "pos": [
+    -100,
+    3300
+   ],
    "gate_m": 1803,
    "reactor_m": 806,
    "ground": {
@@ -323,40 +421,44 @@
   },
   {
    "id": "korolev-055",
-   "pos": [-2550, 2150],
+   "pos": [
+    -2550,
+    2150
+   ],
    "gate_m": 1804,
    "reactor_m": 729,
    "ground": {
     "rough": 0.07,
     "steep": 0.01
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-047",
-   "pos": [-450, 3450],
+   "pos": [
+    -450,
+    3450
+   ],
    "gate_m": 1842,
    "reactor_m": 1051,
    "ground": {
     "rough": 0.05,
     "steep": 0.03
    },
-   "reactors": [1, 2]
-  },
-  {
-   "id": "korolev-043",
-   "pos": [450, 3000],
-   "gate_m": 1855,
-   "reactor_m": 673,
-   "ground": {
-    "rough": 0.12,
-    "steep": 0.02
-   },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-070",
-   "pos": [-900, 3500],
+   "pos": [
+    -900,
+    3500
+   ],
    "gate_m": 1856,
    "reactor_m": 1345,
    "ground": {
@@ -371,7 +473,10 @@
   },
   {
    "id": "korolev-071",
-   "pos": [-1100, 3500],
+   "pos": [
+    -1100,
+    3500
+   ],
    "gate_m": 1876,
    "reactor_m": 1297,
    "ground": {
@@ -386,7 +491,10 @@
   },
   {
    "id": "korolev-057",
-   "pos": [-2450, 2650],
+   "pos": [
+    -2450,
+    2650
+   ],
    "gate_m": 1917,
    "reactor_m": 302,
    "ground": {
@@ -399,7 +507,10 @@
   },
   {
    "id": "korolev-046",
-   "pos": [250, 3250],
+   "pos": [
+    250,
+    3250
+   ],
    "gate_m": 1927,
    "reactor_m": 791,
    "ground": {
@@ -414,7 +525,10 @@
   },
   {
    "id": "korolev-097",
-   "pos": [-1650, 3400],
+   "pos": [
+    -1650,
+    3400
+   ],
    "gate_m": 1942,
    "reactor_m": 816,
    "ground": {
@@ -429,7 +543,10 @@
   },
   {
    "id": "korolev-048",
-   "pos": [-200, 3500],
+   "pos": [
+    -200,
+    3500
+   ],
    "gate_m": 1955,
    "reactor_m": 1020,
    "ground": {
@@ -444,18 +561,27 @@
   },
   {
    "id": "korolev-068",
-   "pos": [1050, 2300],
+   "pos": [
+    1050,
+    2300
+   ],
    "gate_m": 1979,
    "reactor_m": 1356,
    "ground": {
     "rough": 0.09,
     "steep": 0.03
    },
-   "reactors": [1, 3]
+   "reactors": [
+    1,
+    3
+   ]
   },
   {
    "id": "korolev-056",
-   "pos": [-2750, 2100],
+   "pos": [
+    -2750,
+    2100
+   ],
    "gate_m": 1985,
    "reactor_m": 887,
    "ground": {
@@ -468,7 +594,10 @@
   },
   {
    "id": "korolev-058",
-   "pos": [-2700, 2300],
+   "pos": [
+    -2700,
+    2300
+   ],
    "gate_m": 1993,
    "reactor_m": 708,
    "ground": {
@@ -481,18 +610,27 @@
   },
   {
    "id": "korolev-059",
-   "pos": [-2650, 2550],
+   "pos": [
+    -2650,
+    2550
+   ],
    "gate_m": 2043,
    "reactor_m": 526,
    "ground": {
     "rough": 0.08,
     "steep": 0
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-098",
-   "pos": [-1850, 3450],
+   "pos": [
+    -1850,
+    3450
+   ],
    "gate_m": 2079,
    "reactor_m": 749,
    "ground": {
@@ -507,7 +645,10 @@
   },
   {
    "id": "korolev-049",
-   "pos": [250, 3450],
+   "pos": [
+    250,
+    3450
+   ],
    "gate_m": 2097,
    "reactor_m": 982,
    "ground": {
@@ -522,29 +663,44 @@
   },
   {
    "id": "korolev-062",
-   "pos": [-2550, 2850],
+   "pos": [
+    -2550,
+    2850
+   ],
    "gate_m": 2110,
    "reactor_m": 382,
    "ground": {
     "rough": 0.06,
     "steep": 0.04
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-061",
-   "pos": [-2900, 2250],
+   "pos": [
+    -2900,
+    2250
+   ],
    "gate_m": 2168,
    "reactor_m": 895,
    "ground": {
     "rough": 0.04,
     "steep": 0.01
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-060",
-   "pos": [-2950, 2050],
+   "pos": [
+    -2950,
+    2050
+   ],
    "gate_m": 2170,
    "reactor_m": 1061,
    "ground": {
@@ -557,7 +713,10 @@
   },
   {
    "id": "korolev-099",
-   "pos": [-2050, 3500],
+   "pos": [
+    -2050,
+    3500
+   ],
    "gate_m": 2227,
    "reactor_m": 736,
    "ground": {
@@ -572,29 +731,44 @@
   },
   {
    "id": "korolev-063",
-   "pos": [-2950, 2450],
+   "pos": [
+    -2950,
+    2450
+   ],
    "gate_m": 2279,
    "reactor_m": 840,
    "ground": {
     "rough": 0.04,
     "steep": 0.02
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-067",
-   "pos": [-3150, 1700],
+   "pos": [
+    -3150,
+    1700
+   ],
    "gate_m": 2333,
    "reactor_m": 1451,
    "ground": {
     "rough": 0.05,
     "steep": 0.01
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-064",
-   "pos": [-3150, 2000],
+   "pos": [
+    -3150,
+    2000
+   ],
    "gate_m": 2359,
    "reactor_m": 1245,
    "ground": {
@@ -607,29 +781,44 @@
   },
   {
    "id": "korolev-065",
-   "pos": [-3100, 2250],
+   "pos": [
+    -3100,
+    2250
+   ],
    "gate_m": 2361,
    "reactor_m": 1064,
    "ground": {
     "rough": 0.07,
     "steep": 0
    },
-   "reactors": [1, 2]
+   "reactors": [
+    1,
+    2
+   ]
   },
   {
    "id": "korolev-081",
-   "pos": [1250, 2900],
+   "pos": [
+    1250,
+    2900
+   ],
    "gate_m": 2418,
    "reactor_m": 727,
    "ground": {
     "rough": 0.05,
     "steep": 0
    },
-   "reactors": [1, 3]
+   "reactors": [
+    1,
+    3
+   ]
   },
   {
    "id": "korolev-073",
-   "pos": [1500, 2600],
+   "pos": [
+    1500,
+    2600
+   ],
    "gate_m": 2507,
    "reactor_m": 953,
    "ground": {
@@ -644,7 +833,10 @@
   },
   {
    "id": "korolev-072",
-   "pos": [1600, 2350],
+   "pos": [
+    1600,
+    2350
+   ],
    "gate_m": 2518,
    "reactor_m": 1200,
    "ground": {
@@ -659,7 +851,10 @@
   },
   {
    "id": "korolev-080",
-   "pos": [1400, 3050],
+   "pos": [
+    1400,
+    3050
+   ],
    "gate_m": 2625,
    "reactor_m": 530,
    "ground": {
@@ -674,7 +869,10 @@
   },
   {
    "id": "korolev-074",
-   "pos": [1750, 2200],
+   "pos": [
+    1750,
+    2200
+   ],
    "gate_m": 2627,
    "reactor_m": 1361,
    "ground": {
@@ -689,7 +887,10 @@
   },
   {
    "id": "korolev-077",
-   "pos": [1600, 2800],
+   "pos": [
+    1600,
+    2800
+   ],
    "gate_m": 2679,
    "reactor_m": 750,
    "ground": {
@@ -704,7 +905,10 @@
   },
   {
    "id": "korolev-076",
-   "pos": [1700, 2600],
+   "pos": [
+    1700,
+    2600
+   ],
    "gate_m": 2693,
    "reactor_m": 958,
    "ground": {
@@ -719,7 +923,10 @@
   },
   {
    "id": "korolev-075",
-   "pos": [1800, 2400],
+   "pos": [
+    1800,
+    2400
+   ],
    "gate_m": 2724,
    "reactor_m": 1172,
    "ground": {
@@ -734,7 +941,10 @@
   },
   {
    "id": "korolev-079",
-   "pos": [1650, 3050],
+   "pos": [
+    1650,
+    3050
+   ],
    "gate_m": 2839,
    "reactor_m": 506,
    "ground": {
@@ -749,7 +959,10 @@
   },
   {
    "id": "korolev-083",
-   "pos": [1600, 3250],
+   "pos": [
+    1600,
+    3250
+   ],
    "gate_m": 2902,
    "reactor_m": 301,
    "ground": {
@@ -764,7 +977,10 @@
   },
   {
    "id": "korolev-082",
-   "pos": [1850, 2800],
+   "pos": [
+    1850,
+    2800
+   ],
    "gate_m": 2907,
    "reactor_m": 799,
    "ground": {
@@ -779,18 +995,27 @@
   },
   {
    "id": "korolev-078",
-   "pos": [1950, 2550],
+   "pos": [
+    1950,
+    2550
+   ],
    "gate_m": 2912,
    "reactor_m": 1068,
    "ground": {
     "rough": 0.04,
     "steep": 0.01
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-084",
-   "pos": [1850, 3000],
+   "pos": [
+    1850,
+    3000
+   ],
    "gate_m": 2992,
    "reactor_m": 615,
    "ground": {
@@ -805,7 +1030,10 @@
   },
   {
    "id": "korolev-087",
-   "pos": [1800, 3200],
+   "pos": [
+    1800,
+    3200
+   ],
    "gate_m": 3044,
    "reactor_m": 416,
    "ground": {
@@ -820,7 +1048,10 @@
   },
   {
    "id": "korolev-085",
-   "pos": [2050, 2750],
+   "pos": [
+    2050,
+    2750
+   ],
    "gate_m": 3073,
    "reactor_m": 930,
    "ground": {
@@ -833,62 +1064,95 @@
   },
   {
    "id": "korolev-091",
-   "pos": [1950, 3400],
+   "pos": [
+    1950,
+    3400
+   ],
    "gate_m": 3277,
    "reactor_m": 404,
    "ground": {
     "rough": 0.05,
     "steep": 0
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-090",
-   "pos": [2400, 2650],
+   "pos": [
+    2400,
+    2650
+   ],
    "gate_m": 3371,
    "reactor_m": 1221,
    "ground": {
     "rough": 0.04,
     "steep": 0
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-092",
-   "pos": [1950, 3600],
+   "pos": [
+    1950,
+    3600
+   ],
    "gate_m": 3388,
    "reactor_m": 378,
    "ground": {
     "rough": 0.05,
     "steep": 0.03
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-093",
-   "pos": [2000, 3850],
+   "pos": [
+    2000,
+    3850
+   ],
    "gate_m": 3578,
    "reactor_m": 520,
    "ground": {
     "rough": 0.04,
     "steep": 0.01
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-094",
-   "pos": [1900, 4100],
+   "pos": [
+    1900,
+    4100
+   ],
    "gate_m": 3662,
    "reactor_m": 639,
    "ground": {
     "rough": 0.04,
     "steep": 0.01
    },
-   "reactors": [2, 3]
+   "reactors": [
+    2,
+    3
+   ]
   },
   {
    "id": "korolev-095",
-   "pos": [1900, 4300],
+   "pos": [
+    1900,
+    4300
+   ],
    "gate_m": 3799,
    "reactor_m": 2617,
    "ground": {
@@ -906,20 +1170,32 @@
   "keep_out_m": 200,
   "positions": [
    {
-    "pos": [-2175, 2775]
+    "pos": [
+     -2175,
+     2775
+    ]
    },
    {
-    "pos": [0, 2500]
+    "pos": [
+     0,
+     2500
+    ]
    },
    {
-    "pos": [1575, 3550]
+    "pos": [
+     1575,
+     3550
+    ]
    }
   ]
  },
  "rejected": [
   {
    "id": "korolev-001",
-   "pos": [-1100, 1500],
+   "pos": [
+    -1100,
+    1500
+   ],
    "why": [
     "placement",
     "ground"
@@ -927,7 +1203,10 @@
   },
   {
    "id": "korolev-002",
-   "pos": [-1000, 1700],
+   "pos": [
+    -1000,
+    1700
+   ],
    "why": [
     "placement",
     "ground"
@@ -935,7 +1214,10 @@
   },
   {
    "id": "korolev-003",
-   "pos": [-950, 1900],
+   "pos": [
+    -950,
+    1900
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -946,7 +1228,10 @@
   },
   {
    "id": "korolev-004",
-   "pos": [-1000, 2100],
+   "pos": [
+    -1000,
+    2100
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -955,7 +1240,10 @@
   },
   {
    "id": "korolev-005",
-   "pos": [-1250, 2050],
+   "pos": [
+    -1250,
+    2050
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -964,7 +1252,10 @@
   },
   {
    "id": "korolev-006",
-   "pos": [-1150, 2250],
+   "pos": [
+    -1150,
+    2250
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -973,14 +1264,20 @@
   },
   {
    "id": "korolev-007",
-   "pos": [-1450, 2050],
+   "pos": [
+    -1450,
+    2050
+   ],
    "why": [
     "placement"
    ]
   },
   {
    "id": "korolev-008",
-   "pos": [-1350, 2250],
+   "pos": [
+    -1350,
+    2250
+   ],
    "why": [
     "placement",
     "program"
@@ -988,7 +1285,10 @@
   },
   {
    "id": "korolev-009",
-   "pos": [-1200, 2450],
+   "pos": [
+    -1200,
+    2450
+   ],
    "why": [
     "placement",
     "program"
@@ -996,35 +1296,50 @@
   },
   {
    "id": "korolev-010",
-   "pos": [-1550, 2350],
+   "pos": [
+    -1550,
+    2350
+   ],
    "why": [
     "placement"
    ]
   },
   {
    "id": "korolev-011",
-   "pos": [-1150, 2650],
+   "pos": [
+    -1150,
+    2650
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-012",
-   "pos": [-1350, 2600],
+   "pos": [
+    -1350,
+    2600
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-013",
-   "pos": [-1100, 2850],
+   "pos": [
+    -1100,
+    2850
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-014",
-   "pos": [-1550, 2650],
+   "pos": [
+    -1550,
+    2650
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -1033,7 +1348,10 @@
   },
   {
    "id": "korolev-016",
-   "pos": [-1450, 2850],
+   "pos": [
+    -1450,
+    2850
+   ],
    "why": [
     "founder_area",
     "placement",
@@ -1042,28 +1360,40 @@
   },
   {
    "id": "korolev-017",
-   "pos": [-1250, 3000],
+   "pos": [
+    -1250,
+    3000
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-018",
-   "pos": [-1650, 2850],
+   "pos": [
+    -1650,
+    2850
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-019",
-   "pos": [-1950, 2750],
+   "pos": [
+    -1950,
+    2750
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-021",
-   "pos": [-1650, 3050],
+   "pos": [
+    -1650,
+    3050
+   ],
    "why": [
     "placement",
     "program"
@@ -1071,21 +1401,30 @@
   },
   {
    "id": "korolev-022",
-   "pos": [-1350, 1200],
+   "pos": [
+    -1350,
+    1200
+   ],
    "why": [
     "founder_area"
    ]
   },
   {
    "id": "korolev-025",
-   "pos": [-400, 2400],
+   "pos": [
+    -400,
+    2400
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-027",
-   "pos": [-1850, 1800],
+   "pos": [
+    -1850,
+    1800
+   ],
    "why": [
     "placement",
     "program"
@@ -1093,84 +1432,120 @@
   },
   {
    "id": "korolev-028",
-   "pos": [-1800, 2000],
+   "pos": [
+    -1800,
+    2000
+   ],
    "why": [
     "program"
    ]
   },
   {
    "id": "korolev-029",
-   "pos": [-2050, 1700],
+   "pos": [
+    -2050,
+    1700
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-038",
-   "pos": [500, 2700],
+   "pos": [
+    500,
+    2700
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-039",
-   "pos": [600, 2500],
+   "pos": [
+    600,
+    2500
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-051",
-   "pos": [-2250, 2100],
+   "pos": [
+    -2250,
+    2100
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-066",
-   "pos": [-3350, 1900],
+   "pos": [
+    -3350,
+    1900
+   ],
    "why": [
     "placement"
    ]
   },
   {
    "id": "korolev-069",
-   "pos": [-2650, 1550],
+   "pos": [
+    -2650,
+    1550
+   ],
    "why": [
     "no_route"
    ]
   },
   {
    "id": "korolev-086",
-   "pos": [2200, 2600],
+   "pos": [
+    2200,
+    2600
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-088",
-   "pos": [2050, 2950],
+   "pos": [
+    2050,
+    2950
+   ],
    "why": [
     "ground"
    ]
   },
   {
    "id": "korolev-089",
-   "pos": [2400, 2400],
+   "pos": [
+    2400,
+    2400
+   ],
    "why": [
     "placement"
    ]
   },
   {
    "id": "korolev-096",
-   "pos": [2100, 4250],
+   "pos": [
+    2100,
+    4250
+   ],
    "why": [
     "placement"
    ]
   },
   {
    "id": "korolev-100",
-   "pos": [-1950, 3700],
+   "pos": [
+    -1950,
+    3700
+   ],
    "why": [
     "placement"
    ]

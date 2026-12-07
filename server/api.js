@@ -3,6 +3,8 @@ import express from 'express';
 import { performance } from 'node:perf_hooks';
 import { gzipSync } from 'node:zlib';
 import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS, MINERALS } from '../shared/materials.js';
+import { THERMAL_MATERIALS, ISRU_THERMAL } from '../shared/thermal-materials.js';
+import { ALL_COMPONENT_TYPES, CAD_OPS, DESIGN_KINDS, JOINT_TYPES, SUPPORTED_FORMATS, V3_COMPONENT_TYPES } from '../shared/v3/contract.js';
 import { RAW_ORES, FEEDSTOCKS, REFINED_FLUIDS, MATERIAL_FABRICATION, APPARATUS_FABRICATION, PART_FABRICATION } from '../shared/resources.js';
 import { REFINING_RECIPES, recipeSummary } from '../shared/refining.js';
 import * as constants from '../shared/constants.js';
@@ -32,6 +34,16 @@ const catalog = {
   raw_ores: RAW_ORES, feedstocks: FEEDSTOCKS, refined_fluids: REFINED_FLUIDS,
   material_fabrication: MATERIAL_FABRICATION, apparatus_fabrication: APPARATUS_FABRICATION, part_fabrication: PART_FABRICATION,
   recipes: Object.fromEntries(Object.keys(REFINING_RECIPES).map((id) => [id, recipeSummary(id)])),
+  thermal_materials: THERMAL_MATERIALS,
+  isru_thermal: ISRU_THERMAL,
+  adf1: {
+    formats: SUPPORTED_FORMATS,
+    kinds: DESIGN_KINDS,
+    cad_ops: CAD_OPS,
+    joint_types: JOINT_TYPES,
+    v3_components: V3_COMPONENT_TYPES,
+    all_components: ALL_COMPONENT_TYPES,
+  },
 };
 // The refining chain alone, for a client that needs no more of the catalog.
 const recipes = {
@@ -219,14 +231,26 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
   app.get('/api/catalog', (req, res) => res.json(catalog));
   app.get('/api/recipes', (req, res) => res.json(recipes));
 
-  app.post('/api/designs/validate', ...designRead, bodyGate, parseDesign, optional, (req, res) => {
-    const { id, design } = req.body ?? {};
-    if (id === undefined) return budget(req, 'validate')(() => res.json(game.validate(design)));
-    if (design !== undefined) throw new ApiError(400, 'bad_input');
-    return game.get(id, player(res), budget(req, 'design'), ({ stats }) => res.json(stats));
+  app.post('/api/designs/validate', ...designRead, bodyGate, parseDesign, optional, async (req, res, next) => {
+    try {
+      const { id, design } = req.body ?? {};
+      if (id === undefined) {
+        const validated = await budget(req, 'validate')(() => game.validateAsync(design));
+        return res.json(validated);
+      }
+      if (design !== undefined) throw new ApiError(400, 'bad_input');
+      return game.get(id, player(res), budget(req, 'design'), ({ stats }) => res.json(stats));
+    } catch (err) {
+      return next(err);
+    }
   });
-  app.post('/api/designs', auth, limit('write'), parseDesign, auth,
-    (req, res) => res.json(game.save(player(res), req.body?.design, req)));
+  app.post('/api/designs', auth, limit('write'), parseDesign, auth, async (req, res, next) => {
+    try {
+      return res.json(await game.saveAsync(player(res), req.body?.design, req));
+    } catch (err) {
+      return next(err);
+    }
+  });
   app.get('/api/designs', ...designRead, (req, res) =>
     // A player's own list also says how much of their quota it takes.
     game.list(req.query, player(res), budget(req, 'design'), (data) =>
@@ -393,7 +417,7 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     if (caller) presence.agent(caller.id);
     try {
       rate('mcp', req, caller, Math.max(1, messages.length));
-      const handle = () => handleMcp(req, res, { auth: res.locals.auth, game, preview, previewUrl, rate, guide, catalog, publicUrl, stage, reads, active: (id) => !store.suspended(id) });
+      const handle = () => handleMcp(req, res, { auth: res.locals.auth, game, store, preview, previewUrl, rate, guide, catalog, publicUrl, stage, reads, active: (id) => !store.suspended(id) });
       // Building the server for a request is work like a read's, and is charged as one. A POST
       // that carries a write of the caller's own is charged the same but never refused for it: a
       // save or a delete does not wait because readers are busy (its own count a minute bounds

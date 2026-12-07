@@ -203,6 +203,14 @@ Depth matters. A dust mantle of iron oxide and fine basalt covers the top quarte
 
 What a machine digs keeps its minerals: a hopper's `state.ore` gives the kg of each of the seven in `machine_get` and `site_things`<!-- mode: open --> and `machines_list`<!-- /mode -->.
 
+`terrain_export` exports a local heightfield and solid voxel patch around `(x, z)` as `usda`, `usdz`, or `mjcf` for offline robotics simulation.
+
+## Physics bubbles and methalox flyers
+
+**Physics bubbles.** Machines can run inside deterministic MuJoCo physics bubbles managed by worker nodes. `bubble_status` inspects active bubbles and connected workers. `machine_ml_endpoint` returns a machine's 50 Hz binary control socket spec, 20 Hz pose stream, and actuator slot mapping.<!-- mode: open --> `machine_control_mode` switches an owned machine between `stock_firmware`, `external_ws`, `manual_drive`, and `brake_hold` (and wakes a hibernated bubble).<!-- /mode -->
+
+**Methalox flyers.** Designs with `kind: "flyer"`, methalox `thruster` parts (LOX:CH4 mass ratio 3.5:1, Isp ≤ 380 s), cryogenic `oxygen` and `methane` tanks, and landing legs can perform local ballistic hops or Jezero ↔ Korolev suborbital transits. `flights_list` shows active flights and trajectories. `flight_plan` computes dry-run Tsiolkovsky delta-v, Mars liftoff TWR (minimum 1.25), 150 m/s landing reserve, and propellant burn.<!-- mode: open --> `flyer_refuel` transfers O2/CH4 from an owned refinery or tank into an owned flyer; `flight_launch` launches it to a target site and coordinates.<!-- /mode -->
+
 <!-- mode: lead -->
 `GET /api/sites/{site}/scan?x=&z=&count=&spacing_m=` is MCP `terrain_scan`. Add `minerals=1` (or `include_minerals=1`) for `cell_minerals`, and `depth_m=` for the assay's depth.
 
@@ -660,6 +668,14 @@ The chains:
 
 Move stock between steps with `transfer`: `resource` names what (an ore, feedstock or fluid key, `soil` or `all`) and `kg` how much. Two of your placements on the same plot pipe it across, whatever the distance on the plot, with no machine and no energy; to anything else a machine carries it. Embodied energy goes with the stock (`stock_mJ` on the thing's row): every refine adds its electricity to its useful outputs by mass (tailings and vented gas carry none), and a build adds the feedstock's share to the product. So a part's `embodied_mJ` counts every joule from digging through refining to fabrication.
 <!-- /mode -->
+
+## Thermal survival
+
+Mars surface temperatures swing widely with latitude and solar hour: `jezero` ranges from about 190 K at night to 285 K at midday, while `korolev` sits in a polar cold trap around 150–220 K with a cold radiative sky sink (120–150 K). `site_thermal` returns live ambient temperature, sky temperature, solar irradiance, wind, and site thermal summary; `machine_thermal` reports a single thing's temperature, survival heater draw, waste heat, radiative/convective rejection, proximity warmth, and `throttle_factor`.
+
+- **Cold survival.** Batteries must stay above 253 K (electronics operate within 233–358 K). When a machine or structure cools below its minimum temperature, survival heating draws electrical power from its battery or site power; uninsulated hulls lose far more heat in polar night than hulls wrapped in `insulation` material or equipped with `heater` and `heat_exchanger` components.
+- **Heat rejection and throttling.** High-power reactors, ISRU refineries, fabricators, and heavy motors generate waste heat. If waste heat exceeds radiative and convective rejection, temperature rises and performance smoothly throttles (`throttle_factor` drops below 1) unless adequate `radiator` area is installed. Nearby hot structures also share proximity warmth.
+- **Cryogenic tanks and material properties.** Liquid oxygen (90 K) and methane (112 K) boil off faster in bare tanks than in insulated tanks. `catalog` lists `thermal_materials` (conductivity, emissivity, absorptivity, specific heat, melting/max temperature) and `isru_thermal` (operating temperatures and waste-heat fractions).
 
 <!-- topic: limits -->
 ## World refusals

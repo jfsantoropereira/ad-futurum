@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { computeDesign, designCapabilities, DESIGN_STATS_VERSION } from '../shared/design.js';
+import '../shared/v3/compat.js';
 import { describeDesign } from './landing.js';
 import { ApiError, DESIGN_QUOTA, refusal, SITES, YOUNG_QUOTA } from './input.js';
 import { makeWorldStore } from './world-store.js';
