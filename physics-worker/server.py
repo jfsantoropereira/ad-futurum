@@ -368,7 +368,8 @@ class PhysicsWorkerServer:
             receipt, envelope = rec.bubble.emit_checkpoint()
             snapshot = rec.bubble.capture_snapshot()
             for m in rec.bubble.machines:
-                self._machine_to_bubble.pop(m.spec.machine_id, None)
+                if self._machine_to_bubble.get(m.spec.machine_id) == bubble_id:
+                    self._machine_to_bubble.pop(m.spec.machine_id, None)
         return {
             "type": "bubble_hibernate",
             "bubble_id": bubble_id,

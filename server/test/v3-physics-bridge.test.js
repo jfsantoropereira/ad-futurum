@@ -1216,7 +1216,7 @@ test('a wake or control attach waiting on bubble_open across a launch and landin
   h.close();
 });
 
-test('a machine added to a bubble restored from its snapshot keeps its committed soil base', async (t) => {
+test('adding a machine to a hibernated bubble rebuilds without the mismatched snapshot and keeps committed soil bases', async (t) => {
   const { stage, ledger } = makeMockStage();
   const baseSnap = stage.v3.getMachineSnapshot;
   stage.v3.getMachineSnapshot = (id) => {
@@ -1231,12 +1231,142 @@ test('a machine added to a bubble restored from its snapshot keeps its committed
   await bridge.openBubble({ bubbleId: 'bs', site: 'jezero', machines: ['m-a'] });
   await bridge.hibernateBubble('bs');
   const reopened = await bridge.openBubble({ bubbleId: 'bs', site: 'jezero', machines: ['m-a', 'm-b'] });
-  assert.ok(mock.rpcs.filter((m) => m.type === 'bubble_open').at(-1).snapshot, 'expected a snapshot restore');
-  // m-a's count is in the snapshot on top of its original 7 kg base; m-b is new to the worker.
+  assert.equal(mock.rpcs.filter((m) => m.type === 'bubble_open').at(-1).snapshot, undefined, 'mismatched snapshot must not be sent');
   assert.equal(reopened.soil_base.get('m-a'), 7);
   assert.equal(reopened.soil_base.get('m-b'), 7);
   const ck = receipt('bs', 0, ['m-a', 'm-b']);
   ck.machines[1].payload = { soil_kg: 1 };
   assert.equal(bridge.handleCheckpoint(ck).ok, true);
   assert.equal(ledger.at(-1).entries[1].payload.soil_kg, 8);
+});
+
+test('a retiring bubble with a 503-queued final checkpoint does not block or clobber a rebuilt bubble', async (t) => {
+  const { stage, ledger } = makeMockStage();
+  const baseSettle = stage.v3.settleBubbleCheckpoint;
+  let mode = 'ok';
+  stage.v3.settleBubbleCheckpoint = (req) => {
+    if (mode === 'refuse_voxel' && req.voxelEdits?.length) {
+      throw Object.assign(new Error('forbidden'), { status: 403 });
+    }
+    if (mode === 'overload') {
+      throw Object.assign(new Error('overloaded'), { status: 503 });
+    }
+    return baseSettle(req);
+  };
+
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-chain', 'x86_64');
+  const baseRpc = mock.adapter.rpc;
+  let releaseHibernate;
+  mock.adapter.rpc = (msg) => {
+    if (msg.type === 'bubble_hibernate' && msg.bubble_id === 'bc2') {
+      return new Promise((resolve) => {
+        releaseHibernate = () => {
+          const reply = baseRpc(msg);
+          const ck = receipt('bc2', 2, ['m-2']);
+          ck.machines[0].payload = { soil_kg: 9 };
+          resolve({ ...reply, final_checkpoint: ck });
+        };
+      });
+    }
+    return baseRpc(msg);
+  };
+  bridge.registerWorker({ worker_id: 'w-chain', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  await bridge.openBubble({ bubbleId: 'bc2', site: 'jezero', machines: ['m-2'] });
+  assert.equal(bridge.handleCheckpoint(receipt('bc2', 0, ['m-2'])).ok, true);
+
+  // Refused dig marks the bubble diverged & triggers hibernation.
+  mode = 'refuse_voxel';
+  const bad = receipt('bc2', 1, ['m-2'], {
+    voxel_edits: [{ op: 'dig', machine_id: 'm-2', spec: { shape: 'box', min: [0, 0, 0], max: [1, 1, 1] } }],
+  });
+  bad.machines[0].payload = { soil_kg: 4 };
+  assert.equal(bridge.handleCheckpoint(bad).energy_only, true);
+  assert.ok(releaseHibernate, 'refused checkpoint must trigger hibernation');
+
+  // World is temporarily 503 when the retiring bubble's final_checkpoint arrives.
+  mode = 'overload';
+  releaseHibernate();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bridge.pendingSettleCount('bc2'), 1, 'retiring final_checkpoint should be queued for retry');
+
+  // Reopen/rebuild bc2 while the retiring final_checkpoint is still queued.
+  mock.adapter.rpc = baseRpc;
+  mode = 'ok';
+  const rebuilt = await bridge.openBubble({ bubbleId: 'bc2', site: 'jezero', machines: ['m-2'] });
+  assert.equal(rebuilt.status, 'active');
+
+  // Rebuilt bubble's first checkpoint (window 0) must settle immediately without sequence_violation!
+  const rebuilt0 = receipt('bc2', 0, ['m-2']);
+  const resRebuilt0 = bridge.handleCheckpoint(rebuilt0);
+  assert.equal(resRebuilt0.ok, true, `rebuilt window 0 failed: ${JSON.stringify(resRebuilt0)}`);
+
+  // Now retry settles the retiring bubble's queued final_checkpoint (energy-only, no soil credit, no cursor clobber!).
+  const ledgerBeforeRetry = ledger.length;
+  bridge.retryPendingSettles('bc2');
+  assert.equal(bridge.pendingSettleCount('bc2'), 0);
+  assert.equal(ledger.length, ledgerBeforeRetry + 1, 'retiring final_checkpoint must still charge energy');
+  assert.equal(ledger.at(-1).entries[0].payload, undefined, 'retiring diverged final_checkpoint must not credit soil');
+
+  // Rebuilt bubble's next checkpoint (window 1) must still chain cleanly after rebuilt0!
+  const rebuilt1 = receipt('bc2', 1, ['m-2']);
+  const resRebuilt1 = bridge.handleCheckpoint(rebuilt1);
+  assert.equal(resRebuilt1.ok, true, `rebuilt window 1 failed after retiring retry: ${JSON.stringify(resRebuilt1)}`);
+});
+
+test('a late origin wake reply after destination attach never overwrites or erases the destination binding', async (t) => {
+  const { stage } = makeMockStage();
+  let currentSite = 'jezero';
+  const baseSnap = stage.v3.getMachineSnapshot;
+  stage.v3.getMachineSnapshot = (id) => ({ ...baseSnap(id), siteId: currentSite });
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+
+  const mock = makeMockWorkerAdapter('w-late', 'x86_64');
+  const baseRpc = mock.adapter.rpc;
+  let releaseOriginOpen;
+  mock.adapter.rpc = (msg) => {
+    if (msg.type === 'bubble_open' && msg.site === 'jezero') {
+      return new Promise((resolve) => {
+        releaseOriginOpen = () => resolve(baseRpc(msg));
+      });
+    }
+    return baseRpc(msg);
+  };
+  bridge.registerWorker({ worker_id: 'w-late', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+
+  // 1. Start origin wake & attach at jezero (blocks on bubble_open).
+  const originCloses = [];
+  const originWake = bridge.wakeMachine('m-fly');
+  const originAttach = bridge.attachControlClient('m-fly', () => {}, {
+    onClose: (reason, meta) => originCloses.push({ reason, code: meta?.code }),
+  });
+  assert.ok(releaseOriginOpen, 'jezero bubble_open should be in flight');
+
+  // 2. Flyer launches from jezero, lands at korolev, and connects at korolev BEFORE jezero resolves.
+  await bridge.detachMachine('m-fly');
+  currentSite = 'korolev';
+  bridge.closeControlHandles('m-fly', 'machine_landed');
+
+  const destHandle = await bridge.attachControlClient('m-fly', () => {});
+  const destBubble = bridge.getBubbleForMachine('m-fly');
+  assert.equal(destBubble?.site, 'korolev');
+  assert.equal(bridge.activeControlHandles('m-fly'), 1);
+
+  // 3. Now the stale jezero bubble_open finally resolves.
+  releaseOriginOpen();
+  await assert.rejects(originWake, (err) => err.status === 409 && err.message === 'detached');
+  await assert.rejects(originAttach, (err) => err.status === 409 && err.message === 'detached');
+  assert.deepEqual(originCloses, [{ reason: 'detached', code: 4409 }]);
+
+  // 4. Destination binding and control handle must remain completely intact.
+  assert.equal(bridge.getBubbleForMachine('m-fly')?.bubble_id, destBubble.bubble_id);
+  assert.equal(bridge.getBubbleForMachine('m-fly')?.site, 'korolev');
+  assert.equal(bridge.activeControlHandles('m-fly'), 1);
+  assert.equal(destHandle.closed, false);
+  destHandle.sendControlFrame(encodeControlFrame({ seq: 1, robot_slot: 0, ttl_ms: 100, ctrl: [0.2, 0.3] }));
+  assert.equal(mock.receivedFrames.length, 1);
+  destHandle.close();
 });

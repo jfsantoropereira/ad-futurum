@@ -159,7 +159,7 @@ export function createPhysicsBridge({
   const machineModes = new Map();
   // machine_id -> latest replay envelope ring buffer
   const machineReplays = new Map();
-  // bubble_id -> last validated checkpoint receipt (for H3 idempotency chaining)
+  // chain_id -> last validated checkpoint receipt (for H3 idempotency chaining)
   const lastCheckpoints = new Map();
   // site -> Set<Function(poseFrame)>
   const poseSubscribers = new Map();
@@ -173,10 +173,11 @@ export function createPhysicsBridge({
   const pendingOpens = new Map();
   // bubble_id -> { worker_id, buffered: receipt[] } while bubble_open awaits its reply
   const openingBubbles = new Map();
-  // bubble_id -> [{ msg, bubble, settledIds, voxelsSettled, results, energyOnly }] awaiting a 503 retry
+  // chain_id -> [{ msg, bubble, settledIds, voxelsSettled, results, energyOnly }] awaiting a 503 retry
   const pendingSettles = new Map();
-  // bubble_id -> retry timer
+  // chain_id -> retry timer
   const settleRetryTimers = new Map();
+  let nextChainId = 0;
   // machine_id -> wall time it was detached for launch (its final receipt may settle in flight)
   const detachedAt = new Map();
   // machine_id -> generation, bumped whenever its control sessions are ended (launch, landing),
@@ -553,13 +554,17 @@ export function createPhysicsBridge({
       );
     }
 
-    // A bubble whose worker state diverged from the world (a refused checkpoint) is rebuilt
-    // from authoritative machine snapshots and terrain instead of its own snapshot.
-    const resync = Boolean(existing?.resync);
+    // A bubble whose worker state diverged from the world (a refused checkpoint), whose
+    // machine membership changed, or that has no snapshot to restore is rebuilt from
+    // authoritative machine snapshots and terrain on a fresh receipt chain.
     let machineSpecs;
     if (machines.length > 0) machineSpecs = machines.map(buildMachineOpenSpec);
-    else if (resync) machineSpecs = existing.machines.map((id) => buildMachineOpenSpec(id));
+    else if (existing?.resync || (existing && !existing.snapshot)) machineSpecs = existing.machines.map((id) => buildMachineOpenSpec(id));
     else machineSpecs = (existing?.machine_specs || []).map(buildMachineOpenSpec);
+    const sameMembers = Boolean(existing)
+      && machineSpecs.length === existing.machines.length
+      && machineSpecs.every((m, i) => m.id === existing.machines[i]);
+    const resync = Boolean(existing?.resync) || (Boolean(existing) && (!sameMembers || !existing.snapshot));
     const resolvedSite = site || machineSpecs[0]?.site || existing?.site || 'jezero';
     let resolvedCenter = center || (!resync && existing?.center) || (
       machineSpecs[0]?.pos ? [machineSpecs[0].pos[0], machineSpecs[0].pos[1]] : [0, 0]
@@ -588,6 +593,11 @@ export function createPhysicsBridge({
       ...(paceRealtime !== undefined ? { pace_realtime: paceRealtime } : {}),
     };
 
+    // Capture each machine's generation before awaiting the worker RPC: if a machine launches
+    // or lands while bubble_open is in flight, this open must never overwrite a newer binding
+    // or replay buffered receipts for the departed machine.
+    const startGens = new Map(machineSpecs.map((m) => [m.id, generationOf(m.id)]));
+
     // Receipts can race the bubble_opened reply; hold them until the bubble is registered.
     openingBubbles.set(bid, { worker_id: worker.worker_id, buffered: [] });
     let reply;
@@ -603,13 +613,31 @@ export function createPhysicsBridge({
     const buffered = openingBubbles.get(bid)?.buffered ?? [];
     openingBubbles.delete(bid);
 
-    if (resync) lastCheckpoints.delete(bid);
+    const staleIds = new Set(machineSpecs.filter((m) => generationOf(m.id) !== startGens.get(m.id)).map((m) => m.id));
+    if (staleIds.size > 0 && staleIds.size === machineSpecs.length) {
+      // Every machine in this open was detached while bubble_open was in flight: shut down the
+      // worker's bubble directly without touching bubbles, machineToBubble, or buffered receipts,
+      // so a newer destination binding cannot be overwritten or erased.
+      await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bid }).catch(() => {});
+      if (existing && bubbles.get(bid) === existing && existing.machines.every((id) => staleIds.has(id))) {
+        for (const id of existing.machines) {
+          if (machineToBubble.get(id) === bid) machineToBubble.delete(id);
+        }
+        bubbles.delete(bid);
+        lastCheckpoints.delete(existing.chain_id);
+      }
+      throw detachedError();
+    }
+
+    const liveSpecs = staleIds.size > 0 ? machineSpecs.filter((m) => !staleIds.has(m.id)) : machineSpecs;
+    const chainId = (!resync && existing?.chain_id) ? existing.chain_id : `${bid}#${++nextChainId}`;
+    if (resync && existing?.chain_id) lastCheckpoints.delete(existing.chain_id);
     worker.active_bubbles += 1;
     // A worker restored from its own snapshot already carries the soil it counted; a fresh
     // one starts at zero and is offset by what the world has committed.
     const restored = Boolean(openMsg.snapshot);
     const soilBase = new Map();
-    for (const m of machineSpecs) {
+    for (const m of liveSpecs) {
       const kept = restored ? existing?.soil_base?.get(m.id) : undefined;
       // Only a machine the snapshot already holds carries its count in the worker; one added
       // on this open starts at zero there and keeps the world's committed soil as its base.
@@ -618,6 +646,7 @@ export function createPhysicsBridge({
     }
     const entry = {
       bubble_id: bid,
+      chain_id: chainId,
       site: resolvedSite,
       center: resolvedCenter,
       arch: worker.arch, // Permanently pinned for this bubble's lifetime!
@@ -627,9 +656,9 @@ export function createPhysicsBridge({
       terrain: openMsg.terrain,
       seed: openMsg.seed,
       status: 'active',
-      resync: false,
-      machines: machineSpecs.map((m) => m.id),
-      machine_specs: machineSpecs,
+      resync: staleIds.size > 0,
+      machines: liveSpecs.map((m) => m.id),
+      machine_specs: liveSpecs,
       machine_states: existing?.machine_states || new Map(),
       soil_base: soilBase,
       last_activity_ms: now(),
@@ -637,9 +666,17 @@ export function createPhysicsBridge({
       snapshot: null,
     };
     bubbles.set(bid, entry);
-    for (const m of machineSpecs) {
+    for (const m of liveSpecs) {
       machineToBubble.set(m.id, bid);
       if (!machineModes.has(m.id)) machineModes.set(m.id, m.control_mode);
+    }
+    if (staleIds.size > 0) {
+      for (const id of staleIds) {
+        entry.machine_states.delete(id);
+        entry.soil_base.delete(id);
+      }
+      await hibernateBubble(bid).catch(() => {});
+      return entry;
     }
     events.emit('bubble_opened', entry);
     for (const receipt of buffered) {
@@ -663,7 +700,7 @@ export function createPhysicsBridge({
         const reply = await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bubbleId });
         if (reply?.snapshot && !entry.resync) entry.snapshot = reply.snapshot;
         if (reply?.final_checkpoint) {
-          handleCheckpoint(reply.final_checkpoint, { worker });
+          handleCheckpoint(reply.final_checkpoint, { worker, bubble: entry });
         }
       } catch (err) {
         events.emit('bubble_error', { bubble_id: bubbleId, error: String(err?.message ?? err) });
@@ -711,15 +748,15 @@ export function createPhysicsBridge({
     } finally {
       detachedAt.delete(machineId);
     }
-    machineToBubble.delete(machineId);
+    if (machineToBubble.get(machineId) === bid) machineToBubble.delete(machineId);
     if (entry) {
       entry.machines = entry.machines.filter((id) => id !== machineId);
       entry.machine_specs = entry.machine_specs.filter((m) => m.id !== machineId);
       entry.machine_states.delete(machineId);
       entry.snapshot = null;
-      if (entry.machines.length === 0) {
+      if (entry.machines.length === 0 && bubbles.get(bid) === entry) {
         bubbles.delete(bid);
-        lastCheckpoints.delete(bid);
+        lastCheckpoints.delete(entry.chain_id);
       }
     }
     events.emit('machine_detached', { machine_id: machineId, bubble_id: bid });
@@ -761,7 +798,7 @@ export function createPhysicsBridge({
     } finally {
       if (bubble.machines.length === 0 && bubbles.get(bubble.bubble_id) === bubble) {
         bubbles.delete(bubble.bubble_id);
-        lastCheckpoints.delete(bubble.bubble_id);
+        lastCheckpoints.delete(bubble.chain_id);
       }
     }
   }
@@ -846,19 +883,21 @@ export function createPhysicsBridge({
    * arrived from; receipts from any worker other than the bubble's current one, for an
    * unknown bubble, or naming machines that are not members of the bubble are rejected.
    */
-  function handleCheckpoint(msg, { worker = null } = {}) {
+  function handleCheckpoint(msg, { worker = null, bubble: explicitBubble = null } = {}) {
     const valid = validateCheckpointReceipt(msg);
     if (!valid.ok) {
       return refuseReceipt('invalid_receipt', valid.errors);
     }
 
-    const bubble = bubbles.get(msg.bubble_id);
-    if (!bubble) {
+    if (!explicitBubble) {
       const opening = openingBubbles.get(msg.bubble_id);
       if (opening && (!worker || opening.worker_id === worker.worker_id)) {
         if (opening.buffered.length < MAX_PENDING_SETTLES) opening.buffered.push(msg);
         return { ok: false, error: 'bubble_opening', deferred: true };
       }
+    }
+    const bubble = explicitBubble || bubbles.get(msg.bubble_id);
+    if (!bubble) {
       events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'unknown_bubble' });
       return refuseReceipt('unknown_bubble', [`no bubble ${msg.bubble_id} on this server`]);
     }
@@ -878,9 +917,11 @@ export function createPhysicsBridge({
         : ['machine listed twice']);
     }
 
-    // Receipts chain: after the last settled one, or after the last one still waiting to settle.
-    const queue = pendingSettles.get(msg.bubble_id);
-    const prev = queue?.length ? queue[queue.length - 1].msg : (lastCheckpoints.get(msg.bubble_id) || null);
+    // Receipts chain per worker run (chain_id): after the last settled one, or after the last
+    // one still waiting to settle, so a retiring bubble's 503 retry never collides with a rebuild.
+    const chainKey = bubble.chain_id;
+    const queue = pendingSettles.get(chainKey);
+    const prev = queue?.length ? queue[queue.length - 1].msg : (lastCheckpoints.get(chainKey) || null);
     const seqCheck = validateCheckpointSequence(prev, msg);
     if (!seqCheck.ok) {
       events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'sequence_violation', errors: seqCheck.errors });
@@ -906,37 +947,37 @@ export function createPhysicsBridge({
         return refuseReceipt('settle_backlog', [`${queue.length} receipts already waiting to settle`]);
       }
       queue.push(item);
-      return drainPendingSettles(msg.bubble_id, item);
+      return drainPendingSettles(chainKey, item);
     }
     const res = settleReceipt(item);
     if (res.retry) {
-      pendingSettles.set(msg.bubble_id, [item]);
-      scheduleSettleRetry(msg.bubble_id);
+      pendingSettles.set(chainKey, [item]);
+      scheduleSettleRetry(chainKey);
       return { ok: false, error: res.error, deferred: true };
     }
     return res;
   }
 
-  function scheduleSettleRetry(bubbleId) {
-    if (closed || settleRetryTimers.has(bubbleId)) return;
+  function scheduleSettleRetry(chainKey) {
+    if (closed || settleRetryTimers.has(chainKey)) return;
     const timer = setTimeout(() => {
-      settleRetryTimers.delete(bubbleId);
-      drainPendingSettles(bubbleId);
+      settleRetryTimers.delete(chainKey);
+      drainPendingSettles(chainKey);
     }, SETTLE_RETRY_MS);
     timer.unref?.();
-    settleRetryTimers.set(bubbleId, timer);
+    settleRetryTimers.set(chainKey, timer);
   }
 
   /** Settle queued receipts in order; stop at the first that must wait again. */
-  function drainPendingSettles(bubbleId, want = null) {
-    const queue = pendingSettles.get(bubbleId);
+  function drainPendingSettles(chainKey, want = null) {
+    const queue = pendingSettles.get(chainKey);
     if (!queue) return null;
     let wantResult = null;
     while (queue.length > 0) {
       const item = queue[0];
       const res = settleReceipt(item);
       if (res.retry) {
-        scheduleSettleRetry(bubbleId);
+        scheduleSettleRetry(chainKey);
         if (!wantResult && want) wantResult = { ok: false, error: res.error, deferred: true };
         break;
       }
@@ -944,17 +985,23 @@ export function createPhysicsBridge({
       if (item === want) wantResult = res;
       if (!res.ok) break; // settle_failed already cleared the queue and the chain
     }
-    if (queue.length === 0 && pendingSettles.get(bubbleId) === queue) pendingSettles.delete(bubbleId);
+    if (queue.length === 0 && pendingSettles.get(chainKey) === queue) pendingSettles.delete(chainKey);
     return wantResult;
   }
 
   function settleFailed(item, err) {
     const { msg, bubble } = item;
+    const chainKey = bubble.chain_id;
     const message = String(err?.message ?? err);
     events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'settle_failed', message });
     // The worker's state no longer matches the world: drop the chain and rebuild on wake.
-    lastCheckpoints.delete(msg.bubble_id);
-    pendingSettles.delete(msg.bubble_id);
+    lastCheckpoints.delete(chainKey);
+    pendingSettles.delete(chainKey);
+    const timer = settleRetryTimers.get(chainKey);
+    if (timer) {
+      clearTimeout(timer);
+      settleRetryTimers.delete(chainKey);
+    }
     bubble.resync = true;
     bubble.diverged = true;
     if (bubble.status === 'active') hibernateBubble(msg.bubble_id).catch(() => {});
@@ -1132,8 +1179,12 @@ export function createPhysicsBridge({
       recordReplay(m.id, envelopeRecord);
     }
 
-    // Commit idempotency cursor ONLY after settlement succeeds
-    lastCheckpoints.set(msg.bubble_id, msg);
+    // Commit idempotency cursor ONLY after settlement succeeds, and only if this run is still current.
+    if (bubbles.get(msg.bubble_id) === bubble) {
+      lastCheckpoints.set(bubble.chain_id, msg);
+    } else {
+      lastCheckpoints.delete(bubble.chain_id);
+    }
     events.emit('checkpoint', { receipt: msg, settlements, thermalSamples, envelope: envelopeRecord });
 
     return { ok: true, settlements, thermalSamples, envelope: envelopeRecord };
@@ -1489,8 +1540,24 @@ export function createPhysicsBridge({
     wakeMachine,
     sweepIdleBubbles,
     handleCheckpoint,
-    retryPendingSettles: (bubbleId) => drainPendingSettles(bubbleId),
-    pendingSettleCount: (bubbleId) => pendingSettles.get(bubbleId)?.length ?? 0,
+    retryPendingSettles: (bubbleId) => {
+      let last = null;
+      for (const [chainKey, queue] of [...pendingSettles.entries()]) {
+        if (queue[0]?.msg?.bubble_id === bubbleId) {
+          last = drainPendingSettles(chainKey);
+        }
+      }
+      return last;
+    },
+    pendingSettleCount: (bubbleId) => {
+      let total = 0;
+      for (const queue of pendingSettles.values()) {
+        for (const item of queue) {
+          if (item.msg.bubble_id === bubbleId) total += 1;
+        }
+      }
+      return total;
+    },
     activeControlHandles: (machineId) => activeCtrlHandles.get(machineId)?.size ?? 0,
     closeControlHandles,
     setControlMode,

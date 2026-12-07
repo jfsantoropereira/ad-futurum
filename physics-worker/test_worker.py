@@ -528,6 +528,60 @@ class TestPhysicsWorker(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_09_hibernate_preserves_newer_route_and_membership_rebuild(self) -> None:
+        """Hibernating an old bubble leaves a newer destination route intact, and rebuilding with a new machine works."""
+        from server import PhysicsWorkerServer
+
+        srv = PhysicsWorkerServer(host="127.0.0.1", port=0, token="t", pace_realtime=False)
+        try:
+            srv.open_bubble(
+                {
+                    "bubble_id": "jezero-old",
+                    "site": "jezero",
+                    "center": [0, 0],
+                    "t_start_ms": 1796585000000,
+                    "machines": [{"id": "m-fly", "pos": [0, 0], "control_mode": "brake_hold"}],
+                }
+            )
+            srv.open_bubble(
+                {
+                    "bubble_id": "korolev-new",
+                    "site": "korolev",
+                    "center": [0, 0],
+                    "t_start_ms": 1796585001000,
+                    "machines": [{"id": "m-fly", "pos": [0, 0], "control_mode": "brake_hold"}],
+                }
+            )
+            self.assertEqual(srv._machine_to_bubble.get("m-fly"), "korolev-new")
+
+            # Hibernating the stale origin bubble must not remove the destination route.
+            hib = srv.hibernate_bubble("jezero-old")
+            self.assertTrue(hib["ok"])
+            self.assertEqual(srv._machine_to_bubble.get("m-fly"), "korolev-new")
+
+            # Rebuilding a hibernated 1-machine bubble into a 2-machine bubble without a snapshot succeeds.
+            hib2 = srv.hibernate_bubble("korolev-new")
+            self.assertTrue(hib2["ok"])
+            rebuilt = srv.open_bubble(
+                {
+                    "bubble_id": "korolev-new",
+                    "site": "korolev",
+                    "center": [0, 0],
+                    "t_start_ms": 1796585002000,
+                    "machines": [
+                        {"id": "m-fly", "pos": [0, 0], "control_mode": "brake_hold"},
+                        {"id": "m-add", "pos": [4, 0], "control_mode": "brake_hold"},
+                    ],
+                }
+            )
+            self.assertEqual(rebuilt["machines"], ["m-fly", "m-add"])
+            hib3 = srv.hibernate_bubble("korolev-new")
+            self.assertTrue(hib3["ok"])
+            self.assertEqual(len(hib3["final_checkpoint"]["machines"]), 2)
+        finally:
+            for bid in list(srv._bubbles.keys()):
+                srv.hibernate_bubble(bid)
+
 
 if __name__ == "__main__":
     print(f"Running Ad Futurum V3 Physics Worker tests on arch={detect_arch()} platform={sys.platform} mujoco={mujoco.__version__}")
