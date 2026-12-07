@@ -1,0 +1,15 @@
+== A close with one bad ship among good ones (a copy of adf-20261130T2000Z.db; ADF_DEV_PLACE=1 on this copy only)
+bia ship 1: load 1x battery-bank.json: 200
+CenatoPork ship 2: load 1x battery-bank.json: 200
+CenatoPork ship 2: load 1x starter-buggy.json: 200
+iohollow ship 1: load 1x battery-bank.json: 200
+iohollow ship 1: load 4x fold-array.json: 200
+Prime saves the Pup design (200) and parks one at the first spot [750,-3450]: 201 {"time":1796071627607,"thing":{"id":"dev-824e65f7-8fd8-4ff0-85e9-4fdf928f6de1","site":"jezero","name":"Pup","kind":"machine","owner":{"id":"9f46ac06-d678-44bf-a
+this copy's close moved to 2026-11-30T20:48:07.652Z
+landed: CenatoPork#2, iohollow#1; refused: [{"ship":"bia#1","reason":"landing_occupied"}]
+the server log: ["landing: 1 ship(s) refused by the world and left in transit: [{\"ship_id\":\"d50b6c4bcdb4d39c718616e6e36bf9be\",\"reason\":\"landing_occupied\"}]","landing: 2 landed, 0 waiting, 12 empty, 0 pieces kept"]
+landings rows: [["CenatoPork#2","spot 1"],["iohollow#1","spot 2"]]; plots 2
+bia's ship 1 after the close: {"number":1,"site":"jezero","mode":"bay","version":1,"pieces":1,"created_at":"2026-11-26T11:29:51.318Z"} (still in transit, its hold kept)
+the exhibit after the landing: 14 events in 20 s
+a restart: landings 2, windows 1
+end: integrity ok, foreign keys 0

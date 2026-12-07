@@ -1,0 +1,21 @@
+== The close of the window, on a copy of adf-20261130T2000Z.db: iohollow loads a small hold; only this copy's close moves
+load 1x battery-bank.json: 200, mass 15242 kg, fits true, plot {"fits":true,"placed":1}
+load 4x fold-array.json: 200, mass 16305 kg, fits true, plot {"fits":true,"placed":5}
+load 1x starter-buggy.json: 200, mass 16527 kg, fits true, plot {"fits":true,"placed":6}
+with the real close the landing time reserved at the first start is the close itself: [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042,"set_at":1796071408492}]; landings 0
+this copy's close moved to 2026-11-30T20:45:02.033Z
+restart: answering after 0.67 s; landing_times [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042},{"closes_at":"2026-11-30T20:45:02.033Z","time":1796071502033}]
+loading before the close: 200 (the window is still open)
+landed: window 2026-11-30T20:45:02.033Z at 2026-11-30T20:45:02.033Z: {"landed":["caf414a5a95d6afd8c01ca3b5845ebf7"],"waiting":[],"empty":["d50b6c4bcdb4d39c718616e6e36bf9be","e16e8d17c72e2f2d59c9229a89007fda","7023ae0aad8da29cf62a1076c4c4754d","d8a6f41d853d4f813c340d4b277b8484","930af7439b378a7c7562f514feb48a59","76385aaa0162f6acd525ee140f336c87","97ffc5869c190c9e920e56b44497f98f","5e761079110ced54390e3b645e43233c","9d0e4caf43601523df8d871a137c8cf7","469092b10b84f363257aefd2197fce91","05e3ac7d9bf550137e5b4eaeb2f92a5b","6bedf9d672438abfa21eb2c873dae7e8","9febe105abc4ad614e98a0a46d3726b0","b99545cf505ed12f6c4ccd4d5fb6faf5"],"kept":[]}
+   plot-caf414a5a95d6afd8c01ca3b5845ebf7 at spot 0: 7 things [["ship",[796,-3450]],["1",[778,-3492]],["2",[743.5,-3492]],["3",[709,-3492]],["4",[778,-3489]],["5",[806,-3430]],["6",[805,-3437]]]
+GET /api/land: {"time":1796071502601,"parcels":[{"id":"plot-caf414a5a95d6afd8c01ca3b5845ebf7","kind":"plot","owner":{"id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","name":"iohollow"},"rect":[690,-3510,810,-3390],"open":false,"ship":1}]}
+GET /api/machines: 200 land-caf414a5a95d6afd8c01ca3b5845ebf7-5 idle
+GET /api/balances/me at Jezero: balance 1.7690 GJ, bank 1.7690 GJ (the stock bank holds 5.8968 GJ full; 30% is 1.7690 GJ)
+machine land-caf414a5a95d6afd8c01ca3b5845ebf7-5: battery 4586.4 Wh of 15288.0 Wh (30.0%)
+GET /api/manifest?ship=1 add after landing: {"error":"window_closed"}
+Pup out to 816,-3430: program 200; stopped/done at 816,-3430
+Pup back to 806,-3430: program 200; stopped/done at 806,-3430
+GET /api/sites/jezero/books after the landing: 200 {"site":"jezero","last_audit":null,"verdict":"pending","violations":[],"checked_through_seq":0,"ledger_progress":null,"books_errors":[],"deadlines_deferred":[],"grid_links_stopped":[]}
+a restart after the landing: answering after 0.57 s; landings 1, windows 1, plots 1
+end: integrity ok, foreign keys 0; stop took 0.05 s
+server log warnings: ["landing: 1 landed, 0 waiting, 14 empty, 0 pieces kept"]

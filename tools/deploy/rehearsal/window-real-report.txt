@@ -1,0 +1,14 @@
+== The close of the window, on a copy of adf-20261130T2000Z.db: the real holds; only this copy's close moves
+the real holds, untouched: []
+with the real close the landing time reserved at the first start is the close itself: [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042,"set_at":1796071530540}]; landings 0
+this copy's close moved to 2026-11-30T20:47:01.761Z
+restart: answering after 0.62 s; landing_times [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042},{"closes_at":"2026-11-30T20:47:01.761Z","time":1796071621761}]
+landed: window 2026-11-30T20:47:01.761Z at 2026-11-30T20:47:01.761Z: {"landed":[],"waiting":[],"empty":["d50b6c4bcdb4d39c718616e6e36bf9be","85074418863e8d3fea5dac4f16e6fb42","8411f112fb8b8129968168714545ccc0","d8a6f41d853d4f813c340d4b277b8484","b66de36ca26f43e0a58d1dfd6b85c960","05b15a9839ee4f3c94c3be5f7795a251","97ffc5869c190c9e920e56b44497f98f","ace7e13f63ce7ce8be35299c4f9c5ae3","f27fb12ffdc0728e0db42a93cd47e79a","469092b10b84f363257aefd2197fce91","df545fb98de692c72c5801ebd15b9349","2bc33a2d2acded7c88f31d461678fe2f","caf414a5a95d6afd8c01ca3b5845ebf7","de0e3cd819ec8051c8aab20876ec8f1d","70b2c1a8140986fedd7002399e32cbd7"],"kept":[]}
+GET /api/land: {"time":1796071622541,"parcels":[]}
+GET /api/machines: 200 
+GET /api/balances/me at Jezero: balance 0.0000 GJ, bank 0.0000 GJ (the stock bank holds 5.8968 GJ full; 30% is 1.7690 GJ)
+GET /api/manifest?ship=1 add after landing: {"error":"window_closed"}
+GET /api/sites/jezero/books after the landing: 200 {"site":"jezero","last_audit":null,"verdict":"pending","violations":[],"checked_through_seq":0,"ledger_progress":null,"books_errors":[],"deadlines_deferred":[],"grid_links_stopped":[]}
+a restart after the landing: answering after 0.57 s; landings 0, windows 1, plots 0
+end: integrity ok, foreign keys 0; stop took 0.04 s
+server log warnings: ["landing: 0 landed, 0 waiting, 15 empty, 0 pieces kept"]

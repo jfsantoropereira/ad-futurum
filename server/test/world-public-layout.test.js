@@ -84,7 +84,8 @@ test('three public reactors a site are seeded as PUBLIC’s placements of the st
 test('every landing spot reaches a public reactor: the file says which, and the nearest is within a drive', () => {
   for (const site of SITES) {
     const { spots, public_reactors: { positions }, rejected, rules } = landings[site];
-    assert.ok(spots.length >= 50, `${site}: ${spots.length} spots`);
+    // (Korolev is a curated cluster of 15 under the glacier wall.)
+    assert.ok(spots.length >= (site === 'korolev' ? 15 : 50), `${site}: ${spots.length} spots`);
     for (const spot of spots) {
       // (tools/landing/reach.mjs drove a small machine and a large one there and back on a bare charge and go_to)
       assert.ok(spot.reactors.length >= 1 && spot.reactors.every((n) => Number.isInteger(n) && positions[n - 1]) && new Set(spot.reactors).size === spot.reactors.length, spot.id);

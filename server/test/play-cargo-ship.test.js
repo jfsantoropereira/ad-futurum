@@ -31,12 +31,10 @@ test('design_get says whether a stock design can ever ship, and why not (B1)', a
   assert.equal(reactor.can_ship, false);
   assert.equal(reactor.cannot_ship.code, 'plot_full');
   assert.match(reactor.cannot_ship.reason, /keep-out radius of 200 m does not fit a 120 m landing plot, which takes keep-outs up to 59 m/);
-  const kestrel = await get('aircraft.json');
-  assert.deepEqual([kestrel.can_ship, kestrel.cannot_ship.code], [false, 'folding_required']);
   const array = await get('solar-array.json');
   assert.deepEqual([array.can_ship, array.cannot_ship.code], [false, 'footprint']);
   assert.match(array.cannot_ship.reason, /fits neither the bay \(8 m across, 17\.24 m high\) nor a pallet/);
-  for (const file of ['fold-array.json', 'battery-bank.json', 'starter-digger.json', 'solar-tower.json']) {
+  for (const file of ['fold-array.json', 'battery-bank.json', 'starter-digger.json', 'starter-flyer.json', 'solar-tower.json']) {
     const design = await get(file);
     assert.equal(design.can_ship, true, file);
     assert.equal(design.cannot_ship, undefined, file);
@@ -68,7 +66,7 @@ test('design_list rows carry what an agent picks a design by, and can_ship, in a
   const row = (file) => designs.find(({ id }) => id === store.seededDesign(file).id);
   const caps = ({ battery_Wh, solar_W, reactor_W, hopper_m3, drive_W, dig_m3_h, can_ship }) => ({ battery_Wh, solar_W, reactor_W, hopper_m3, drive_W, dig_m3_h, can_ship });
   assert.deepEqual(caps(row('battery-bank.json')), { battery_Wh: 1638000, solar_W: 0, reactor_W: 0, hopper_m3: 0, drive_W: 0, dig_m3_h: 0, can_ship: true });
-  assert.deepEqual(caps(row('starter-digger.json')), { battery_Wh: 19656, solar_W: 0, reactor_W: 0, hopper_m3: 0.37, drive_W: 4800, dig_m3_h: 53.3, can_ship: true });
+  assert.deepEqual(caps(row('starter-digger.json')), { battery_Wh: 55037, solar_W: 0, reactor_W: 0, hopper_m3: 1.06, drive_W: 12000, dig_m3_h: 200, can_ship: true });
   assert.deepEqual(caps(row('reactor-unit.json')), { battery_Wh: 0, solar_W: 0, reactor_W: 40000, hopper_m3: 0, drive_W: 0, dig_m3_h: 0, can_ship: false });
   assert.equal(row('reactor-unit.json').cannot_ship.code, 'plot_full');
   assert.equal(row('solar-array.json').solar_W, 33600);
@@ -92,7 +90,7 @@ test('a cold design_list reads nothing per row beyond the row: capabilities and 
   // A fresh game: every cache is cold.
   const game = makeGame(store, { emit() {} }, () => 'http://test');
   const { designs } = await game.list({ limit: '100' }, null);
-  assert.ok(designs.length > 40);
+  assert.ok(designs.length > 35);
   assert.equal(calls.designSummary, 0);
   assert.equal(calls.designStatsJson, 0);
   // The Starship's own description, once, for the plot every check lays out.

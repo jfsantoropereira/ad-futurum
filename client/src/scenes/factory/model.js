@@ -112,7 +112,7 @@ export function createModel(rec, opt = {}) {
   holder.add(frame); anim.add(holder);
 
   const deployed = stateBox(stats, 'deployed');
-  const hasStates = !!stats?.states?.stowed && design.parts.some((p) => p?.stowed);
+  const hasStates = !!stats?.states?.stowed && Array.isArray(design.parts) && design.parts.some((p) => p?.stowed);
   const stowed = hasStates ? stateBox(stats, 'stowed') : deployed;
 
   // per part: deployed pose, stowed pose; packed fabric gets its folded box

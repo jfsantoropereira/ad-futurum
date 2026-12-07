@@ -1,0 +1,28 @@
+backup /home/admin/adf-backups/hourly/adf-20261130T0000Z.db
+copy   /srv/workspaces/personal/scratch/adf-market/data/landing/manifest/adf.db
+
+== 5 players, their ships through the manifest
+bia#1 (bay, v0): empty; plot fits true, placed 0, unplaced [] [5.4 ms]
+bia#2 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.1 ms]
+bia#3 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+test#1 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+test#2 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.1 ms]
+test#3 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+Prime#1 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+Prime#2 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+Prime#3 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.1 ms]
+CenatoPork#1 (pallets, v21): empty; plot fits true, placed 0, unplaced [] [0.2 ms]
+CenatoPork#2 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.1 ms]
+CenatoPork#3 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+iohollow#1 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+iohollow#2 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+iohollow#3 (bay, v0): empty; plot fits true, placed 0, unplaced [] [0.0 ms]
+
+holds after every read: unchanged
+
+iohollow#3 add 1 Pup: plot fits true, room for Pup +239
+iohollow#3 add 1 Fold array: room for 79 more Fold arrays
+iohollow#3 add 80 Fold arrays: 409 plot_full [{"design_id":"884f3595bac0","qty":80,"reason":"plot_full"}]
+iohollow#3 after the refusal: 1x Fold array, 1x Pup; version 2
+
+integrity ok, foreign keys 0 problems

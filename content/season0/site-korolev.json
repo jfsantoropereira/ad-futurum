@@ -1,7 +1,7 @@
 {
   "format": "adf-site/2",
   "site": "korolev",
-  "note": "Trial run: bare Korolev map (Season 0 founder base stripped; 3 public reactors and 66 landing spots remain).",
+  "note": "Glacier-wall landing cluster: 15 landing plots on the old base flats under the polar ice cliff, and 3 public reactors on the plain beside them (content/landing/korolev.json).",
   "frame": "site frame: origin at the site centre, +X east, +Z south, metres; rot_y counter-clockwise seen from above, 0 points a design's +X east",
   "datum": "heights (y, h0, floor_y, crest_y, profile) are shared/terrain ground heights at this site, metres; a placement's or machine's y is the ground under its middle once the layout's pads are graded",
   "placements": [],
@@ -15,63 +15,132 @@
   "beacons": [],
   "machines": [],
   "feeds": [],
+  "landing": {
+    "gate": [
+      1395,
+      -1156
+    ],
+    "fleet_spots": [
+      [
+        1600,
+        -1220
+      ],
+      [
+        1460,
+        -1080
+      ],
+      [
+        1320,
+        -940
+      ],
+      [
+        1740,
+        -1220
+      ],
+      [
+        1600,
+        -1080
+      ],
+      [
+        1460,
+        -940
+      ],
+      [
+        1320,
+        -800
+      ],
+      [
+        1180,
+        -660
+      ],
+      [
+        1880,
+        -1220
+      ],
+      [
+        1740,
+        -1080
+      ],
+      [
+        1600,
+        -940
+      ],
+      [
+        1460,
+        -800
+      ],
+      [
+        1320,
+        -660
+      ],
+      [
+        1180,
+        -520
+      ],
+      [
+        2020,
+        -1220
+      ]
+    ],
+    "note": "15 plots on the old base flats under the glacier wall: a 140 m grid (20 m lanes between the 120 m plots) in rows stepping back from the cliff, 160-410 m from the ice edge; the gate sits between the first row and the wall, so the plots nearest the wall are given out first"
+  },
   "extent": {
-    "cx": 10,
-    "cz": 2785,
+    "cx": 1600,
+    "cz": -850,
     "range": 3500
   },
   "views": {
     "base": {
       "target": [
-        10,
-        2785
+        1370,
+        -1150
       ],
-      "yaw": 35,
-      "pitch": 24,
-      "dist": 680,
-      "fov": 48,
+      "yaw": 140,
+      "pitch": 6,
+      "dist": 950,
+      "fov": 54,
       "land": {
         "target": [
-          10,
-          2785
+          1370,
+          -1150
         ],
-        "yaw": 35,
-        "pitch": 20,
-        "dist": 620,
-        "fov": 40
+        "yaw": 140,
+        "pitch": 5.5,
+        "dist": 950,
+        "fov": 44
       },
       "at": [
-        10,
-        2785
+        1525,
+        -959
       ],
       "r": 520,
-      "note": "over the 10-ship polar colony cluster in Korolev"
+      "note": "across the 15-plot landing cluster and the public reactors to the glacier wall behind them"
     },
     "reactors": {
       "target": [
-        0,
-        2500
+        1750,
+        -675
       ],
-      "yaw": 40,
-      "pitch": 16,
+      "yaw": 135,
+      "pitch": 12,
       "dist": 240,
-      "fov": 44,
+      "fov": 46,
       "land": {
         "target": [
-          0,
-          2500
+          1750,
+          -675
         ],
-        "yaw": 40,
-        "pitch": 14,
-        "dist": 200,
-        "fov": 36
+        "yaw": 135,
+        "pitch": 10,
+        "dist": 210,
+        "fov": 40
       },
       "at": [
-        0,
-        2500
+        1750,
+        -675
       ],
       "r": 220,
-      "note": "public reactor 2 beside the polar colony"
+      "note": "public reactor 2, the plots and the glacier wall behind it"
     }
   }
 }

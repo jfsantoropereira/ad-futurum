@@ -8,8 +8,8 @@
 // an owner of its own with its ship at the centre, and every plot closed to
 // everyone else, which is the field at its fullest. On every spot, for each
 // reactor, a small machine and a large one (DESIGNS) stand beside the ship
-// with four fifths of a battery (a full one has nothing to charge, and the
-// step is done where it stands), and are given what a player would give:
+// with four fifths of what a public reactor charges a battery to (a fuller one
+// has nothing to charge there: the step stops where it stands, public_charge_cap), and are given what a player would give:
 // `charge <reactor>`, and when that has brought them into charge range,
 // `go_to` the place they started from. A spot reaches a reactor when
 // both machines did both. The file is then written through spots.mjs: a spot
@@ -27,6 +27,7 @@ import { SITES } from '../../server/input.js';
 import { computeDesign } from '../../shared/design.js';
 import { machineModel } from '../../shared/sim/model.js';
 import { PROGRAM_LIMITS } from '../../shared/sim/program.js';
+import { PUBLIC } from '../../shared/constants.js';
 import { candidates, makeSpots, spotsText } from './spots.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -36,7 +37,7 @@ const sites = process.argv.slice(2).filter((_, i) => !taken.includes(i + 2));
 const MINUTES = Number(opt('minutes', 240)), OUT = opt('out', path.join(ROOT, 'data/landing'));
 // A small machine and a large one: a spot reaches a reactor when both do.
 const DESIGNS = ['starter-buggy.json', 'hauler.json'];
-const START = Date.UTC(2026, 11, 10, 2), STEP_MS = 10000;
+const START = Date.UTC(2026, 11, 10, 2), STEP_MS = 10000, FILL = 0.8 * PUBLIC.max_charge_fraction;
 const content = path.join(ROOT, 'content/season0');
 const designs = DESIGNS.map((file) => { const d = JSON.parse(readFileSync(path.join(content, file), 'utf8')), stats = computeDesign(d); return { file, stats, model: machineModel(stats, d) }; });
 const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]), r2 = (v) => Math.round(v * 100) / 100;
@@ -75,8 +76,8 @@ for (const { site, c } of work) {
       // Each in its own place along the plot's south side, clear of the ship.
       const pos = [spot.pos[0] + (n * designs.length + d - 2.5) * 12, spot.pos[1] + half - 14].map(r2);
       const id = `reach-${spot.id}-${n + 1}-${d + 1}`, source = publicReactorId(site, n + 1);
-      things.push(newThing({ id, site, owner, design_id: store.seededDesign(design.file).id, name: id, pos, battery_Wh: 0.8 * design.stats.perf.battery_Wh, time, program: [{ kind: 'charge', source }] }));
-      machines.push({ id, site, owner, spot: spot.id, reactor: n + 1, at, design, source, from: pos, full: 0.8 * design.stats.perf.battery_Wh, capacity: design.stats.perf.battery_Wh, phase: 'there',
+      things.push(newThing({ id, site, owner, design_id: store.seededDesign(design.file).id, name: id, pos, battery_Wh: FILL * design.stats.perf.battery_Wh, time, program: [{ kind: 'charge', source }] }));
+      machines.push({ id, site, owner, spot: spot.id, reactor: n + 1, at, design, source, from: pos, full: FILL * design.stats.perf.battery_Wh, capacity: design.stats.perf.battery_Wh, phase: 'there',
         // (in charge range: outside the keep-out, within the range beyond the two hulls)
         range: c.keep_out_m + design.model.radius_m + PROGRAM_LIMITS.charge_range_m + 0.01 });
     }));

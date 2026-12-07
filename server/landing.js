@@ -314,6 +314,7 @@ function arrange(pieces, starship, rules) {
       for (let i = cursor.get(r) ?? 0; i < spots.length; i++) {
         const [s, t] = spots[i];
         if (!(s - r >= inset && t - r >= inset && s + r <= side - inset && t + r <= side - inset && wayOut(r, deepFor(t)).has(s + ',' + t) &&
+          !blocker([s - r, t - r, s + r, t + r]) &&
           fixed.every((f) => Math.hypot(f.s - s, f.t - t) >= f.R + r + 0.25) &&
           machines.every((m) => Math.hypot(m.s - s, m.t - t) >= m.R + r + gap))) continue;
         if (first < 0) first = i;
@@ -340,7 +341,10 @@ function arrange(pieces, starship, rules) {
 
   // Behind the band, or behind the deepest way out a machine past the lane zone needs.
   const deepest = Math.max(0, ...machines.map((m) => m.deep));
-  const denseStart = !band ? 0 : deepest > T1 + bandWidth + clear + 1e-9 ? deepest + clear : band[3] + clear;
+  const denseStart = !band ? 0 : Math.max(
+    deepest > T1 + bandWidth + clear + 1e-9 ? deepest + clear : band[3] + clear,
+    ...machines.map((m) => m.t + m.R + gap),
+  );
   // The dense block: columns from the lane inwards, like next to like.
   dense.sort((a, b) => (b.fp[2] - b.fp[0]) * (b.fp[3] - b.fp[1]) - (a.fp[2] - a.fp[0]) * (a.fp[3] - a.fp[1]) ||
     compare(a.design_id, b.design_id) || a.n - b.n);

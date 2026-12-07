@@ -8,7 +8,7 @@ import { STARSHIP } from '../../shared/constants.js';
 import { packLoad } from '../../shared/packer.js';
 import { startServer } from '../../server/index.js';
 
-const backups = (process.env.ADF_BACKUPS || 'backups/hourly');
+const backups = '/home/admin/adf-backups/hourly';
 const files = await Promise.all((await readdir(backups)).filter((name) => name.endsWith('.db'))
   .map(async (name) => ({ name, time: (await stat(path.join(backups, name))).mtimeMs })));
 assert.ok(files.length, 'No hourly backup found');

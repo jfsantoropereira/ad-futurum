@@ -1,0 +1,110 @@
+== Two holds land and trade power over the site grid (a copy of adf-20261130T2000Z.db; sessions made on the copy only)
+iohollow ship 1: load 1x battery-bank.json: 200, 15242 kg, plot placed 1
+iohollow ship 1: load 60x fold-array.json: 200, 31195 kg, plot placed 61
+CenatoPork ship 2: load 1x battery-bank.json: 200, 15242 kg, plot placed 1
+CenatoPork ship 2: load 1x fabricator.json: 200, 21638 kg, plot placed 2
+bia ship 1: load 1x battery-bank.json: 200, 15242 kg, plot placed 1
+this copy's close moved to 2026-11-30T20:44:27.796Z; the server restarted with ADF_GRID=off; waiting for the landing
+landed: 3 ships; iohollow's bank land-caf414a5a95d6afd8c01ca3b5845ebf7-61, CenatoPork's bank land-bc11f943fe912a986b7f3c4b25bf619a-2 and fabricator land-bc11f943fe912a986b7f3c4b25bf619a-1
+balances after landing (both banks landed at 30%): bia balance 1.7690 GJ (bank 1.7690, title 0.0000); iohollow balance 1.7690 GJ (bank 1.7690, title 0.0000); CenatoPork balance 1.7690 GJ (bank 1.7690, title 0.0000)
+with ADF_GRID=off, iohollow posts a sell offer: 409 {"error":"grid_off"}
+with ADF_GRID=off, iohollow asks to redeem: 409 {"error":"grid_off"}
+with ADF_GRID=off after the landing: GET /api/sites/jezero/books 200: last audit null, verdict pending, violations [], scanned -, -; books_errors [], deadlines_deferred [], grid_links_stopped []
+landings 3; stopping to turn the grid on
+server started with ADF_GRID unset (the grid on): answering after 0.57 s
+iohollow posts a sell offer of surplus generation, 3 GJ at 0.4 J/J: 201 {"id":1,"site":"jezero","kind":"energy_sell","owner_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","time":1796071469175,"expires":1796330669160,"asset_kind":null,"asset_id":null,"started":null,"parent_id":null,"source":"surplus","J":3000000000,"remaining_J":3000000000,"price_mJ_per_J":400,"links":[],"mJ":3000000000000,"remaining_mJ":3000000000000}
+CenatoPork links its bank to it for 2 GJ: 200 {"id":1,"site":"jezero","kind":"energy_sell","owner_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","time":1796071469175,"expires":1796330669160,"asset_kind":null,"asset_id":null,"started":null,"parent_id":null,"source":"surplus","J":3000000000,"remaining_J":3000000000,"price_mJ_per_J":400,"links":[{"id":2,"started":1796071469179,"taker_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","source":"surplus","int
+CenatoPork posts a buy offer into its bank, 1 GJ at 0.5 J/J: 201 {"id":3,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469184,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":1000000000,"remaining_J":1000000000,"p
+iohollow links its bank to the buy offer for 1 GJ: 200 {"id":3,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469184,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":1000000000,"remaining_J":1000000000,"p
+CenatoPork posts a second buy offer into its bank, 400 MJ at 0.6 J/J: 201 {"id":5,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469188,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":400000000,"remaining_J":400000000,"pri
+iohollow links its bank to it for 200 MJ: 200 {"id":5,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469188,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":400000000,"remaining_J":400000000,"pri
+bia links its bank to the same offer for 200 MJ: 200 {"id":5,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469188,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":400000000,"remaining_J":400000000,"pri
+the power book: {"site":"jezero","time":1796071469191,"orders":[{"id":5,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796071469188,"expires":1796330669160,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":400000000,"remaining_J":400000000,"price_mJ_per_J":600,"held_J":0,"links":[{"id":6,"started":1796071469189,"taker_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","source":"land-caf414a5a95d6afd8c01ca3b5845ebf7-61","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","seller":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","buyer":"dd57fda3-8540-4fad-82ec-0dc3d878adca","limit_mJ":200000000000,"sent_mJ":0,"received_mJ":0},{"id":7,"started":1796071469190,"taker_id":"066d0196-fad7-4d0a-8ce5-933218c23940","s
+balances with the holds: bia balance 1.7690 GJ (bank 1.7690, title 0.0000); iohollow balance 1.7690 GJ (bank 1.7690, title 0.0000); CenatoPork balance 1.7690 GJ (bank 1.7690, title 0.0000)
+server stopped (0.03 s); the world continues on a simulated clock (tools/deploy/grid-run.mjs, wired as server/index.js)
+
+== audit probe before the simulated day (the state the real server left; saved as pre-day.db)
+   {"boot":"2026-11-30T20:44:30.156Z","until":"2026-11-30T20:44:30.156Z"}
+   {"end":"2026-11-30T20:44:30.156Z","audit":0,"violations":[]}
+   exit {"code":0,"signal":null}
+
+== run 1: from 2026-11-30T20:44:30.156Z, killed after 4 simulated hours
+   {"boot":"2026-11-30T20:44:30.156Z","until":"2026-12-01T22:44:30.156Z"}
+   11-30T21:00: delivery 4 rows 822.2 MJ; banks MJ {"CenatoPork":3169,"iohollow":436,"bia":1547}
+   11-30T22:00: no ledger rows; banks MJ {"CenatoPork":3169,"iohollow":436,"bia":1547}
+   11-30T23:00: no ledger rows; banks MJ {"CenatoPork":3169,"iohollow":510,"bia":1547}
+   12-01T00:00: no ledger rows; banks MJ {"CenatoPork":3169,"iohollow":1082,"bia":1547}
+   SIGKILL at 2026-12-01T00:00:30.156Z (mid-flow)
+   exit {"code":null,"signal":"SIGKILL"}
+after the kill: integrity ok, foreign keys 0
+
+== audit probe after the kill (boots the killed database, advances nothing)
+   {"boot":"2026-12-01T00:00:30.582Z","until":"1970-01-01T00:00:00.000Z"}
+   {"end":"2026-12-01T00:00:30.582Z","audit":0,"violations":[]}
+   exit {"code":0,"signal":null}
+
+== run 2: a redemption of all CenatoPork owes iohollow (688.9 MJ), from CenatoPork's bank into iohollow's, asked twice; killed after one hour
+   {"boot":"2026-12-01T00:00:30.582Z","until":"2026-12-01T22:44:30.156Z"}
+   {"redeem":{"id":8,"kind":"grid_redeem","J":688888888}}
+   {"again":{"id":8,"kind":"grid_redeem","J":688888888}}
+   12-01T01:00: delivery 1 rows 688.9 MJ; banks MJ {"CenatoPork":2480,"iohollow":2816,"bia":1547}
+   SIGKILL at 2026-12-01T01:00:30.582Z (mid-flow)
+   exit {"code":null,"signal":"SIGKILL"}
+
+== audit probe after the kill
+   {"boot":"2026-12-01T01:00:31.228Z","until":"1970-01-01T00:00:00.000Z"}
+   {"end":"2026-12-01T01:00:31.228Z","audit":0,"violations":[]}
+   exit {"code":0,"signal":null}
+
+== run 3: the same database, to 2026-12-01T22:44:30.156Z
+   {"boot":"2026-12-01T01:00:31.228Z","until":"2026-12-01T22:44:30.156Z"}
+   12-01T02:00: no ledger rows; banks MJ {"CenatoPork":2480,"iohollow":4409,"bia":1547}
+   12-01T03:00: no ledger rows; banks MJ {"CenatoPork":2939,"iohollow":5897,"bia":1547}
+   12-01T04:00: delivery 1 rows 800.0 MJ; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T05:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T06:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T07:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T08:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T09:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T10:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T11:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T12:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T13:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T14:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T15:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T16:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T17:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T18:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T19:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T20:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T21:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T22:00: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   12-01T22:44: no ledger rows; banks MJ {"CenatoPork":4280,"iohollow":5897,"bia":1547}
+   {"end":"2026-12-01T22:44:30.156Z","audit":0,"violations":[]}
+   exit {"code":0,"signal":null}
+
+== audit probe at the end of the simulated runs (boots, advances nothing)
+   {"boot":"2026-12-01T22:44:31.000Z","until":"1970-01-01T00:00:00.000Z"}
+   {"end":"2026-12-01T22:44:31.000Z","audit":0,"violations":[]}
+   exit {"code":0,"signal":null}
+
+== the real server again: answering after 0.58 s
+balances at the end: bia balance 1.6802 GJ (bank 1.5468, title 0.1333); iohollow balance 6.6968 GJ (bank 5.8968, title 0.8000); CenatoPork balance 3.3468 GJ (bank 4.2802, title -0.9333)
+the books at the end: GET /api/sites/jezero/books 200: last audit 2026-12-01T22:14:11.291Z, verdict clean, violations [], scanned 2, 5.2 ms; books_errors [], deadlines_deferred [], grid_links_stopped []
+   order 1 energy_sell: {"id":1,"site":"jezero","kind":"energy_sell","owner_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","time":1796071469175,"expires":1796330669160,"asset_kind":null,"asset_id":null,"started":null,"parent_id":null,"source":"surplus","J":3000000000,"remaining_J":1000000000,"price_mJ_per_J":400,"links":[],"mJ":3000000000000,"remaining_mJ":1000000000000}
+ledger by kind: [{"kind":"delivery","rows":6,"J":2311111111.112,"from":"11-30T20:45","to":"12-01T03:36"}]
+delivery payments by hour (UTC, record, MJ): 11-30T20h #3 555.6, 11-30T20h #5 266.7, 12-01T00h #8 688.9, 12-01T03h #1 800.0
+the deliveries book: 6 power receipts, 1 with par: true, e.g. {"seq":5,"kind":"grid","site":"jezero","time":1796083356047,"sol":54359,"from":1796083230582,"order_id":8,"bank":"land-caf414a5a95d6afd8c01ca3b5845ebf7-61","bank_owner":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","giver_owner":"dd57fda3-8540-4fad-82ec-0dc3d878adca","source":"land-bc11f943fe912a986b7f3c4b25bf619a-2","into_kind":"bank","par":true,"order_kind":"grid_redeem","price_mJ_per_J":1000,"priced_from_mJ":0,"rounding":"floor","given_mJ":688888888889,"delivered_mJ":620000000000,"price_J":688888888
+grid_redeem rows left open: []
+titles at the end: 066d0196-fad7-4d0a-8ce5-933218c23940 133.333 MJ, iohollow 800.000 MJ, CenatoPork -933.333 MJ; sum 0 mJ
+meter, players' and grid kinds summed (MJ): [{"kind":"discharged","MJ":89619.369},{"kind":"grid_in","MJ":3820},{"kind":"grid_loss","MJ":424.444},{"kind":"grid_sent","MJ":4244.444},{"kind":"grid_surplus","MJ":2000},{"kind":"store_loss","MJ":10743.374},{"kind":"stored","MJ":96690.367}]
+the books at the end: GET /api/sites/jezero/books 200: last audit 2026-12-01T22:14:11.291Z, verdict clean, violations [], scanned 2, 5.2 ms; books_errors [], deadlines_deferred [], grid_links_stopped []
+
+== ADF_GRID=off with 1 power orders open: answering after 0.56 s; 0 open now []
+CenatoPork posts a buy offer with the grid off: 409 {"error":"grid_off"}
+with ADF_GRID=off: GET /api/sites/jezero/books 200: last audit 2026-12-01T22:14:11.291Z, verdict clean, violations [], scanned 2, 5.2 ms; books_errors [], deadlines_deferred [], grid_links_stopped []
+ADF_GRID on again: answering after 0.58 s
+CenatoPork posts a buy offer: 201 {"id":9,"site":"jezero","kind":"energy","owner_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","time":1796165077570,"expires":1796251477560,"asset_kind":"thing","asset_id":"land-bc11f943fe912a986b7f3c4b25bf619a-2","started":null,"parent_id":null,"name":"Battery bank","pos":[2087,-3055],"design_id":"f62306c0bc17","into":"land-bc11f943fe912a986b7f3c4b25bf619a-2","J":100000000,"remaining_J":100000000,"pri
+and cancels it: 200 {"id":9,"cancelled":true}
+balances after the switch: bia balance 1.6802 GJ (bank 1.5468, title 0.1333); iohollow balance 6.6968 GJ (bank 5.8968, title 0.8000); CenatoPork balance 3.3468 GJ (bank 4.2802, title -0.9333)
+end: integrity ok, foreign keys 0

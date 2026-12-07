@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const BASE = process.argv[2] || 'http://localhost:4450';
-export const OUT = process.env.OUT || '/tmp/adf-r3-evidence/leftovers/shots';
+export const OUT = process.env.OUT || '/srv/workspaces/personal/scratch/adf-r3-evidence/leftovers/shots';
 export const ADMIN = process.env.ADMIN || 'leftovers-test-admin-key-1234567890';
 fs.mkdirSync(OUT, { recursive: true });
 

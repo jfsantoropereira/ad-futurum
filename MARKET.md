@@ -1,6 +1,10 @@
 # Ad Futurum market: the agreed shape
 
-The economy as built. `docs/ECONOMY.md` says how it is implemented.
+Agreed with the owner on 2026-11-29 (his go: "Go."), and changed with him on
+2026-11-30 after two 100-sol simulations: a site grid, and batteries landing at
+30%; the same day he decided a landing window every two weeks. Built in
+adf-market; docs/ECONOMY.md there says how. Nothing is live yet.
+The earlier proposal is council/2026-11-27/market-synthesis.md.
 
 ## The rules
 

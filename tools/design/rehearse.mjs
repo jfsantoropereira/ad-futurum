@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { computeDesign, DESIGN_STATS_VERSION } from '../../shared/design.js';
 
-const backups = (process.env.ADF_BACKUPS || 'backups/hourly');
+const backups = '/home/admin/adf-backups/hourly';
 const latest = () => readdirSync(backups).filter((name) => /^adf-\d{8}T\d{4}Z\.db$/.test(name)).sort().at(-1);
 const input = process.argv[2];
 const newest = input ? undefined : latest();

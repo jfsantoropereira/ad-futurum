@@ -1,6 +1,54 @@
 # Ad Futurum: working notes for agents
 
 Read this whole file before you write code. Product intent is in `DESIGN.md`.
+Several agents work on this code at the same time, each in its own git worktree.
+
+## Where to work (from 2026-12-01)
+This section replaces the round 4 and round 3 sections below wherever they differ.
+The code is the git repository /srv/workspaces/personal/scratch/adf-market,
+branch `main`. Work on your own branch in your own worktree of it, commit
+there, and never push, merge or deploy: the lead does that, on the owner's go.
+Live is the 2026-11-25-... project folder (port 4310, adfuturum.space). Since
+2026-11-30 it runs the economy release: open mode (`ADF_WORLD=open`), ships
+landing (`ADF_LANDING=on`), the market and the grid, a 14-day launch window.
+Real players are on it. /srv/workspaces/personal/scratch/adf-market-release is
+the export live was deployed from. Staging copies run on ports 4311
+(adf-staging) and 4312 (adf-market-staging). Do not edit, restart or stop any
+of these, and do not use their data.
+/srv/workspaces/personal/scratch/adf-work (round 4) and /tmp/adf-r2/* (rounds
+2 and 3) are retired: do not work or deploy from them.
+Keep everything you create outside your worktree under
+/srv/workspaces/personal/scratch/adf-r4/<your-name>/, as the round 4 section
+says, and set DATA_DIR there for servers and for `npm test`.
+
+## Where to work (round 4, onboarding, from 2026-11-29; history)
+The working tree is /srv/workspaces/personal/scratch/adf-work (no git). The
+live site is the 2026-11-25-... project folder (port 4310) and
+/srv/workspaces/personal/scratch/adf-staging is the staging copy (port 4311):
+do not edit, restart or stop either; only the lead copies there.
+/srv/workspaces/personal/scratch/adf-market belongs to another thread: do not
+touch it. Real players exist on live.
+Keep everything you create (data directories, screenshots, throwaway builds)
+under /srv/workspaces/personal/scratch/adf-r4/<your-name>/: never in /tmp and
+never in a `data/` folder of any tree. Wherever this file says /tmp/adf-<you>,
+use that folder, and set DATA_DIR there for servers and for `npm test`. Use
+the port the lead gave you.
+Round 4 ownership: server/ and docs/API.md, the server agent; client/ and
+tools/onboard/, the client agent; PLAN.md, AGENTS.md, README.md, the lead.
+Out of scope: the market, ship landing, player machines, sign-in providers.
+
+## Where to work (round 3, from 2026-11-27; history)
+The single working tree is /srv/workspaces/personal/scratch/adf-work (on
+persistent disk; no git yet). The project folder
+/srv/workspaces/personal/scratch/2026-11-25-new-project-idea-let-s-5d41ed0a is
+the live site: do not edit it, and do not touch ports 4310 (live) or 4311
+(staging) or their data. /tmp/adf-r2/merge is retired.
+/tmp is a small RAM disk with a quota shared by every agent: it has been
+filled twice, which broke other agents and staging. Keep what you write there
+small, delete test data as you go, and point DATA_DIR for `npm test` runs at
+persistent disk if /tmp is tight.
+In the working tree `npm run build` writes into that tree's own dist/, which
+nothing serves; a throwaway outDir is still tidier.
 
 ## What this is
 An open-source, browser-based Mars colony. Players (and their AI agents)

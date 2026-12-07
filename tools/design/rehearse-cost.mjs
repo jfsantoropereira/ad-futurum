@@ -15,7 +15,7 @@ import { makeReadBudget } from '../../server/read-budget.js';
 import { openStore } from '../../server/storage.js';
 import { computeDesign, DESIGN_STATS_VERSION } from '../../shared/design.js';
 
-const archive = (process.env.ADF_BACKUPS || 'backups/hourly');
+const archive = '/home/admin/adf-backups/hourly';
 const newest = readdirSync(archive).filter((file) => /^adf-\d{8}T\d{4}Z\.db$/.test(file)).sort().at(-1);
 assert.ok(newest, 'No hourly backup available');
 const source = join(archive, newest);

@@ -1,0 +1,133 @@
+# tools/landing/home-charge.mjs at ff48bfa (before the fix), on a copy of adf-20261130T1500Z.db
+landed 119, waiting 0, refused [], in 41.2 s
+jezero spot  0 east  pup 806,-3462 bank 805,-3437 | charge ok running/null 145Wh at 810.5,-3442 | discharge ok running/null 0Wh at 810.5,-3442
+jezero spot  1 north pup 2088,-3056 bank 2113,-3055 | charge ok running/null 145Wh at 2108,-3060.5 | discharge ok running/null 0Wh at 2108,-3060.5
+jezero spot  2 east  pup 1006,-3562 bank 1005,-3537 | charge FAIL stopped/no_path 0Wh at 1006,-3562 | discharge FAIL stopped/no_path 0Wh at 1006,-3562
+jezero spot  3 east  pup 1856,-3462 bank 1855,-3437 | charge ok running/null 135Wh at 1862.4,-3436.7 | discharge ok running/null 0Wh at 1862.4,-3436.7
+jezero spot  4 east  pup 806,-3662 bank 805,-3637 | charge ok running/null 147Wh at 810.5,-3642 | discharge ok running/null 0Wh at 810.5,-3642
+jezero spot  5 north pup 2438,-2656 bank 2463,-2655 | charge ok running/null 145Wh at 2458,-2660.5 | discharge ok running/null 0Wh at 2458,-2660.5
+jezero spot  6 north pup 2488,-2456 bank 2513,-2455 | charge ok running/null 147Wh at 2508,-2460.5 | discharge ok running/null 0Wh at 2508,-2460.5
+jezero spot  7 north pup 2488,-2006 bank 2513,-2005 | charge ok running/null 140Wh at 2508,-2010.5 | discharge ok running/null 0Wh at 2508,-2010.5
+jezero spot  8 north pup 2538,-2256 bank 2563,-2255 | charge ok running/null -8Wh at 2558,-2260.5 | discharge ok running/null 0Wh at 2558,-2260.5
+jezero spot  9 east  pup 656,-3812 bank 655,-3787 | charge ok running/null -8Wh at 660.5,-3792 | discharge ok running/null 0Wh at 660.5,-3792
+jezero spot 10 east  pup 856,-3862 bank 855,-3837 | charge ok running/null 147Wh at 860.5,-3842 | discharge ok running/null 0Wh at 860.5,-3842
+jezero spot 11 north pup 2638,-2706 bank 2663,-2705 | charge ok running/null 145Wh at 2658,-2710.5 | discharge ok running/null 0Wh at 2658,-2710.5
+jezero spot 12 north pup 2688,-2506 bank 2713,-2505 | charge ok running/null 142Wh at 2708,-2510.5 | discharge ok running/null 0Wh at 2708,-2510.5
+jezero spot 13 north pup 2688,-2106 bank 2713,-2105 | charge ok running/null 147Wh at 2708,-2110.5 | discharge ok running/null 0Wh at 2708,-2110.5
+jezero spot 14 north pup 2788,-2306 bank 2813,-2305 | charge ok running/null 140Wh at 2808,-2310.5 | discharge ok running/null 0Wh at 2808,-2310.5
+jezero spot 15 east  pup 1856,-3862 bank 1855,-3837 | charge ok running/null -8Wh at 1860.5,-3842 | discharge ok running/null 0Wh at 1860.5,-3842
+jezero spot 16 east  pup 706,-4012 bank 705,-3987 | charge ok running/null 145Wh at 710.5,-3992 | discharge ok running/null 0Wh at 710.5,-3992
+jezero spot 17 east  pup 1356,-4062 bank 1355,-4037 | charge ok running/null -19Wh at 1362,-4039.6 | discharge ok running/null 0Wh at 1362,-4039.6
+jezero spot 18 east  pup 1606,-4012 bank 1605,-3987 | charge ok running/null 147Wh at 1610.5,-3992 | discharge ok running/null 0Wh at 1610.5,-3992
+jezero spot 19 north pup 2888,-2106 bank 2913,-2105 | charge ok running/null 147Wh at 2908,-2110.5 | discharge ok running/null 0Wh at 2908,-2110.5
+jezero spot 20 north pup 2888,-2606 bank 2913,-2605 | charge ok running/null -8Wh at 2908,-2610.5 | discharge ok running/null 0Wh at 2908,-2610.5
+jezero spot 21 north pup 2988,-2306 bank 3013,-2305 | charge ok running/null -13Wh at 3016.1,-2311.7 | discharge ok running/null 0Wh at 3016.1,-2311.7
+jezero spot 22 east  pup 1206,-4262 bank 1205,-4237 | charge ok running/null 145Wh at 1210.5,-4242 | discharge ok running/null 0Wh at 1210.5,-4242
+jezero spot 23 east  pup 1606,-4212 bank 1605,-4187 | charge ok running/null 146Wh at 1610.5,-4192 | discharge ok running/null 0Wh at 1610.5,-4192
+jezero spot 24 east  pup 1406,-4262 bank 1405,-4237 | charge ok running/null -9Wh at 1410.5,-4242 | discharge ok running/null 0Wh at 1410.5,-4242
+jezero spot 25 north pup 2938,-3006 bank 2963,-3005 | charge ok running/null -8Wh at 2958,-3010.5 | discharge ok running/null 0Wh at 2958,-3010.5
+jezero spot 26 north pup 2838,-3256 bank 2863,-3255 | charge ok running/null 147Wh at 2858,-3260.5 | discharge ok running/null 0Wh at 2858,-3260.5
+jezero spot 27 south pup 2462,-3694 bank 2437,-3695 | charge ok running/null 145Wh at 2439.6,-3688 | discharge ok running/null 0Wh at 2439.6,-3688
+jezero spot 28 north pup 3038,-2756 bank 3063,-2755 | charge ok running/null 145Wh at 3058,-2760.5 | discharge ok running/null 0Wh at 3058,-2760.5
+jezero spot 29 east  pup 2206,-4012 bank 2205,-3987 | charge ok running/null -8Wh at 2210.5,-3992 | discharge ok running/null 0Wh at 2210.5,-3992
+jezero spot 30 east  pup 1006,-4362 bank 1005,-4337 | charge ok running/null -8Wh at 1010.5,-4342 | discharge ok running/null 0Wh at 1010.5,-4342
+jezero spot 31 north pup 3138,-2556 bank 3163,-2555 | charge ok running/null 146Wh at 3158,-2560.5 | discharge ok running/null 0Wh at 3158,-2560.5
+jezero spot 32 south pup 2362,-3894 bank 2337,-3895 | charge ok running/null 147Wh at 2342,-3889.5 | discharge ok running/null 0Wh at 2342,-3889.5
+jezero spot 33 west  pup 2794,-3388 bank 2795,-3413 | charge ok running/null 146Wh at 2789.5,-3408 | discharge ok running/null 0Wh at 2789.5,-3408
+jezero spot 34 east  pup 1906,-4262 bank 1905,-4237 | charge ok running/null 145Wh at 1910.5,-4242 | discharge ok running/null 0Wh at 1910.5,-4242
+jezero spot 35 west  pup 2594,-3688 bank 2595,-3713 | charge ok running/null -8Wh at 2588,-3710.4 | discharge ok running/null 0Wh at 2588,-3710.4
+jezero spot 36 south pup 2062,-4144 bank 2037,-4145 | charge ok running/null 145Wh at 2042,-4139.5 | discharge ok running/null 0Wh at 2042,-4139.5
+jezero spot 37 south pup 1512,-4344 bank 1487,-4345 | charge ok running/null 142Wh at 1492,-4339.5 | discharge ok running/null 0Wh at 1492,-4339.5
+jezero spot 38 west  pup 2994,-3138 bank 2995,-3163 | charge ok running/null -8Wh at 2989.5,-3158 | discharge ok running/null 0Wh at 2989.5,-3158
+jezero spot 39 east  pup 1306,-4462 bank 1305,-4437 | charge ok running/null 135Wh at 1310.5,-4442 | discharge ok running/null 0Wh at 1310.5,-4442
+jezero spot 40 north pup 3138,-2956 bank 3163,-2955 | charge ok running/null 146Wh at 3158,-2960.5 | discharge ok running/null 0Wh at 3158,-2960.5
+jezero spot 41 east  pup 1756,-4412 bank 1755,-4387 | charge ok running/null 146Wh at 1760.5,-4392 | discharge ok running/null 0Wh at 1760.5,-4392
+jezero spot 42 south pup 2612,-3844 bank 2587,-3845 | charge ok running/null 147Wh at 2592,-3839.5 | discharge ok running/null 0Wh at 2592,-3839.5
+jezero spot 43 west  pup 2794,-3638 bank 2795,-3663 | charge ok running/null 147Wh at 2789.5,-3658 | discharge ok running/null 0Wh at 2789.5,-3658
+jezero spot 44 west  pup 2994,-3338 bank 2995,-3363 | charge ok running/null -8Wh at 2989.5,-3358 | discharge ok running/null 0Wh at 2989.5,-3358
+jezero spot 45 east  pup 1106,-4562 bank 1105,-4537 | charge ok running/null 145Wh at 1110.5,-4542 | discharge ok running/null 0Wh at 1110.5,-4542
+jezero spot 46 south pup 2412,-4094 bank 2387,-4095 | charge ok running/null 145Wh at 2392,-4089.5 | discharge ok running/null 0Wh at 2392,-4089.5
+jezero spot 47 east  pup 2056,-4412 bank 2055,-4387 | charge ok running/null 147Wh at 2060.5,-4392 | discharge ok running/null 0Wh at 2060.5,-4392
+jezero spot 48 west  pup 2744,-3838 bank 2745,-3863 | charge ok running/null 147Wh at 2739.5,-3858 | discharge ok running/null 0Wh at 2739.5,-3858
+jezero spot 49 south pup 2262,-4244 bank 2237,-4245 | charge ok running/null 137Wh at 2234.4,-4252 | discharge ok running/null 0Wh at 2234.4,-4252
+jezero spot 50 east  pup 1506,-4612 bank 1505,-4587 | charge ok running/null 145Wh at 1510.5,-4592 | discharge ok running/null 0Wh at 1510.5,-4592
+jezero spot 51 west  pup 2994,-3538 bank 2995,-3563 | charge ok running/null 145Wh at 2988,-3560.4 | discharge ok running/null 0Wh at 2988,-3560.4
+jezero spot 52 south pup 1862,-4494 bank 1837,-4495 | charge ok running/null 145Wh at 1842,-4489.5 | discharge ok running/null 0Wh at 1842,-4489.5
+korolev spot  0 south pup -438,2256 bank -463,2255 | charge ok running/null 145Wh at -458,2260.5 | discharge ok running/null 0Wh at -458,2260.5
+korolev spot  1 south pup 212,1806 bank 187,1805 | charge ok running/null 142Wh at 192,1810.5 | discharge ok running/null 0Wh at 192,1810.5
+korolev spot  2 east  pup -544,2688 bank -545,2713 | charge ok running/null 147Wh at -539.5,2708 | discharge ok running/null 0Wh at -539.5,2708
+korolev spot  3 south pup -338,2756 bank -363,2755 | charge ok running/null 146Wh at -358,2760.5 | discharge ok running/null 0Wh at -358,2760.5
+korolev spot  4 east  pup -494,2888 bank -495,2913 | charge ok running/null 145Wh at -489.5,2908 | discharge ok running/null 0Wh at -489.5,2908
+korolev spot  5 south pup 462,1956 bank 437,1955 | charge ok running/null -8Wh at 442,1960.5 | discharge ok running/null 0Wh at 442,1960.5
+korolev spot  6 east  pup -2094,1438 bank -2095,1463 | charge ok running/null 145Wh at -2088,1460.4 | discharge ok running/null 0Wh at -2088,1460.4
+korolev spot  7 east  pup -1694,2638 bank -1695,2663 | charge ok running/null 144Wh at -1689.5,2658 | discharge ok running/null 0Wh at -1689.5,2658
+korolev spot  8 west  pup 494,2262 bank 495,2237 | charge ok running/null 146Wh at 489.5,2242 | discharge ok running/null 0Wh at 489.5,2242
+korolev spot  9 east  pup -2094,2338 bank -2095,2363 | charge FAIL stopped/no_path 0Wh at -2094,2338 | discharge FAIL stopped/no_path 0Wh at -2094,2338
+korolev spot 10 west  pup -6,2912 bank -5,2887 | charge ok running/null 147Wh at -10.5,2892 | discharge ok running/null 0Wh at -10.5,2892
+korolev spot 11 north pup -362,3044 bank -337,3045 | charge ok running/null 142Wh at -342,3039.5 | discharge ok running/null 0Wh at -342,3039.5
+korolev spot 12 east  pup -1394,3088 bank -1395,3113 | charge ok running/null -9Wh at -1389.5,3108 | discharge ok running/null 0Wh at -1389.5,3108
+korolev spot 13 north pup -162,3044 bank -137,3045 | charge ok running/null 147Wh at -142,3039.5 | discharge ok running/null 0Wh at -142,3039.5
+korolev spot 14 west  pup 244,2862 bank 245,2837 | charge ok running/null -8Wh at 239.5,2842 | discharge ok running/null 0Wh at 239.5,2842
+korolev spot 15 west  pup 744,2062 bank 745,2037 | charge ok running/null 148Wh at 739.5,2042 | discharge ok running/null 0Wh at 739.5,2042
+korolev spot 16 west  pup -6,3112 bank -5,3087 | charge ok running/null 147Wh at -12.4,3086.7 | discharge ok running/null 0Wh at -12.4,3086.7
+korolev spot 17 east  pup -2244,2488 bank -2245,2513 | charge ok running/null 147Wh at -2239.5,2508 | discharge ok running/null 0Wh at -2239.5,2508
+korolev spot 18 north pup -312,3244 bank -287,3245 | charge ok running/null 145Wh at -292,3239.5 | discharge ok running/null 0Wh at -292,3239.5
+korolev spot 19 west  pup 194,3062 bank 195,3037 | charge ok running/null -8Wh at 189.5,3042 | discharge ok running/null 0Wh at 189.5,3042
+korolev spot 20 east  pup -2394,2338 bank -2395,2363 | charge ok running/null 146Wh at -2389.5,2358 | discharge ok running/null 0Wh at -2389.5,2358
+korolev spot 21 north pup -112,3244 bank -87,3245 | charge ok running/null 146Wh at -92,3239.5 | discharge ok running/null 0Wh at -92,3239.5
+korolev spot 22 east  pup -2494,2138 bank -2495,2163 | charge ok running/null 145Wh at -2489.5,2158 | discharge ok running/null 0Wh at -2489.5,2158
+korolev spot 23 north pup -462,3394 bank -437,3395 | charge ok running/null 145Wh at -439.6,3388 | discharge ok running/null 0Wh at -439.6,3388
+korolev spot 24 west  pup 394,3012 bank 395,2987 | charge ok running/null 146Wh at 389.5,2992 | discharge ok running/null 0Wh at 389.5,2992
+korolev spot 25 east  pup -844,3488 bank -845,3513 | charge ok running/null 144Wh at -839.5,3508 | discharge ok running/null 0Wh at -839.5,3508
+korolev spot 26 east  pup -1044,3488 bank -1045,3513 | charge ok running/null 146Wh at -1039.5,3508 | discharge ok running/null 0Wh at -1039.5,3508
+korolev spot 27 east  pup -2394,2638 bank -2395,2663 | charge ok running/null 146Wh at -2389.5,2658 | discharge ok running/null 0Wh at -2389.5,2658
+korolev spot 28 west  pup 194,3262 bank 195,3237 | charge ok running/null 146Wh at 188,3239.6 | discharge ok running/null 0Wh at 188,3239.6
+korolev spot 29 east  pup -1594,3388 bank -1595,3413 | charge ok running/null 145Wh at -1589.5,3408 | discharge ok running/null 0Wh at -1589.5,3408
+korolev spot 30 north pup -212,3444 bank -187,3445 | charge ok running/null 147Wh at -192,3439.5 | discharge ok running/null 0Wh at -192,3439.5
+korolev spot 31 west  pup 994,2312 bank 995,2287 | charge ok running/null 142Wh at 989.5,2292 | discharge ok running/null 0Wh at 989.5,2292
+korolev spot 32 east  pup -2694,2088 bank -2695,2113 | charge ok running/null 142Wh at -2689.5,2108 | discharge ok running/null 0Wh at -2689.5,2108
+korolev spot 33 east  pup -2644,2288 bank -2645,2313 | charge FAIL stopped/no_path 0Wh at -2644,2288 | discharge ok stopped/no_path -70Wh at -2644,2288
+korolev spot 34 east  pup -2594,2538 bank -2595,2563 | charge ok running/null -9Wh at -2589.5,2558 | discharge ok running/null 0Wh at -2589.5,2558
+korolev spot 35 east  pup -1794,3438 bank -1795,3463 | charge ok running/null -9Wh at -1789.5,3458 | discharge ok running/null 0Wh at -1789.5,3458
+korolev spot 36 north pup 238,3394 bank 263,3395 | charge ok running/null -9Wh at 258,3389.5 | discharge ok running/null 0Wh at 258,3389.5
+korolev spot 37 east  pup -2494,2838 bank -2495,2863 | charge ok running/null 145Wh at -2489.5,2858 | discharge ok running/null 0Wh at -2489.5,2858
+korolev spot 38 east  pup -2844,2238 bank -2845,2263 | charge ok running/null 145Wh at -2839.5,2258 | discharge ok running/null 0Wh at -2839.5,2258
+korolev spot 39 east  pup -2894,2038 bank -2895,2063 | charge ok running/null 145Wh at -2889.5,2058 | discharge ok running/null 0Wh at -2889.5,2058
+korolev spot 40 east  pup -1994,3488 bank -1995,3513 | charge ok running/null 146Wh at -1989.5,3508 | discharge ok running/null 0Wh at -1989.5,3508
+korolev spot 41 east  pup -2894,2438 bank -2895,2463 | charge ok running/null 145Wh at -2889.5,2458 | discharge ok running/null 0Wh at -2889.5,2458
+korolev spot 42 east  pup -3094,1688 bank -3095,1713 | charge ok running/null 147Wh at -3089.5,1708 | discharge ok running/null 0Wh at -3089.5,1708
+korolev spot 43 east  pup -3094,1988 bank -3095,2013 | charge ok running/null 147Wh at -3089.5,2008 | discharge ok running/null 0Wh at -3089.5,2008
+korolev spot 44 east  pup -3044,2238 bank -3045,2263 | charge ok running/null 147Wh at -3039.5,2258 | discharge ok running/null 0Wh at -3039.5,2258
+korolev spot 45 west  pup 1194,2912 bank 1195,2887 | charge ok running/null 148Wh at 1189.5,2892 | discharge ok running/null 0Wh at 1189.5,2892
+korolev spot 46 west  pup 1444,2612 bank 1445,2587 | charge ok running/null 147Wh at 1439.5,2592 | discharge ok running/null 0Wh at 1439.5,2592
+korolev spot 47 west  pup 1544,2362 bank 1545,2337 | charge ok running/null 147Wh at 1539.5,2342 | discharge ok running/null 0Wh at 1539.5,2342
+korolev spot 48 west  pup 1344,3062 bank 1345,3037 | charge ok running/null -7Wh at 1339.5,3042 | discharge ok running/null 0Wh at 1339.5,3042
+korolev spot 49 west  pup 1694,2212 bank 1695,2187 | charge ok running/null 146Wh at 1689.5,2192 | discharge ok running/null 0Wh at 1689.5,2192
+korolev spot 50 west  pup 1544,2812 bank 1545,2787 | charge ok running/null 148Wh at 1539.5,2792 | discharge ok running/null 0Wh at 1539.5,2792
+korolev spot 51 west  pup 1644,2612 bank 1645,2587 | charge ok running/null 146Wh at 1639.5,2592 | discharge ok running/null 0Wh at 1639.5,2592
+korolev spot 52 west  pup 1744,2412 bank 1745,2387 | charge ok running/null 146Wh at 1739.5,2392 | discharge ok running/null 0Wh at 1739.5,2392
+korolev spot 53 west  pup 1594,3062 bank 1595,3037 | charge ok running/null 146Wh at 1589.5,3042 | discharge ok running/null 0Wh at 1589.5,3042
+korolev spot 54 west  pup 1544,3262 bank 1545,3237 | charge ok running/null 148Wh at 1539.5,3242 | discharge ok running/null 0Wh at 1539.5,3242
+korolev spot 55 west  pup 1794,2812 bank 1795,2787 | charge ok running/null 146Wh at 1792,2792 | discharge ok running/null 0Wh at 1792,2792
+korolev spot 56 west  pup 1894,2562 bank 1895,2537 | charge ok running/null 148Wh at 1889.5,2542 | discharge ok running/null 0Wh at 1889.5,2542
+korolev spot 57 west  pup 1794,3012 bank 1795,2987 | charge ok running/null -7Wh at 1789.5,2992 | discharge ok running/null 0Wh at 1789.5,2992
+korolev spot 58 west  pup 1744,3212 bank 1745,3187 | charge ok running/null 146Wh at 1739.5,3192 | discharge ok running/null 0Wh at 1739.5,3192
+korolev spot 59 west  pup 1994,2762 bank 1995,2737 | charge ok running/null 147Wh at 1989.5,2742 | discharge ok running/null 0Wh at 1989.5,2742
+korolev spot 60 west  pup 1894,3412 bank 1895,3387 | charge ok running/null 147Wh at 1889.5,3392 | discharge ok running/null 0Wh at 1889.5,3392
+korolev spot 61 west  pup 2344,2662 bank 2345,2637 | charge ok running/null 147Wh at 2339.5,2642 | discharge ok running/null 0Wh at 2339.5,2642
+korolev spot 62 west  pup 1894,3612 bank 1895,3587 | charge ok running/null 147Wh at 1889.5,3592 | discharge ok running/null 0Wh at 1889.5,3592
+korolev spot 63 west  pup 1944,3862 bank 1945,3837 | charge ok running/null 146Wh at 1937.6,3836.7 | discharge ok running/null 0Wh at 1937.6,3836.7
+korolev spot 64 west  pup 1844,4112 bank 1845,4087 | charge ok running/null 147Wh at 1839.5,4092 | discharge ok running/null 0Wh at 1839.5,4092
+korolev spot 65 west  pup 1844,4312 bank 1845,4287 | charge ok running/null 148Wh at 1839.5,4292 | discharge ok running/null 0Wh at 1839.5,4292
+
+by site and facing:
+  jezero east      plots  21  charge ok  20  discharge ok  20  failed spots 2
+  jezero north     plots  17  charge ok  17  discharge ok  17
+  jezero south     plots   8  charge ok   8  discharge ok   8
+  jezero west      plots   7  charge ok   7  discharge ok   7
+  korolev east     plots  25  charge ok  23  discharge ok  24  failed spots 9,33
+  korolev north    plots   7  charge ok   7  discharge ok   7
+  korolev south    plots   4  charge ok   4  discharge ok   4
+  korolev west     plots  30  charge ok  30  discharge ok  30
+
+3 plot(s) failed

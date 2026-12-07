@@ -173,9 +173,24 @@ async function connectMcp(t, f, token) {
   return client;
 }
 
+const legacyAdf0Vehicle = {
+  format: 'adf/0',
+  name: 'Legacy Rigid Rover',
+  kind: 'vehicle',
+  parts: [
+    { type: 'box', material: 'aluminum', size: [1.6, 0.3, 1.0], pos: [0, 0.45, 0] },
+    { type: 'battery', chem: 'nmc', size: [0.6, 0.25, 0.6], pos: [0, 0.72, 0] },
+    { type: 'motor', power_w: 1500, size: [0.3, 0.2, 0.25], pos: [0.5, 0.7, 0] },
+    { type: 'computer', size: [0.2, 0.1, 0.2], pos: [-0.4, 0.65, 0] },
+    { type: 'starlink', pos: [-0.4, 0.76, 0] },
+    { type: 'wheel', material: 'aluminum', radius: 0.25, width: 0.16, pos: [0.55, 0.25, 0.62], mirror: 'z' },
+    { type: 'wheel', material: 'aluminum', radius: 0.25, width: 0.16, pos: [-0.55, 0.25, 0.62], mirror: 'z' },
+  ],
+};
+
 test('validateIncomingDesign and validateIncomingDesignAsync reject new adf/0 vehicles', async () => {
-  const explicitAdf0 = { ...sample, name: 'Retired Explicit Vehicle' };
-  const omittedFormat = { name: 'Retired Implicit Vehicle', kind: 'vehicle', parts: sample.parts };
+  const explicitAdf0 = { ...legacyAdf0Vehicle, name: 'Retired Explicit Vehicle' };
+  const omittedFormat = { name: 'Retired Implicit Vehicle', kind: 'vehicle', parts: legacyAdf0Vehicle.parts };
 
   for (const candidate of [explicitAdf0, omittedFormat]) {
     const syncRes = validateIncomingDesign(candidate);
@@ -204,7 +219,7 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   const { token } = await f.signup('Vehicle Rule Pilot');
   const client = await connectMcp(t, f, token);
 
-  const rejectedVehicle = { ...sample, name: 'Rejected Legacy Rover' };
+  const rejectedVehicle = { ...legacyAdf0Vehicle, name: 'Rejected Legacy Rover' };
 
   // HTTP /api/designs/validate returns 200 with structured validation failure.
   const httpVal = await f.json('/api/designs/validate', { method: 'POST', body: { design: rejectedVehicle } }, 200);
@@ -263,14 +278,14 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   assert.equal(data(v1McpSave).stats.ok, true);
 });
 
-test('pre-existing SQLite adf/0 vehicles and seeded Season 0 rovers remain grandfathered', async (t) => {
+test('pre-existing SQLite adf/0 vehicles remain grandfathered and seeded Season 0 rovers are proved adf/1', async (t) => {
   const f = await fixture(t, { env: {}, manual: true });
   await f.start();
   const { token, player } = await f.signup('Grandfathered Pilot');
   await f.close();
 
   // Insert a pre-existing saved adf/0 vehicle directly into SQLite (simulating a pre-Stage-2 save).
-  const legacyDesign = { ...sample, name: 'Pre-Stage2 Stored Rover' };
+  const legacyDesign = { ...legacyAdf0Vehicle, name: 'Pre-Stage2 Stored Rover' };
   const { id: legacyId, json: legacyJson } = designContent(legacyDesign);
   const legacyStats = computeDesign(legacyDesign);
   assert.equal(legacyStats.ok, true);
@@ -291,24 +306,20 @@ test('pre-existing SQLite adf/0 vehicles and seeded Season 0 rovers remain grand
   assert.ok(seededRover, 'Season 0 Pathfinder Rover should remain seeded and listed');
   assert.equal(seededRover.kind, 'vehicle');
 
-  for (const designId of [legacyId, seededRover.id]) {
-    // GET /api/designs/:id still loads the grandfathered adf/0 vehicle.
+  for (const [designId, expectedFormat] of [[legacyId, 'adf/0'], [seededRover.id, 'adf/1']]) {
     const got = await f.json(`/api/designs/${designId}`, { token });
     assert.equal(got.id, designId);
-    assert.equal(got.design.format, 'adf/0');
+    assert.equal(got.design.format, expectedFormat);
     assert.equal(got.design.kind, 'vehicle');
     assert.equal(got.stats.ok, true);
 
-    // HTTP POST /api/designs/validate by { id } still succeeds.
     const httpValById = await f.json('/api/designs/validate', { method: 'POST', token, body: { id: designId } }, 200);
     assert.equal(httpValById.ok, true);
 
-    // MCP design_validate({ id }) still succeeds.
     const mcpValById = await client.callTool({ name: 'design_validate', arguments: { id: designId } });
     assert.equal(mcpValById.isError, undefined, JSON.stringify(mcpValById));
     assert.equal(data(mcpValById).ok, true);
 
-    // MCP manifest_add still loads the grandfathered adf/0 vehicle onto a ship.
     const added = await client.callTool({ name: 'manifest_add', arguments: { design_id: designId, count: 1 } });
     assert.equal(added.isError, undefined, JSON.stringify(added));
     assert.ok(data(added).items.some((item) => item.design_id === designId));

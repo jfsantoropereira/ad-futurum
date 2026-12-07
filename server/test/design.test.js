@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { computeDesign, computePart, expandParts, reactorGeometry } from '../../shared/design.js';
+import '../../shared/v3/compat.js';
 
 const json = (url) => JSON.parse(readFileSync(url, 'utf8'));
 
 test('Season 0 designs validate without warnings and retain their reviewed physical stats', () => {
   const content = new URL('../../content/season0/', import.meta.url);
-  const files = readdirSync(content).filter((file) => file.endsWith('.json') && !file.startsWith('site-'));
+  const files = readdirSync(content).filter((file) => file.endsWith('.json') && !file.startsWith('site-') && file !== 'seed-proofs.json');
   const rows = files.map((file) => {
     const stats = computeDesign(json(new URL(file, content)));
     assert.ok(stats.ok, `${file}: ${stats.errors.join(', ')}`);
@@ -19,8 +20,8 @@ test('Season 0 designs validate without warnings and retain their reviewed physi
       p.battery_Wh, p.battery_max_W, p.solar_W, p.compute_W, p.reactor_W, p.reactor_radiator_m2,
       p.reactor_keep_out_radius_m, p.fabricator_W, p.hopper_m3, p.hopper_kg, p.tank_contents_kg]];
   });
-  // Reviewed Season 0 geometry, including the new mounts and device positions.
-  assert.equal(createHash('sha256').update(JSON.stringify(rows)).digest('hex'), '441a87637a602a0c9ad2f38a3196f0d863ab24becf35391624305380078236cf');
+  // Reviewed Season 0 geometry, including the Stage 4A proved adf/1 vehicle suite.
+  assert.equal(createHash('sha256').update(JSON.stringify(rows)).digest('hex'), '2fff288b663a444c92094879d720459b07476d3290335706fd15664749c48f17');
 });
 
 test('make-energy is the sum of part energy and the only published design cost', () => {

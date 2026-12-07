@@ -9,8 +9,8 @@
 // the excavator, Mule and fabricator that once wedged; and two small mixed holds.
 // --reactor-drive also sends a Pup to a public reactor and back (an hour of wall time).
 //
-// 1. Copies the backup (default: the newest $ADF_BACKUPS/adf-*.db)
-//    to <data>/adf.db (default data/landing/e2e) and never opens the original.
+// 1. Copies the backup (default: the newest /home/admin/adf-backups/hourly/adf-*.db)
+//    to <data>/adf.db (default adf-market/data/landing/e2e) and never opens the original.
 // 2. Opens the copy once with the store (the server's own migrations), loads test
 //    cargo into the five players' ships (published founder designs), makes a
 //    session for each player, and moves the window's close to --close-in seconds
@@ -93,7 +93,7 @@ function landedState(file) {
 }
 
 async function parent() {
-  const hourly = (process.env.ADF_BACKUPS || 'backups/hourly');
+  const hourly = '/home/admin/adf-backups/hourly';
   const backup = path.resolve(option('backup', path.join(hourly, readdirSync(hourly).filter((f) => /^adf-.*\.db$/.test(f)).sort().at(-1))));
   const data = path.resolve(option('data', path.join(root, 'data/landing/e2e')));
   const file = path.join(data, 'adf.db');

@@ -1,0 +1,6 @@
+== From where it lands, every landed machine of the real holds charges at and discharges into its own bank (8f7f562, a copy of adf-20261130T2000Z.db)
+landed 0, waiting 0, refused [], in 0.0 s
+the window's record: unreached [], no_way_out [], kept 0, refused []
+by site and facing:
+all 0 machine and bank pair(s): charge and discharge from where the machine landed
+exit 0

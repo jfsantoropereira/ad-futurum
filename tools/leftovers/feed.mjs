@@ -21,7 +21,7 @@ import path from 'node:path';
 const args = process.argv.slice(2);
 const opt = (name, d) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : d; };
 const site = opt('site', 'jezero'), port = opt('port', '4450'), label = opt('label', 'new'), view = opt('view', 'phone');
-const out = opt('out', '/tmp/adf-r3-evidence/leftovers/feed');
+const out = opt('out', '/srv/workspaces/personal/scratch/adf-r3-evidence/leftovers/feed');
 const dwell = Number(opt('dwell', '4000')), hog = Number(opt('hog', '0')), deny = Number(opt('deny', '0')), denyTiles = Number(opt('deny-tiles', '0')), dpr = Number(opt('dpr', '1.5'));
 const suffix = `${hog ? '-hog' : ''}${deny ? '-deny' : ''}${denyTiles ? '-denytiles' : ''}${dpr !== 1.5 ? '-dpr' + dpr : ''}`;
 const origin = `http://localhost:${port}`;

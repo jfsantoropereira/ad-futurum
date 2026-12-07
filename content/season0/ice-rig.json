@@ -1,22 +1,3681 @@
 {
-  "format": "adf/0",
-  "name": "Ice rig",
-  "kind": "machine",
-  "parts": [
-    { "type": "box", "size": [6.9, 0.3, 3.4], "pos": [1.55, 0.15, 0], "material": "steel", "shell": 0.01, "color": "#2b2d31" },
-    { "type": "cylinder", "radius": 0.1, "pos": [0.919, 5.65, 0.919], "rot": [0, -45, 7.98], "height": 10.805, "material": "steel", "shell": 0.006, "color": "#f1ece1", "mirror": "xz" },
-    { "type": "box", "size": [2.3, 0.12, 2.3], "pos": [0, 4.1, 0], "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
-    { "type": "box", "size": [1.55, 0.12, 1.55], "pos": [0, 7.6, 0], "material": "aluminum", "shell": 0.004, "color": "#8d9197" },
-    { "type": "box", "size": [1.3, 0.6, 1.3], "pos": [0, 11.2, 0], "material": "steel", "shell": 0.006, "color": "#ff7a45" },
-    { "type": "starlink", "size": [0.9, 0.6], "pos": [0, 11.53, 0] },
-    { "type": "light", "radius": 0.14, "power_w": 100, "pos": [0.72, 11.2, 0], "mirror": "x" },
-    { "type": "cylinder", "radius": 0.13, "height": 10.6, "pos": [0, 5.6, 0], "material": "stainless", "shell": 0.008 },
-    { "type": "motor", "power_w": 45000, "pos": [0, 9.2, 0] },
-    { "type": "cylinder", "radius": 0.45, "height": 0.5, "pos": [0, 0.55, 0], "material": "steel", "shell": 0.01, "color": "#8d9197" },
-    { "type": "cylinder", "radius": 0.5, "height": 2, "pos": [-1.2, 1.3, 1.1], "material": "stainless", "shell": 0.008, "color": "#f1ece1" },
-    { "type": "computer", "size": [0.5, 1.3, 0.9], "pos": [-1.3, 0.95, -1.1] },
-    { "type": "tank", "radius": 1.25, "height": 3.6, "pos": [3.1, 1.95, 0], "rot": [0, 0, 90], "material": "stainless", "shell": 0.005, "contents": "water", "fill": 0.6, "color": "#f1ece1" },
-    { "type": "box", "size": [0.4, 0.9, 2.2], "pos": [2.2, 0.75, 0], "material": "steel", "shell": 0.008, "color": "#2b2d31", "array": {"count": [2, 1, 1], "step": [1.8, 0, 0]} },
-    { "type": "cylinder", "radius": 0.08, "height": 1.5, "pos": [1.1, 1, 0], "rot": [0, 0, 90], "material": "hdpe", "shell": 0.01, "color": "#ff7a45" }
+  "format": "adf/1",
+  "name": "Korolev Ice-Wall Miner",
+  "kind": "vehicle",
+  "params": {
+    "wr": 0.44,
+    "ww": 0.34
+  },
+  "links": [
+    {
+      "id": "chassis",
+      "root": true,
+      "pos": [
+        0,
+        0.94,
+        0
+      ],
+      "solids": [
+        {
+          "id": "spine_core",
+          "material": "steel",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.008,
+            "target": {
+              "op": "box",
+              "size": [
+                2.62,
+                0.22,
+                1.5
+              ],
+              "pos": [
+                -0.02,
+                -0.19,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "skid_front",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.007,
+            "target": {
+              "op": "wedge",
+              "size": [
+                0.3,
+                0.2,
+                1.44
+              ],
+              "pos": [
+                1.44,
+                -0.18,
+                0
+              ],
+              "rot": [
+                0,
+                180,
+                180
+              ]
+            }
+          }
+        },
+        {
+          "id": "skid_rear",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.007,
+            "target": {
+              "op": "wedge",
+              "size": [
+                0.28,
+                0.2,
+                1.44
+              ],
+              "pos": [
+                -1.47,
+                -0.18,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                180
+              ]
+            }
+          }
+        },
+        {
+          "id": "tower_fl",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              1.04,
+              0.08,
+              -0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_fl",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              1.04,
+              0.24,
+              -0.785
+            ]
+          }
+        },
+        {
+          "id": "tower_fr",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              1.04,
+              0.08,
+              0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_fr",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              1.04,
+              0.24,
+              0.785
+            ]
+          }
+        },
+        {
+          "id": "tower_ml",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              0,
+              0.08,
+              -0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_ml",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              0,
+              0.24,
+              -0.785
+            ]
+          }
+        },
+        {
+          "id": "tower_mr",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              0,
+              0.08,
+              0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_mr",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              0,
+              0.24,
+              0.785
+            ]
+          }
+        },
+        {
+          "id": "tower_rl",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              -1.04,
+              0.08,
+              -0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_rl",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              -1.04,
+              0.24,
+              -0.785
+            ]
+          }
+        },
+        {
+          "id": "tower_rr",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.16,
+              0.3,
+              0.1
+            ],
+            "pos": [
+              -1.04,
+              0.08,
+              0.79
+            ]
+          }
+        },
+        {
+          "id": "tower_cap_rr",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.18,
+              0.055,
+              0.11
+            ],
+            "pos": [
+              -1.04,
+              0.24,
+              0.785
+            ]
+          }
+        },
+        {
+          "id": "mli_main_hull",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.09,
+            "target": {
+              "op": "box",
+              "size": [
+                2.66,
+                0.38,
+                1.58
+              ],
+              "pos": [
+                -0.04,
+                0.11,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "cab_nose_wedge",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.42,
+              0.3,
+              1.44
+            ],
+            "pos": [
+              1.34,
+              0.1,
+              0
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "cab_pod_l",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.06,
+            "target": {
+              "op": "box",
+              "size": [
+                0.76,
+                0.3,
+                0.42
+              ],
+              "pos": [
+                0.68,
+                0.45,
+                -0.51
+              ]
+            }
+          }
+        },
+        {
+          "id": "cab_pod_r",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.06,
+            "target": {
+              "op": "box",
+              "size": [
+                0.76,
+                0.3,
+                0.42
+              ],
+              "pos": [
+                0.68,
+                0.45,
+                0.51
+              ]
+            }
+          }
+        },
+        {
+          "id": "cab_cheek_l",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.28,
+              0.3,
+              0.4
+            ],
+            "pos": [
+              1.2,
+              0.45,
+              -0.51
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "cab_cheek_r",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.28,
+              0.3,
+              0.4
+            ],
+            "pos": [
+              1.2,
+              0.45,
+              0.51
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "visor_l",
+          "material": "polycarbonate",
+          "color": "#1a2736",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.05,
+              0.14,
+              0.28
+            ],
+            "pos": [
+              1.19,
+              0.47,
+              -0.51
+            ],
+            "rot": [
+              0,
+              0,
+              -43
+            ]
+          }
+        },
+        {
+          "id": "visor_r",
+          "material": "polycarbonate",
+          "color": "#1a2736",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.05,
+              0.14,
+              0.28
+            ],
+            "pos": [
+              1.19,
+              0.47,
+              0.51
+            ],
+            "rot": [
+              0,
+              0,
+              -43
+            ]
+          }
+        },
+        {
+          "id": "cab_bridge",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.06,
+            "target": {
+              "op": "box",
+              "size": [
+                0.36,
+                0.24,
+                0.62
+              ],
+              "pos": [
+                0.46,
+                0.42,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "stripe_l",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              2.52,
+              0.09,
+              0.04
+            ],
+            "pos": [
+              -0.04,
+              0.16,
+              -0.81
+            ]
+          }
+        },
+        {
+          "id": "stripe_r",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              2.52,
+              0.09,
+              0.04
+            ],
+            "pos": [
+              -0.04,
+              0.16,
+              0.81
+            ]
+          }
+        },
+        {
+          "id": "skirt_l",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "box",
+            "size": [
+              2.46,
+              0.095,
+              0.04
+            ],
+            "pos": [
+              -0.04,
+              0.015,
+              -0.81
+            ]
+          }
+        },
+        {
+          "id": "skirt_r",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "box",
+            "size": [
+              2.46,
+              0.095,
+              0.04
+            ],
+            "pos": [
+              -0.04,
+              0.015,
+              0.81
+            ]
+          }
+        },
+        {
+          "id": "front_bumper",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.007,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.13,
+                1.5
+              ],
+              "pos": [
+                1.5,
+                -0.02,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "rear_bumper",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.007,
+            "target": {
+              "op": "box",
+              "size": [
+                0.12,
+                0.13,
+                1.48
+              ],
+              "pos": [
+                -1.5,
+                -0.02,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hopper_shell_main",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.09,
+            "target": {
+              "op": "box",
+              "size": [
+                1.52,
+                0.68,
+                1.4
+              ],
+              "pos": [
+                -0.48,
+                0.63,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hopper_flare_l",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.44,
+              1.48
+            ],
+            "pos": [
+              -0.48,
+              0.72,
+              -0.75
+            ],
+            "rot": [
+              0,
+              -90,
+              180
+            ]
+          }
+        },
+        {
+          "id": "hopper_flare_r",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.44,
+              1.48
+            ],
+            "pos": [
+              -0.48,
+              0.72,
+              0.75
+            ],
+            "rot": [
+              0,
+              90,
+              180
+            ]
+          }
+        },
+        {
+          "id": "hopper_rim_f",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.07,
+              0.085,
+              1.56
+            ],
+            "pos": [
+              0.28,
+              0.99,
+              0
+            ]
+          }
+        },
+        {
+          "id": "hopper_rim_r",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.07,
+              0.085,
+              1.56
+            ],
+            "pos": [
+              -1.24,
+              0.99,
+              0
+            ]
+          }
+        },
+        {
+          "id": "hopper_rim_l",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              1.58,
+              0.085,
+              0.07
+            ],
+            "pos": [
+              -0.48,
+              0.99,
+              -0.78
+            ]
+          }
+        },
+        {
+          "id": "hopper_rim_rt",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              1.58,
+              0.085,
+              0.07
+            ],
+            "pos": [
+              -0.48,
+              0.99,
+              0.78
+            ]
+          }
+        },
+        {
+          "id": "hopper_cavity_liner",
+          "material": "insulation",
+          "color": "#1a2736",
+          "cad": {
+            "op": "box",
+            "size": [
+              1.4,
+              0.04,
+              1.34
+            ],
+            "pos": [
+              -0.48,
+              0.96,
+              0
+            ]
+          }
+        },
+        {
+          "id": "hopper_rib_1",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "box",
+              "size": [
+                0.06,
+                0.66,
+                1.48
+              ],
+              "pos": [
+                -0.88,
+                0.63,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hopper_rib_2",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "box",
+              "size": [
+                0.06,
+                0.66,
+                1.48
+              ],
+              "pos": [
+                -0.08,
+                0.63,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "rear_thermal_deck",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.08,
+            "target": {
+              "op": "box",
+              "size": [
+                0.38,
+                0.5,
+                1.4
+              ],
+              "pos": [
+                -1.38,
+                0.54,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "rad_fin_0",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              -0.56
+            ]
+          }
+        },
+        {
+          "id": "rad_fin_1",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              -0.4
+            ]
+          }
+        },
+        {
+          "id": "rad_fin_2",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              -0.24
+            ]
+          }
+        },
+        {
+          "id": "rad_fin_3",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              0.24
+            ]
+          }
+        },
+        {
+          "id": "rad_fin_4",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              0.4
+            ]
+          }
+        },
+        {
+          "id": "rad_fin_5",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.34,
+              0.018
+            ],
+            "pos": [
+              -1.38,
+              0.96,
+              0.56
+            ]
+          }
+        },
+        {
+          "id": "comms_mast",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.042,
+            "height": 0.52,
+            "pos": [
+              -1.38,
+              1.02,
+              0
+            ]
+          }
+        },
+        {
+          "id": "lidar_mast",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.052,
+            "height": 0.14,
+            "pos": [
+              0.76,
+              0.66,
+              0.51
+            ]
+          }
+        },
+        {
+          "id": "beacon_mast",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.04,
+            "height": 0.14,
+            "pos": [
+              0.76,
+              0.66,
+              -0.51
+            ]
+          }
+        },
+        {
+          "id": "beacon_cap",
+          "material": "polycarbonate",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.055,
+            "height": 0.09,
+            "pos": [
+              0.76,
+              0.76,
+              -0.51
+            ]
+          }
+        },
+        {
+          "id": "turret_base",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.007,
+            "target": {
+              "op": "box",
+              "size": [
+                0.56,
+                0.22,
+                0.5
+              ],
+              "pos": [
+                0.92,
+                0.28,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "turret_cheek_l",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.42,
+              0.38,
+              0.06
+            ],
+            "pos": [
+              0.92,
+              0.44,
+              -0.18
+            ]
+          }
+        },
+        {
+          "id": "turret_cheek_r",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.42,
+              0.38,
+              0.06
+            ],
+            "pos": [
+              0.92,
+              0.44,
+              0.18
+            ]
+          }
+        },
+        {
+          "id": "turret_pin",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.075,
+              "height": 0.44,
+              "pos": [
+                0.92,
+                0.48,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_fl",
+      "solids": [
+        {
+          "id": "st_fl_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_fl_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_fl_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.34,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                -0.17
+              ],
+              "rot": [
+                0,
+                90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_fl_turret",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.078,
+            "height": 0.1,
+            "pos": [
+              0,
+              -0.015,
+              -0.34
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "knuckle_fl",
+      "solids": [
+        {
+          "id": "kn_fl_cap",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.075,
+            "height": 0.08,
+            "pos": [
+              0,
+              -0.02,
+              0
+            ]
+          }
+        },
+        {
+          "id": "kn_fl_top",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.008,
+            "target": {
+              "op": "box",
+              "size": [
+                0.24,
+                0.08,
+                0.09
+              ],
+              "pos": [
+                0,
+                -0.025,
+                0.12
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "kn_fl_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.6,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.305,
+              0.24
+            ]
+          }
+        },
+        {
+          "id": "kn_fl_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.58,
+                0.12
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_ml",
+      "solids": [
+        {
+          "id": "st_ml_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_ml_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_ml_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.1,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                -0.05
+              ],
+              "rot": [
+                0,
+                90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_ml_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.68,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.31,
+              -0.1
+            ]
+          }
+        },
+        {
+          "id": "st_ml_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.62,
+                -0.22
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_rl",
+      "solids": [
+        {
+          "id": "st_rl_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_rl_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_rl_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.34,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                -0.17
+              ],
+              "rot": [
+                0,
+                90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_rl_turret",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.078,
+            "height": 0.1,
+            "pos": [
+              0,
+              -0.015,
+              -0.34
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "knuckle_rl",
+      "solids": [
+        {
+          "id": "kn_rl_cap",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.075,
+            "height": 0.08,
+            "pos": [
+              0,
+              -0.02,
+              0
+            ]
+          }
+        },
+        {
+          "id": "kn_rl_top",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.008,
+            "target": {
+              "op": "box",
+              "size": [
+                0.24,
+                0.08,
+                0.09
+              ],
+              "pos": [
+                0,
+                -0.025,
+                0.12
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "kn_rl_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.6,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.305,
+              0.24
+            ]
+          }
+        },
+        {
+          "id": "kn_rl_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.58,
+                0.12
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_fr",
+      "solids": [
+        {
+          "id": "st_fr_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_fr_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_fr_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.34,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                0.17
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_fr_turret",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.078,
+            "height": 0.1,
+            "pos": [
+              0,
+              -0.015,
+              0.34
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "knuckle_fr",
+      "solids": [
+        {
+          "id": "kn_fr_cap",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.075,
+            "height": 0.08,
+            "pos": [
+              0,
+              -0.02,
+              0
+            ]
+          }
+        },
+        {
+          "id": "kn_fr_top",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.008,
+            "target": {
+              "op": "box",
+              "size": [
+                0.24,
+                0.08,
+                0.09
+              ],
+              "pos": [
+                0,
+                -0.025,
+                -0.12
+              ],
+              "rot": [
+                0,
+                90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "kn_fr_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.6,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.305,
+              -0.24
+            ]
+          }
+        },
+        {
+          "id": "kn_fr_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.58,
+                -0.12
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_mr",
+      "solids": [
+        {
+          "id": "st_mr_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_mr_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_mr_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.1,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                0.05
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_mr_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.68,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.31,
+              0.1
+            ]
+          }
+        },
+        {
+          "id": "st_mr_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.62,
+                0.22
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "strut_rr",
+      "solids": [
+        {
+          "id": "st_rr_piston",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.048,
+            "height": 0.24,
+            "pos": [
+              0,
+              0.04,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_rr_coil",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.07,
+            "height": 0.13,
+            "pos": [
+              0,
+              0.05,
+              0
+            ]
+          }
+        },
+        {
+          "id": "st_rr_arm",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.009,
+            "target": {
+              "op": "box",
+              "size": [
+                0.34,
+                0.095,
+                0.11
+              ],
+              "pos": [
+                0,
+                0,
+                0.17
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "st_rr_turret",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.078,
+            "height": 0.1,
+            "pos": [
+              0,
+              -0.015,
+              0.34
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "knuckle_rr",
+      "solids": [
+        {
+          "id": "kn_rr_cap",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "cylinder",
+            "radius": 0.075,
+            "height": 0.08,
+            "pos": [
+              0,
+              -0.02,
+              0
+            ]
+          }
+        },
+        {
+          "id": "kn_rr_top",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.008,
+            "target": {
+              "op": "box",
+              "size": [
+                0.24,
+                0.08,
+                0.09
+              ],
+              "pos": [
+                0,
+                -0.025,
+                -0.12
+              ],
+              "rot": [
+                0,
+                90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "kn_rr_leg",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.14,
+              0.6,
+              0.085
+            ],
+            "pos": [
+              0,
+              -0.305,
+              -0.24
+            ]
+          }
+        },
+        {
+          "id": "kn_rr_hub",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.016,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.072,
+              "height": 0.3,
+              "pos": [
+                0,
+                -0.58,
+                -0.12
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_fl",
+      "solids": [
+        {
+          "id": "tire_fl",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_fl",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_ml",
+      "solids": [
+        {
+          "id": "tire_ml",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_ml",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_rl",
+      "solids": [
+        {
+          "id": "tire_rl",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_rl",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_fr",
+      "solids": [
+        {
+          "id": "tire_fr",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_fr",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_mr",
+      "solids": [
+        {
+          "id": "tire_mr",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_mr",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "w_rr",
+      "solids": [
+        {
+          "id": "tire_rr",
+          "material": "rubber",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.036,
+            "target": {
+              "op": "cylinder",
+              "radius": "$wr",
+              "height": "$ww",
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bead_rr",
+          "material": "aluminum",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.01,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.27,
+              "height": 0.344,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "boom",
+      "solids": [
+        {
+          "id": "boom_spar",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "box",
+              "size": [
+                1.24,
+                0.18,
+                0.22
+              ],
+              "pos": [
+                0.62,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "boom_sleeve",
+          "material": "insulation",
+          "color": "#e8f1f5",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.02,
+            "target": {
+              "op": "box",
+              "size": [
+                0.64,
+                0.21,
+                0.25
+              ],
+              "pos": [
+                0.6,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "boom_band",
+          "material": "insulation",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.015,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.22,
+                0.26
+              ],
+              "pos": [
+                1,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "boom_hyd_cyl",
+          "material": "aluminum",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.6407,
+                0.075,
+                0.075
+              ],
+              "pos": [
+                0.4,
+                -0.125,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                2.6838
+              ]
+            }
+          }
+        },
+        {
+          "id": "boom_hyd_rod",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.003,
+            "target": {
+              "op": "box",
+              "size": [
+                0.402,
+                0.038,
+                0.038
+              ],
+              "pos": [
+                0.9,
+                -0.09,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                5.7106
+              ]
+            }
+          }
+        },
+        {
+          "id": "boom_end_pin",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.09,
+              "height": 0.26,
+              "pos": [
+                1.24,
+                0,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "stick",
+      "solids": [
+        {
+          "id": "stick_spar",
+          "material": "titanium",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "box",
+              "size": [
+                0.92,
+                0.14,
+                0.17
+              ],
+              "pos": [
+                0.46,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "stick_conduit",
+          "material": "insulation",
+          "color": "#6aaed6",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.6,
+              0.05,
+              0.12
+            ],
+            "pos": [
+              0.44,
+              0.09,
+              0
+            ]
+          }
+        },
+        {
+          "id": "stick_hyd_cyl",
+          "material": "aluminum",
+          "color": "#2a3038",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.5201,
+                0.06,
+                0.06
+              ],
+              "pos": [
+                0.36,
+                0.135,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                -1.1017
+              ]
+            }
+          }
+        },
+        {
+          "id": "stick_hyd_rod",
+          "material": "aluminum",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.003,
+            "target": {
+              "op": "box",
+              "size": [
+                0.2864,
+                0.034,
+                0.034
+              ],
+              "pos": [
+                0.74,
+                0.1,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                -12.0948
+              ]
+            }
+          }
+        },
+        {
+          "id": "stick_wrist_pin",
+          "material": "titanium",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.07,
+              "height": 0.22,
+              "pos": [
+                0.92,
+                0,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "cutter",
+      "solids": [
+        {
+          "id": "cutter_clevis",
+          "material": "titanium",
+          "color": "#3b4450",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.26,
+                0.16,
+                0.3
+              ],
+              "pos": [
+                -0.09,
+                0.06,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "cutter_shroud_back",
+          "material": "cfrp",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "box",
+              "size": [
+                0.4,
+                0.32,
+                0.96
+              ],
+              "pos": [
+                0.03,
+                0.02,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "cutter_shroud_top",
+          "material": "cfrp",
+          "color": "#e05a2b",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.34,
+              0.016,
+              0.98
+            ],
+            "pos": [
+              0.2,
+              0.16,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              -14
+            ]
+          }
+        },
+        {
+          "id": "cutter_cheek_l",
+          "material": "aluminum",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.4,
+              0.26,
+              0.016
+            ],
+            "pos": [
+              0.16,
+              -0.02,
+              -0.49
+            ]
+          }
+        },
+        {
+          "id": "cutter_cheek_r",
+          "material": "aluminum",
+          "color": "#9eaab8",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.4,
+              0.26,
+              0.016
+            ],
+            "pos": [
+              0.16,
+              -0.02,
+              0.49
+            ]
+          }
+        },
+        {
+          "id": "milling_drum",
+          "material": "titanium",
+          "color": "#c2ccd6",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.0045,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.14,
+              "height": 0.94,
+              "pos": [
+                0.24,
+                -0.04,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "tooth_fwd_0",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.04,
+              0.038
+            ],
+            "pos": [
+              0.38,
+              -0.1,
+              -0.36
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "tooth_fwd_1",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.04,
+              0.038
+            ],
+            "pos": [
+              0.38,
+              -0.1,
+              -0.18
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "tooth_fwd_2",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.04,
+              0.038
+            ],
+            "pos": [
+              0.38,
+              -0.1,
+              0
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "tooth_fwd_3",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.04,
+              0.038
+            ],
+            "pos": [
+              0.38,
+              -0.1,
+              0.18
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "tooth_fwd_4",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "wedge",
+            "size": [
+              0.1,
+              0.04,
+              0.038
+            ],
+            "pos": [
+              0.38,
+              -0.1,
+              0.36
+            ],
+            "rot": [
+              0,
+              180,
+              0
+            ]
+          }
+        },
+        {
+          "id": "scoop_lip",
+          "material": "titanium",
+          "color": "#2a3038",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.32,
+              0.015,
+              0.94
+            ],
+            "pos": [
+              0.22,
+              -0.135,
+              0
+            ],
+            "rot": [
+              0,
+              0,
+              -6
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "susp_fl",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_fl",
+      "parent_pos": [
+        1.04,
+        0.12,
+        -0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.25,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "susp_ml",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_ml",
+      "parent_pos": [
+        0,
+        0.12,
+        -0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.15,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "susp_rl",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_rl",
+      "parent_pos": [
+        -1.04,
+        0.12,
+        -0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.055,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "susp_fr",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_fr",
+      "parent_pos": [
+        1.04,
+        0.12,
+        0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.25,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "susp_mr",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_mr",
+      "parent_pos": [
+        0,
+        0.12,
+        0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.15,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "susp_rr",
+      "type": "prismatic",
+      "parent": "chassis",
+      "child": "strut_rr",
+      "parent_pos": [
+        -1.04,
+        0.12,
+        0.86
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -0.24,
+        0.24
+      ],
+      "joint_stiffness": 13500,
+      "springref": -0.055,
+      "joint_damping": 850,
+      "armature": 0.5
+    },
+    {
+      "id": "steer_fl",
+      "type": "revolute",
+      "parent": "strut_fl",
+      "child": "knuckle_fl",
+      "parent_pos": [
+        0,
+        -0.04,
+        -0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -30,
+        30
+      ],
+      "stowed_q": 0,
+      "joint_damping": 14,
+      "armature": 0.14,
+      "actuator": {
+        "mode": "position",
+        "power_w": 450,
+        "max_effort": 480,
+        "stiffness": 2000,
+        "damping": 200
+      }
+    },
+    {
+      "id": "steer_rl",
+      "type": "revolute",
+      "parent": "strut_rl",
+      "child": "knuckle_rl",
+      "parent_pos": [
+        0,
+        -0.04,
+        -0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -30,
+        30
+      ],
+      "stowed_q": 0,
+      "joint_damping": 14,
+      "armature": 0.14,
+      "actuator": {
+        "mode": "position",
+        "power_w": 450,
+        "max_effort": 480,
+        "stiffness": 2000,
+        "damping": 200
+      }
+    },
+    {
+      "id": "steer_fr",
+      "type": "revolute",
+      "parent": "strut_fr",
+      "child": "knuckle_fr",
+      "parent_pos": [
+        0,
+        -0.04,
+        0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -30,
+        30
+      ],
+      "stowed_q": 0,
+      "joint_damping": 14,
+      "armature": 0.14,
+      "actuator": {
+        "mode": "position",
+        "power_w": 450,
+        "max_effort": 480,
+        "stiffness": 2000,
+        "damping": 200
+      }
+    },
+    {
+      "id": "steer_rr",
+      "type": "revolute",
+      "parent": "strut_rr",
+      "child": "knuckle_rr",
+      "parent_pos": [
+        0,
+        -0.04,
+        0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "limits": [
+        -30,
+        30
+      ],
+      "stowed_q": 0,
+      "joint_damping": 14,
+      "armature": 0.14,
+      "actuator": {
+        "mode": "position",
+        "power_w": 450,
+        "max_effort": 480,
+        "stiffness": 2000,
+        "damping": 200
+      }
+    },
+    {
+      "id": "j_fl",
+      "type": "continuous",
+      "parent": "knuckle_fl",
+      "child": "w_fl",
+      "parent_pos": [
+        0,
+        -0.58,
+        -0.005
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_ml",
+      "type": "continuous",
+      "parent": "strut_ml",
+      "child": "w_ml",
+      "parent_pos": [
+        0,
+        -0.62,
+        -0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_rl",
+      "type": "continuous",
+      "parent": "knuckle_rl",
+      "child": "w_rl",
+      "parent_pos": [
+        0,
+        -0.58,
+        -0.005
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_fr",
+      "type": "continuous",
+      "parent": "knuckle_fr",
+      "child": "w_fr",
+      "parent_pos": [
+        0,
+        -0.58,
+        0.005
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_mr",
+      "type": "continuous",
+      "parent": "strut_mr",
+      "child": "w_mr",
+      "parent_pos": [
+        0,
+        -0.62,
+        0.34
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_rr",
+      "type": "continuous",
+      "parent": "knuckle_rr",
+      "child": "w_rr",
+      "parent_pos": [
+        0,
+        -0.58,
+        0.005
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "joint_damping": 3,
+      "armature": 0.16,
+      "actuator": {
+        "mode": "velocity",
+        "power_w": 3200,
+        "max_effort": 1500,
+        "damping": 380
+      }
+    },
+    {
+      "id": "j_boom",
+      "type": "revolute",
+      "parent": "chassis",
+      "child": "boom",
+      "parent_pos": [
+        0.92,
+        0.48,
+        0
+      ],
+      "parent_rot": [
+        0,
+        0,
+        28
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -44,
+        52
+      ],
+      "stowed_q": 16,
+      "joint_damping": 35,
+      "armature": 0.45,
+      "actuator": {
+        "mode": "position",
+        "power_w": 2800,
+        "max_effort": 8200,
+        "stiffness": 16500,
+        "damping": 1650
+      }
+    },
+    {
+      "id": "j_stick",
+      "type": "revolute",
+      "parent": "boom",
+      "child": "stick",
+      "parent_pos": [
+        1.24,
+        0,
+        0
+      ],
+      "parent_rot": [
+        0,
+        0,
+        -46
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -72,
+        58
+      ],
+      "stowed_q": -8,
+      "joint_damping": 22,
+      "armature": 0.25,
+      "actuator": {
+        "mode": "position",
+        "power_w": 1800,
+        "max_effort": 3800,
+        "stiffness": 8000,
+        "damping": 800
+      }
+    },
+    {
+      "id": "j_cutter",
+      "type": "revolute",
+      "parent": "stick",
+      "child": "cutter",
+      "parent_pos": [
+        0.92,
+        0,
+        0
+      ],
+      "parent_rot": [
+        0,
+        0,
+        -14
+      ],
+      "child_pos": [
+        -0.18,
+        0.08,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -70,
+        58
+      ],
+      "stowed_q": 0,
+      "joint_damping": 14,
+      "armature": 0.15,
+      "actuator": {
+        "mode": "position",
+        "power_w": 1000,
+        "max_effort": 1600,
+        "stiffness": 3400,
+        "damping": 340
+      }
+    }
+  ],
+  "components": [
+    {
+      "id": "wd_fl",
+      "type": "wheel_drive",
+      "link": "w_fl",
+      "joint": "j_fl",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "wd_ml",
+      "type": "wheel_drive",
+      "link": "w_ml",
+      "joint": "j_ml",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "wd_rl",
+      "type": "wheel_drive",
+      "link": "w_rl",
+      "joint": "j_rl",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "wd_fr",
+      "type": "wheel_drive",
+      "link": "w_fr",
+      "joint": "j_fr",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "wd_mr",
+      "type": "wheel_drive",
+      "link": "w_mr",
+      "joint": "j_mr",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "wd_rr",
+      "type": "wheel_drive",
+      "link": "w_rr",
+      "joint": "j_rr",
+      "radius": "$wr",
+      "width": "$ww",
+      "power_w": 3200,
+      "friction": [
+        0.9,
+        0.02,
+        0.015
+      ],
+      "tire_stiffness": 16500,
+      "tire_damping": 250
+    },
+    {
+      "id": "scoop",
+      "type": "scoop_edge",
+      "link": "cutter",
+      "pos": [
+        0.36,
+        -0.12,
+        0
+      ],
+      "width": 0.94,
+      "depth": 0.26,
+      "power_w": 2400
+    },
+    {
+      "id": "hopper",
+      "type": "hopper_bay",
+      "link": "chassis",
+      "pos": [
+        -0.48,
+        0.63,
+        0
+      ],
+      "size": [
+        1.46,
+        0.65,
+        1.38
+      ],
+      "capacity_kg": 2200
+    },
+    {
+      "id": "batt",
+      "type": "battery",
+      "link": "chassis",
+      "pos": [
+        -0.46,
+        0.04,
+        0
+      ],
+      "size": [
+        1.2,
+        0.28,
+        0.96
+      ],
+      "chem": "lfp"
+    },
+    {
+      "id": "cpu",
+      "type": "computer",
+      "link": "chassis",
+      "pos": [
+        0.68,
+        0.08,
+        0
+      ],
+      "size": [
+        0.28,
+        0.16,
+        0.3
+      ],
+      "power_w": 60
+    },
+    {
+      "id": "dish",
+      "type": "starlink",
+      "link": "chassis",
+      "pos": [
+        -1.38,
+        1.31,
+        0
+      ],
+      "size": [
+        0.58,
+        0.38
+      ]
+    },
+    {
+      "id": "lidar",
+      "type": "lidar",
+      "link": "chassis",
+      "pos": [
+        0.76,
+        0.76,
+        0.51
+      ],
+      "range_m": 30,
+      "fov_deg": 270,
+      "rays": 32
+    },
+    {
+      "id": "imu",
+      "type": "imu",
+      "link": "chassis",
+      "pos": [
+        0.35,
+        0.16,
+        0
+      ]
+    },
+    {
+      "id": "heater",
+      "type": "heater",
+      "link": "chassis",
+      "pos": [
+        -0.16,
+        0.2,
+        0
+      ],
+      "power_w": 7800,
+      "min_temp_k": 258
+    },
+    {
+      "id": "rad_l",
+      "type": "radiator",
+      "link": "chassis",
+      "pos": [
+        -1.38,
+        0.8,
+        -0.4
+      ],
+      "size": [
+        0.34,
+        0.03,
+        0.36
+      ],
+      "area_m2": 2.8,
+      "emissivity": 0.92,
+      "absorptivity": 0.12
+    },
+    {
+      "id": "rad_r",
+      "type": "radiator",
+      "link": "chassis",
+      "pos": [
+        -1.38,
+        0.8,
+        0.4
+      ],
+      "size": [
+        0.34,
+        0.03,
+        0.36
+      ],
+      "area_m2": 2.8,
+      "emissivity": 0.92,
+      "absorptivity": 0.12
+    },
+    {
+      "id": "lamp_fl",
+      "type": "light",
+      "link": "chassis",
+      "pos": [
+        1.54,
+        0.03,
+        -0.54
+      ],
+      "radius": 0.065,
+      "power_w": 45
+    },
+    {
+      "id": "lamp_fr",
+      "type": "light",
+      "link": "chassis",
+      "pos": [
+        1.54,
+        0.03,
+        0.54
+      ],
+      "radius": 0.065,
+      "power_w": 45
+    },
+    {
+      "id": "lamp_cab_l",
+      "type": "light",
+      "link": "chassis",
+      "pos": [
+        1.06,
+        0.62,
+        -0.51
+      ],
+      "radius": 0.052,
+      "power_w": 35
+    },
+    {
+      "id": "lamp_cab_r",
+      "type": "light",
+      "link": "chassis",
+      "pos": [
+        1.06,
+        0.62,
+        0.51
+      ],
+      "radius": 0.052,
+      "power_w": 35
+    }
   ]
 }

@@ -2,7 +2,6 @@
   "name": "ad-futurum",
   "version": "0.0.1",
   "private": true,
-  "license": "AGPL-3.0-or-later",
   "type": "module",
   "description": "Ad Futurum: an open-source Mars colony priced in joules.",
   "scripts": {

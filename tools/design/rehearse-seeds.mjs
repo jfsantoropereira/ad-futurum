@@ -25,7 +25,7 @@ for (const file of files) {
 }
 assert.ok(previous.size, 'No changed designs to rehearse');
 
-const archive = (process.env.ADF_BACKUPS || 'backups/hourly');
+const archive = '/home/admin/adf-backups/hourly';
 const latest = readdirSync(archive).filter((file) => /^adf-\d{8}T\d{4}Z\.db$/.test(file)).sort().at(-1);
 assert.ok(latest, 'No hourly backup available');
 const source = join(archive, latest);

@@ -1,13 +1,21 @@
 // Everything the factory reads or writes. Server first (docs/API.md); when a
 // call fails the scene keeps working from the Season 0 files in /content.
 import { computeDesign } from '@shared/design.js';
+import '@shared/v3/compat.js';
 
 const SEASON0 = '/content/season0/';
 const FILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-// the small vehicles a new player is shown first (Pup, Barrow, Sprout, Gnat);
+// the proved adf/1 vehicles a new player is shown first;
 // the names stand in when the files cannot be read
-const STARTERS = ['starter-buggy.json', 'starter-truck.json', 'starter-digger.json', 'starter-flyer.json'];
-const STARTER_NAMES = ['Pup', 'Barrow', 'Sprout', 'Gnat'];
+const STARTERS = ['starter-buggy.json', 'starter-truck.json', 'starter-digger.json', 'grader.json', 'ice-rig.json', 'starter-flyer.json'];
+const STARTER_NAMES = [
+  'Pathfinder Rocker-Bogie',
+  'Mule 6x6 Hauler',
+  'Badger Articulated Excavator',
+  'Ares Regolith Grader',
+  'Korolev Ice-Wall Miner',
+  'Valkyrie Methalox Hopper',
+];
 
 async function json(url) {
   const r = await fetch(url);
@@ -36,7 +44,7 @@ export function createData(session) {
 
   async function season0Entries() {
     if (season0) return season0;
-    const files = new Set(['pathfinder-rover.json']);
+    const files = new Set(STARTERS);
     for (const site of ['jezero', 'korolev']) {
       const s = await quiet(json(`${SEASON0}site-${site}.json`));
       for (const p of s?.placements || []) if (p.file) files.add(p.file);
@@ -46,7 +54,7 @@ export function createData(session) {
       const id = file.replace(/\.json$/, '');
       if (!FILE_ID.test(id)) return;
       const design = await quiet(json(SEASON0 + file));
-      if (!design?.parts) return;
+      if (!design?.parts && !design?.links) return;
       const stats = computeDesign(design);
       const rec = { id, design, stats, owner: { id: 'founder', name: 'FOUNDER' }, published: true, file: SEASON0 + file };
       records.set(id, rec);

@@ -1,0 +1,111 @@
+# Run 1: node tools/landing/rehearse-world.mjs --close-in 120 (drive stopped no_path: the script's charging point sat inside the next reactor's keep-out; the audit failed because pay/give was committed while it ran)
+backup /home/admin/adf-backups/hourly/adf-20261129T1900Z.db
+copy   /srv/workspaces/personal/scratch/adf-market/data/landing/e2e/adf.db
+
+== the copy as backed up: integrity ok, foreign keys 0 problems
+cargo: bia: #1 1x Battery bank, #1 1x Solar array, #1 1x Pup; test: #1 1x Battery bank, #1 2x Pup; Prime: #1 1x Solar array, #1 1x Battery bank, #1 1x Pup; CenatoPork: #1 1x Battery bank@0, #1 1x Solar array@1, #1 1x Pup@2; iohollow: #1 1x Battery bank, #1 2x Pup, #2 1x Solar array
+window closes 2026-11-29T19:43:49.737Z
+
+== after the server's migrations, cargo and sessions: integrity ok, foreign keys 0 problems
+
+== 3. child: {"code":null,"signal":"SIGKILL"} after 120 s; markers ["@@started","@@record"]
+child stderr (last lines):
+left behind: 6 plots, 22 landed things, 0 landing records, 0 windows, landing time [{"closes_at":"2026-11-29T19:43:49.737Z","time":1795981429737}]
+
+== after the kill: integrity ok, foreign keys 0 problems
+landing: 6 landed, 0 waiting, 9 empty, 0 pieces kept
+
+== 4. second start: window recorded at landing time 2026-11-29T19:43:49.737Z (the close); landed 6, empty 9, waiting 0, kept 0
+plots 6, things 22; the same plots and things the killed run made: true
+
+== 5. landed
+CenatoPork#1 -> jezero jezero-016 [1800,-3450], ground -6.0..2.0 m, 1085 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [1800,-3450] ground -1.83 m; others within reach 0
+   land-<ship>-1    Battery bank  placement deployed=true battery 1638000.0 Wh at [1786,-3504] ground -3.40 m; others within reach 0
+   land-<ship>-2    Solar array   placement deployed=true battery 0.0 Wh at [1760,-3490] ground -2.07 m; others within reach 0
+   land-<ship>-3    Pup           machine   deployed=true battery 15288.0 Wh at [1744,-3506] ground -2.74 m; others within reach 0
+iohollow#2 -> jezero jezero-029 [2450,-2600], ground -0.9..4.6 m, 1462 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [2450,-2600] ground 2.38 m; others within reach 0
+   land-<ship>-1    Solar array   placement deployed=true battery 0.0 Wh at [2410,-2640] ground 4.12 m; others within reach 0
+Prime#1 -> jezero jezero-020 [950,-3550], ground 9.9..14.5 m, 1901 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [950,-3550] ground 12.21 m; others within reach 0
+   land-<ship>-1    Solar array   placement deployed=true battery 0.0 Wh at [910,-3590] ground 10.88 m; others within reach 0
+   land-<ship>-2    Battery bank  placement deployed=true battery 1638000.0 Wh at [936,-3604] ground 10.63 m; others within reach 0
+   land-<ship>-3    Pup           machine   deployed=true battery 15288.0 Wh at [894,-3606] ground 10.79 m; others within reach 0
+iohollow#1 -> jezero jezero-034 [750,-3650], ground 9.8..14.2 m, 2058 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [750,-3650] ground 12.43 m; others within reach 0
+   land-<ship>-1    Battery bank  placement deployed=true battery 1638000.0 Wh at [696,-3704] ground 12.87 m; others within reach 0
+   land-<ship>-2    Pup           machine   deployed=true battery 15288.0 Wh at [702,-3706] ground 12.43 m; others within reach 0
+   land-<ship>-3    Pup           machine   deployed=true battery 15288.0 Wh at [706,-3706] ground 12.12 m; others within reach 0
+bia#1 -> jezero jezero-022 [750,-3450], ground 10.7..18.9 m, 2141 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [750,-3450] ground 18.35 m; others within reach 0
+   land-<ship>-1    Solar array   placement deployed=true battery 0.0 Wh at [710,-3490] ground 18.27 m; others within reach 0
+   land-<ship>-2    Battery bank  placement deployed=true battery 1638000.0 Wh at [736,-3504] ground 17.07 m; others within reach 0
+   land-<ship>-3    Pup           machine   deployed=true battery 15288.0 Wh at [694,-3506] ground 18.02 m; others within reach 0
+test#1 -> jezero jezero-012 [2100,-3000], ground 0.6..9.3 m, 1208 m drive to the reactors
+   land-<ship>-ship Starship      placement deployed=true battery 0.0 Wh at [2100,-3000] ground 4.29 m; others within reach 0
+   land-<ship>-1    Battery bank  placement deployed=true battery 1638000.0 Wh at [2046,-3054] ground 2.71 m; others within reach 0
+   land-<ship>-2    Pup           machine   deployed=true battery 15288.0 Wh at [2052,-3056] ground 2.88 m; others within reach 0
+   land-<ship>-3    Pup           machine   deployed=true battery 15288.0 Wh at [2056,-3056] ground 3.00 m; others within reach 0
+placement and layout problems: 0; landed things not within 1% of full now: 0 of 22 (machines idle-draw from the landing on)
+
+== exhibit: 80 FOUNDER machines; status now {"idle":26,"running":34,"waiting":6,"stopped":14}; 9 moved or replanned in the last minute
+
+== restart: plots, records, windows, landing time and landed things unchanged (739c80f4a6f2b7d3 / 739c80f4a6f2b7d3)
+
+== drive: CenatoPork#1's Pup land-469092b10b84f363257aefd2197fce91-3 from [1744,-3506] to public-jezero-reactor-2 at [2875,-4125] (port [2694,-4026], 1289 m straight) and back
+program_set: 200 waiting
+   19:45:06 running/ pc=? at 1744,-3506 battery 15281 Wh
+   19:47:16 running/ pc=? at 1849,-3564 battery 15258 Wh
+   19:49:26 running/ pc=? at 1945,-3628 battery 15236 Wh
+   19:59:07 running/ pc=? at 2410,-3867 battery 15135 Wh
+   20:03:57 stopped/no_path pc=? at 2635,-3994 battery 15085 Wh
+reached the reactor: false; back on its plot: false; recharges: []
+file:///srv/workspaces/personal/scratch/adf-market/server/econ/audit.js:146
+  for (const { site, owner_id, sol, count } of econ.dischargeLegs()) {
+                                                    ^
+
+TypeError: econ.dischargeLegs is not a function or its return value is not iterable
+    at auditEconomy (file:///srv/workspaces/personal/scratch/adf-market/server/econ/audit.js:146:53)
+    at parent (file:///srv/workspaces/personal/scratch/adf-market/tools/landing/rehearse-world.mjs:249:22)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///srv/workspaces/personal/scratch/adf-market/tools/landing/rehearse-world.mjs:268:6
+
+Node.js v24.21.0
+exit 1
+
+# Run 2: node tools/landing/rehearse-world.mjs --resume --drive-min 100 (same copy, fixed charging point, pay and give added)
+
+== resumed on /srv/workspaces/personal/scratch/adf-market/data/landing/e2e/adf.db
+
+== at the resume: integrity ok, foreign keys 0 problems
+
+== drive: CenatoPork#1's Pup land-469092b10b84f363257aefd2197fce91-3 from [1744,-3506] to public-jezero-reactor-1 at [2835,-4125] (port [2667,-4011], 1289 m straight) and back
+program_set: 200 waiting
+   20:04:47 running/ pc=? at 2635,-3994 battery 15081 Wh
+   20:05:28 waiting/charger_queue pc=? at 2667,-4011 battery 15074 Wh
+   20:05:38 running/ pc=? at 2667,-4011 battery 15073 Wh
+   20:05:48 running/ pc=? at 2667,-4011 battery 15172 Wh
+   20:05:58 running/ pc=? at 2667,-4011 battery 15271 Wh
+   20:06:08 running/ pc=? at 2667,-4011 battery 15288 Wh
+   20:07:58 running/ pc=? at 2579,-3955 battery 15268 Wh
+   20:10:18 running/ pc=? at 2470,-3903 battery 15244 Wh
+   20:18:29 running/ pc=? at 2090,-3684 battery 15158 Wh
+   20:25:49 stopped/done pc=? at 1744,-3506 battery 15085 Wh
+reached the reactor: true; back on its plot: true; recharges: [{"source_id":"public-jezero-reactor-1","charged_J":66284,"lost_J":7365},{"source_id":"public-jezero-reactor-1","charged_J":359856,"lost_J":39984},{"source_id":"public-jezero-reactor-1","charged_J":359964,"lost_J":39996}]
+
+== pay and give: CenatoPork pays iohollow 1 MJ; iohollow gives CenatoPork a Pup
+before: CenatoPork {"site":"jezero","time":1795983949849,"balance_J":5896800000,"bank_J":5896800000,"title_J":0}; iohollow {"site":"jezero","time":1795983949849,"balance_J":5896800000,"bank_J":5896800000,"title_J":0}
+pay: 200 {"seq":1,"time":1795983949867,"site":"jezero","kind":"pay","from_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","to_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","J":1000000,"ref":null}
+give land-caf414a5a95d6afd8c01ca3b5845ebf7-2: 201 {"id":1,"time":1795983949878,"expires_at":1796605376588,"site":"jezero","from_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","to_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","kind":"thing","asset_id":"land-caf414a5a95d6afd8c01ca3b5845ebf7-2"}
+accept: 200 {"id":1,"entry":{"seq":2,"time":1795983949883,"site":"jezero","kind":"give","from_id":"0ba1bfba-d911-45dc-90a9-16a76d3cc3bd","to_id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","J":0,"ref":"land-caf414a5a95d6afd8c01ca3b5845ebf7-2"}}
+the Pup now belongs to: CenatoPork
+after: CenatoPork {"site":"jezero","time":1795983949886,"balance_J":5895800000,"bank_J":5896800000,"title_J":-1000000}; iohollow {"site":"jezero","time":1795983949886,"balance_J":5897800000,"bank_J":5896800000,"title_J":1000000}
+
+== economy audit: 0 violations
+jezero: total 29484000000 J; [{"owner":"bia","balance_J":5896800000,"bank_J":5896800000,"title_J":0,"world_J":5896800000,"equal":true},{"owner":"iohollow","balance_J":5897800000,"bank_J":5896800000,"title_J":1000000,"world_J":5896800000,"equal":true},{"owner":"test","balance_J":5896800000,"bank_J":5896800000,"title_J":0,"world_J":5896800000,"equal":true},{"owner":"Prime","balance_J":5896800000,"bank_J":5896800000,"title_J":0,"world_J":5896800000,"equal":true},{"owner":"CenatoPork","balance_J":5895800000,"bank_J":5896800000,"title_J":-1000000,"world_J":5896800000,"equal":true}]
+korolev: total 0 J; []
+
+== at the end: integrity ok, foreign keys 0 problems
+row counts changed since the cargo was loaded: econ_charge_legs 10 -> 11, econ_charges 852 -> 1499, econ_gifts 0 -> 1, econ_ledger 0 -> 2, econ_meter 80 -> 108, econ_titles 0 -> 2, site_events 2033 -> 1989, sqlite_sequence 0 -> 1, world_site_planning 3 -> 4
+exit 0

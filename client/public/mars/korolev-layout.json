@@ -4,7 +4,7 @@
  "note": "The worked ground of the base. Written by tools/mars/layout.mjs from the site file; do not edit by hand. Shapes: shared/terrain/data.js.",
  "source": {
   "file": "content/season0/site-korolev.json",
-  "hash": "7727e526a85a7c259fbd83b361494332",
+  "hash": "0dad7b80b3459f41d740803351dadee9",
   "designs": "2354dab2fe5b5ca64c6e90dce323876c"
  },
  "assumed": [],

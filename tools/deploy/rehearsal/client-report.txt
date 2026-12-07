@@ -1,0 +1,43 @@
+== The client: the new dist copied over the old one without --delete in 0.05 s: 43 old assets, 43 new, 61 after (18 old ones kept for open pages)
+new server answering after 0.59 s
+
+the new page: {
+ "page": "/",
+ "scripts": [
+  "http://127.0.0.1:4365/assets/main-R-foApKI.js"
+ ],
+ "api": [
+  "/api/auth/providers",
+  "/api/designs",
+  "/api/designs/f4d46fc38c9c",
+  "/api/presence",
+  "/api/sites/jezero/balances",
+  "/api/sites/jezero/events",
+  "/api/sites/jezero/land",
+  "/api/sites/jezero/snapshot",
+  "/api/sites/jezero/things",
+  "/api/sites/jezero/tiles"
+ ],
+ "problems": []
+}
+   screenshots: /srv/workspaces/personal/scratch/adf-market/data/deploy/client/shots-new
+
+an old page held open since before the deploy: {
+ "page": "/old-index.html",
+ "scripts": [
+  "http://127.0.0.1:4365/assets/main-CjMF0XVN.js"
+ ],
+ "api": [
+  "/api/auth/providers",
+  "/api/designs",
+  "/api/designs/f4d46fc38c9c",
+  "/api/presence",
+  "/api/sites/jezero/events",
+  "/api/sites/jezero/snapshot",
+  "/api/sites/jezero/tiles"
+ ],
+ "problems": []
+}
+   screenshots: /srv/workspaces/personal/scratch/adf-market/data/deploy/client/shots-old
+
+the project's smoke journey (tools/deploy-smoke.mjs): shot 06-mars-globe #/space/mars | shot 07-jezero-from-orbit #/mars/jezero | no errors

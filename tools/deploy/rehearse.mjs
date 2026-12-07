@@ -9,7 +9,7 @@
 //   node tools/deploy/rehearse.mjs home [--hold real]        every spot and facing: a landed Pup charges at and discharges into its own bank;
 //                                                            with the real holds, every landed machine at every bank of its plot
 //
-// Every run copies the newest $ADF_BACKUPS/adf-*.db (or --backup) into
+// Every run copies the newest /home/admin/adf-backups/hourly/adf-*.db (or --backup) into
 // data/deploy/<phase>/ and runs `node server/index.js` of data/deploy/tree-new (or tree-old)
 // as a child with the environment production will have, on a port above 4350. Nothing
 // here reads or writes the live folder, its data, or any unit. Reports go to

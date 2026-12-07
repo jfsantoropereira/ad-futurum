@@ -5,7 +5,7 @@
 #   tools/harden/round2-rerun.sh <evidence dir> <port>
 #
 # <evidence dir> holds ../council2 (the reviews) beside it, e.g.
-# /tmp/adf-r3-evidence/fix2 . The server must already
+# /srv/workspaces/personal/scratch/adf-r3-evidence/fix2 . The server must already
 # be running on <port> with fresh data in <evidence dir>/data-<port>, with
 # ADF_TRUST_PROXY=loopback and ADF_ADMIN_KEY=$ADMIN (default below). The two
 # sign-up scripts spend the hour's places, so they want servers of their own:

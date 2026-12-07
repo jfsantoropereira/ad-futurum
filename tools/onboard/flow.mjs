@@ -299,13 +299,14 @@ async function tab(context, mobile) {
       await page.evaluate(() => { document.querySelector('.login.play').scrollTop = 0; });
       const f = await d.fits();
       check(!f.sideways && !f.side && !f.small && f.top, `${label}: no sideways scroll, nothing off the edge, 40px targets, top in reach`);
+      const linkSeen = await page.evaluate(() => { const r = document.querySelector('.login.play .play-link .btn').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; });
+      check(linkSeen, `${label}: the link's button is on screen at the top`);
       await d.shot(`play-${label}`);
       if (f.scrolls) {
-        await page.locator('.login.play .play-link .btn').scrollIntoViewIfNeeded();
         await page.evaluate(() => { const v = document.querySelector('.login.play'); v.scrollTop = v.scrollHeight; });
         await page.waitForTimeout(300);
-        const seen = await page.evaluate(() => { const r = document.querySelector('.login.play .play-link .btn').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; });
-        check(seen, `${label}: scrolled down, the link's button is on screen`);
+        const seen = await page.evaluate(() => { const r = document.querySelector('.login.play form > .row:not(.play-link) .btn').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; });
+        check(seen, `${label}: scrolled down, the bottom buttons are on screen`);
         await d.shot(`play-${label}-scrolled`);
       }
     },

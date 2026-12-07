@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { ECON } from '../shared/constants.js';
 import { point } from '../shared/sim/program.js';
 import { MATERIALS } from '../shared/materials.js';
+import { PROVING_COURSE_VERSION } from '../shared/terrain/proving-ground.js';
 import { BODY_LIMIT, designContent, makeDesign, requireValue, SITES } from './input.js';
 // (a layout's program may use the world's own actions, such as a digger's escape)
 import { validateWorldProgram as validateProgram } from './world-program.js';
@@ -90,8 +92,11 @@ export function seedSeason0(store, dir) {
     }
   };
 
+  const isDesignFile = (name) => !name.startsWith('site-') && name !== 'seed-proofs.json';
+  const designFiles = files.filter(isDesignFile);
+  const seededHashes = new Map();
   const retyped = [];
-  for (const file of files.filter((name) => !name.startsWith('site-'))) {
+  for (const file of designFiles) {
     seedFile(file, (design) => {
       const content = designContent(design);
       const existing = store.seededDesign(file);
@@ -99,11 +104,38 @@ export function seedSeason0(store, dir) {
         ? { ...content, name: design.name }
         : makeDesign(design, content);
       store.transaction(() => store.seedDesign(file, founder.id, data));
+      seededHashes.set(createHash('sha256').update(content.json).digest('hex'), content.id);
       // A machine corrected only into a structure (the Feed bin, so that it can be a
       // delivery bin) is the same object typed right: moved to after every design is in.
       if (existing && existing.id !== content.id && machineToStructure(JSON.parse(existing.json), design)) {
         retyped.push({ file, from: existing.id, to: content.id });
       }
+    });
+  }
+
+  // Pre-seed verified MuJoCo proving-ground proofs for seeded adf/1 vehicles so they
+  // ship and appear proved immediately on startup without weakening the proving gate.
+  if (files.includes('seed-proofs.json') && typeof store.saveDesignProof === 'function') {
+    seedFile('seed-proofs.json', (proofs) => {
+      requireValue(proofs && typeof proofs === 'object' && !Array.isArray(proofs), 'Invalid seed proofs');
+      store.transaction(() => {
+        for (const [key, proof] of Object.entries(proofs)) {
+          const hash = proof?.content_hash ?? key;
+          const designId = seededHashes.get(hash);
+          if (!designId || proof?.passed !== true || proof?.course_version !== PROVING_COURSE_VERSION) continue;
+          if (store.hasPassingDesignProof?.(hash, PROVING_COURSE_VERSION)) continue;
+          store.saveDesignProof({
+            design_id: designId,
+            content_hash: hash,
+            course_version: PROVING_COURSE_VERSION,
+            passed: true,
+            metrics: proof.metrics ?? {},
+            replay: proof.replay ?? null,
+            proved_at: typeof proof.proved_at === 'string' ? proof.proved_at : new Date().toISOString(),
+            wall_ms: Number.isFinite(proof.wall_ms) ? proof.wall_ms : 0,
+          });
+        }
+      });
     });
   }
 
@@ -190,7 +222,7 @@ export function seedSeason0(store, dir) {
   }
 
   store.transaction(() => {
-    store.retireStaleSeeds(founder.id, files.filter((name) => !name.startsWith('site-')));
+    store.retireStaleSeeds(founder.id, designFiles);
   });
   return seeds;
 }

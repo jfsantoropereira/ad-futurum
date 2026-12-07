@@ -1,0 +1,106 @@
+soak: src /srv/workspaces/personal/scratch/adf-market/data/deploy/tree-new
+      backup /srv/workspaces/personal/scratch/adf-market/data/deploy/migrated-for-soak.db -> /srv/workspaces/personal/scratch/adf-market/data/deploy/soak/adf.db
+      2 sols, step 5000 ms, seed 1
+run 0: boot at 2026-11-30T21:15:20Z (sol 54358), epoch 342b3d60, pauses 1, 1455 things, opened in 296 ms
+run 0: audit at 2026-11-30T21:15:20Z (sol 54358) vs this boot: clean [10 ms]
+run 0: audit at 2026-11-30T21:15:20Z (sol 54358) vs first boot: clean [6 ms]
+run 0: strict audit (1 mJ a row, none a second) vs first boot: exact
+  child stderr: world: slow scheduler step { kind: 'finish', site: 'korolev', duration_ms: 27.2, suppressed: 0 }
+run 0: audit at 2026-12-01T03:25:15Z (sol 54359) vs this boot: clean [30 ms]
+run 0: audit at 2026-12-01T03:25:15Z (sol 54359) vs first boot: clean [13 ms]
+run 0: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 0: SIGKILLed (kill) after 58.4 s, exit SIGKILL
+run 1: boot at 2026-12-01T04:04:26Z (sol 54359), epoch da494f5a, pauses 1, 1455 things, opened in 446 ms
+run 1: audit at 2026-12-01T04:04:26Z (sol 54359) vs this boot: clean [15 ms]
+run 1: audit at 2026-12-01T04:04:26Z (sol 54359) vs first boot: clean [13 ms]
+run 1: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 1: audit at 2026-12-01T10:14:21Z (sol 54359) vs this boot: clean [14 ms]
+run 1: audit at 2026-12-01T10:14:21Z (sol 54359) vs first boot: clean [12 ms]
+run 1: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 1: blocked inside a meter write at 2026-12-01T15:53:11Z (2 rows in an open transaction)
+run 1: SIGKILLed (midturn) after 93.2 s, exit SIGKILL
+run 2: boot at 2026-12-01T16:12:55Z (sol 54359), epoch 7f2a4327, pauses 2, 1455 things, opened in 355 ms
+run 2: audit at 2026-12-01T16:12:55Z (sol 54359) vs this boot: clean [17 ms]
+run 2: audit at 2026-12-01T16:12:55Z (sol 54359) vs first boot: clean [13 ms]
+run 2: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 2: audit at 2026-12-01T22:22:50Z (sol 54360) vs this boot: clean [23 ms]
+run 2: audit at 2026-12-01T22:22:50Z (sol 54360) vs first boot: clean [21 ms]
+run 2: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 2: audit at 2026-12-02T04:32:45Z (sol 54360) vs this boot: clean [29 ms]
+run 2: audit at 2026-12-02T04:32:45Z (sol 54360) vs first boot: clean [26 ms]
+run 2: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 2: stopped cleanly after 87.2 s, exit 0
+run 3: boot at 2026-12-02T06:25:09Z (sol 54360), epoch 7f2a4327, pauses 2, 1455 things, opened in 326 ms
+run 3: audit at 2026-12-02T06:25:09Z (sol 54360) vs this boot: clean [34 ms]
+run 3: audit at 2026-12-02T06:25:09Z (sol 54360) vs first boot: clean [34 ms]
+run 3: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 3: audit at 2026-12-02T12:35:04Z (sol 54360) vs this boot: clean [30 ms]
+run 3: audit at 2026-12-02T12:35:04Z (sol 54360) vs first boot: clean [27 ms]
+run 3: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 3: audit at 2026-12-02T18:44:59Z (sol 54360) vs this boot: clean [32 ms]
+run 3: audit at 2026-12-02T18:44:59Z (sol 54360) vs first boot: clean [29 ms]
+run 3: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 3: audit at 2026-12-02T22:34:34Z (sol 54360) vs this boot: clean [35 ms]
+run 3: audit at 2026-12-02T22:34:34Z (sol 54360) vs first boot: clean [34 ms]
+run 3: strict audit (1 mJ a row, none a second) vs first boot: exact
+run 3: finished after 159.7 s, exit 0
+
+== Energy by site and sol (MJ; lost = store_loss + charge_loss; curt% of generated; open sol includes unsettled rows)
+  site    sol    generated   stored   lost  curtailed  curt%   direct discharged charge_in | drive dig dump grade sinter transfer idle | gen-identity off mJ
+  jezero  54358      1596.2    788.4  123.2      720.1  45.1%      0.0      355.9     320.3 | 248.5 8.8 2.9 3.8 480.7 3.7 17.4 | 0
+  jezero  54359    285775.8  54967.6 11572.7   224700.7  78.6%      0.0    54651.8   49186.6 | 8054.1 243.3 45.4 0.0 40729.6 78.3 407.4 | 0
+  jezero  54360*   286017.6  43309.6 8989.9   237895.8  83.2%      0.0    41777.1   37599.4 | 7539.7 230.3 44.5 0.0 29927.5 64.1 407.7 | 0
+  korolev 54358      9935.4   1436.9  244.0     8338.9  83.9%      0.0      843.8     759.4 | 279.0 12.9 0.6 22.3 482.2 2.3 11.7 | 0
+  korolev 54359    176629.9  32197.5 6525.4   140854.9  79.7%      0.0    29478.7   26530.8 | 8119.5 251.7 35.3 16.9 17841.4 46.6 345.4 | 0
+  korolev 54360*   175450.0  29697.1 6127.0   142453.2  81.2%      0.0    28273.3   25446.0 | 7527.9 244.8 41.0 0.0 15972.1 39.8 282.7 | 0
+
+== Machines that slept (idle at or below the 5% floor), stopped for want of charge, or reached empty, per site and sol
+  jezero sol 54358: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+  jezero sol 54359: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+  jezero sol 54360: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+  korolev sol 54358: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+  korolev sol 54359: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+  korolev sol 54360: slept 0 []; stopped no_charge 0 []; at 0 Wh 0 []
+
+== Time by activity per machine class (share of samples across the whole run)
+  jezero Badger                      x6   waiting:receiver 35.2%, stopped:at_grade 33.3%, working:drive 19.8%, working:wait 7.3%, working:dig 2.3%, working:transfer 1.6%, charging 0.4%, waiting:reserved 0.1%
+  jezero Cable layer                 x2   idle 100.0%
+  jezero Carrier                     x4   working:drive 73.1%, working:wait 25.0%, charging 1.9%
+  jezero Grader                      x5   stopped:at_grade 60.0%, stopped:cancelled 40.0%
+  jezero Handler                     x4   idle 75.0%, working:wait 23.3%, working:drive 1.6%, charging 0.1%
+  jezero Mole                        x2   idle 50.0%, working:drive 46.1%, working:wait 3.6%, charging 0.3%
+  jezero Mule                        x6   working:load 60.3%, working:drive 36.8%, working:dump 1.9%, charging 0.8%, working:transfer 0.2%, waiting:reserved 0.0%
+  jezero Sinter paver                x10  idle 60.0%, working:drive 18.7%, charging 14.4%, working:sinter 6.5%, working:wait 0.2%, waiting:charger_queue 0.2%
+  jezero Swift                       x2   working:drive 69.1%, working:wait 30.3%, charging 0.6%
+  korolev Badger                     x6   waiting:receiver 24.1%, stopped:done 22.3%, working:drive 22.3%, idle 16.7%, working:wait 10.7%, working:dig 2.7%, working:transfer 0.8%, charging 0.4%, working:grade 0.1%
+  korolev Cable layer                x2   idle 100.0%
+  korolev Carrier                    x4   working:drive 73.6%, working:wait 25.9%, charging 0.5%
+  korolev Grader                     x5   stopped:no_soil 40.0%, stopped:cancelled 40.0%, stopped:at_grade 20.0%
+  korolev Handler                    x4   idle 75.0%, working:wait 23.5%, working:drive 1.4%, charging 0.1%
+  korolev Mole                       x2   idle 100.0%
+  korolev Mule                       x6   working:load 39.8%, idle 33.3%, working:drive 25.1%, working:dump 1.1%, charging 0.5%, waiting:receiver 0.1%, working:transfer 0.1%
+  korolev Sinter paver               x8   idle 50.0%, working:drive 37.5%, charging 5.7%, working:sinter 3.9%, waiting:charger_queue 2.9%
+  korolev Swift                      x2   working:wait 50.9%, working:drive 48.4%, charging 0.7%
+
+== Bank fill over the last run (share of samples full >= 99.5%, empty <= 0.5%; min/max fraction)
+  jezero FOUNDER  Battery bank           x6: full 75.5%, empty 5.0%, min 0.000, max 1.000
+  jezero FOUNDER  Beacon                 x28: full 100.0%, empty 0.0%, min 1.000, max 1.000
+  jezero FOUNDER  Lamp post              x24: full 100.0%, empty 0.0%, min 1.000, max 1.000
+  korolev FOUNDER  Battery bank           x6: full 78.6%, empty 0.0%, min 0.443, max 1.000
+  korolev FOUNDER  Beacon                 x28: full 100.0%, empty 0.0%, min 1.000, max 1.000
+  korolev FOUNDER  Lamp post              x24: full 100.0%, empty 0.0%, min 1.000, max 1.000
+
+== Turns
+  run 0 sol 54358 : 1349 turns, 173 turns/s, mean 5.74 ms, cpu 5.73 ms, p99 8.1 ms, worst 32.6 ms (4 jobs at 2026-11-30T21:15:35Z), world 99% of wall, 149x real time
+  run 0 sol 54359 : 9441 turns, 208 turns/s, mean 4.77 ms, cpu 4.76 ms, p99 7.7 ms, worst 21.6 ms (1 jobs at 2026-12-01T01:35:05Z), world 99% of wall, 464x real time
+  run 1 sol 54359 : 10874 turns, 204 turns/s, mean 5.02 ms, cpu 5.01 ms, p99 8.0 ms, worst 15.3 ms (3 jobs at 2026-12-01T04:04:31Z), world 102% of wall, 416x real time
+  run 2 sol 54359 : 8241 turns, 223 turns/s, mean 4.45 ms, cpu 4.44 ms, p99 8.0 ms, worst 16.3 ms (2 jobs at 2026-12-01T16:39:50Z), world 99% of wall, 586x real time
+  run 2 sol 54360 : 137 turns, 233 turns/s, mean 3.74 ms, cpu 3.72 ms, p99 8.3 ms, worst 8.4 ms (4 jobs at 2026-12-01T22:18:10Z), world 87% of wall, 877x real time
+  run 2 sol 54360 : 7429 turns, 223 turns/s, mean 4.44 ms, cpu 4.43 ms, p99 8.6 ms, worst 16.4 ms (7 jobs at 2026-12-02T02:18:20Z), world 99% of wall, 666x real time
+  run 2 sol 54360 : 3109 turns, 197 turns/s, mean 5.05 ms, cpu 5.04 ms, p99 7.6 ms, worst 14.8 ms (4 jobs at 2026-12-02T05:27:35Z), world 99% of wall, 427x real time
+  run 3 sol 54360 : 13070 turns, 185 turns/s, mean 5.37 ms, cpu 5.36 ms, p99 7.7 ms, worst 78.3 ms (1 jobs at 2026-12-02T06:29:04Z), world 99% of wall, 314x real time
+  run 3 sol 54360 : 10387 turns, 196 turns/s, mean 5.08 ms, cpu 5.06 ms, p99 7.9 ms, worst 17.3 ms (6 jobs at 2026-12-02T13:31:49Z), world 99% of wall, 418x real time
+  run 3 sol 54360 : 7102 turns, 202 turns/s, mean 4.92 ms, cpu 4.90 ms, p99 7.9 ms, worst 13.9 ms (5 jobs at 2026-12-02T22:02:59Z), world 100% of wall, 393x real time
+  total: 71139 turns, 435117 jobs, 202 turns/s, mean 4.935 ms/turn, turn wall 351.0 s, turn CPU 350.2 s (202.31 s CPU per sol) for 1.73 sols (202.78 s per sol), worst 78.3 ms at 2026-12-02T06:29:04Z, 1 turns over 50 ms
+
+SOAK PASSED

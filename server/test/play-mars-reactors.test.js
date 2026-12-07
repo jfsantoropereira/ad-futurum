@@ -16,10 +16,11 @@ test('reactorQueries covers every public reactor of both sites within 128 m', ()
   for (const site of SITES) {
     const positions = readLanding(site).public_reactors.positions;
     assert.equal(positions.length, 3, site);
-    // The old single-midpoint query missed every reactor on both sites (485-1982 m out).
+    // The old single-midpoint query missed every reactor at Jezero (485-1982 m out). (Korolev's glacier-wall
+    // reactors stand in an arc with the middle one near that midpoint: the coverage checks below are what count.)
     const cx = positions.reduce((s, p) => s + p.pos[0], 0) / positions.length;
     const cz = positions.reduce((s, p) => s + p.pos[1], 0) / positions.length;
-    for (const { pos } of positions) {
+    if (site === 'jezero') for (const { pos } of positions) {
       assert.ok(Math.hypot(pos[0] - cx, pos[1] - cz) > MAX_THINGS_RADIUS_M, `${site} reactor unexpectedly inside old midpoint circle`);
     }
 

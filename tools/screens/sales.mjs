@@ -15,7 +15,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : fallback; };
 const url = option('url', 'http://127.0.0.1:4347'), design = option('design', 'Pup');
-const tokens = JSON.parse(readFileSync(path.resolve(root, '../adf-data/screens/data/tokens.json'), 'utf8'));
+const tokens = JSON.parse(readFileSync(path.resolve(root, '../adf-market-data/screens/data/tokens.json'), 'utf8'));
 const who = Object.fromEntries(Object.entries(tokens).map(([id, v]) => [v.name, { id, token: v.token }]));
 const SOL = 88775244;
 async function call(as, method, route, body) {

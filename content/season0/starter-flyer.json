@@ -1,21 +1,1801 @@
 {
-  "format": "adf/0",
-  "name": "Gnat",
-  "kind": "vehicle",
-  "parts": [
-    { "type": "rotor", "radius": 1, "blades": 6, "chord": 0.08, "motor_w": 1100, "pos": [1.2, 0.892, 1.2], "mirror": "xz" },
-    { "type": "cylinder", "radius": 0.023, "pos": [0.651, 0.675, 0.651], "rot": [0, -45, -81.143], "height": 1.572, "material": "cfrp", "shell": 0.0008, "mirror": "xz" },
-    { "type": "cylinder", "radius": 0.043, "height": 0.162, "pos": [1.2, 0.796, 1.2], "material": "cfrp", "shell": 0.001, "color": "#ff7a45", "mirror": "xz" },
-    { "type": "capsule", "radius": 0.18, "height": 1.2, "pos": [0, 0.5, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#f1ece1" },
-    { "type": "cylinder", "radius": 0.185, "height": 0.09, "pos": [0.264, 0.5, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#ff7a45" },
-    { "type": "cylinder", "radius": 0.029, "height": 0.84, "pos": [-0.936, 0.554, 0], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.0008, "color": "#f1ece1" },
-    { "type": "box", "size": [0.234, 0.306, 0.02], "pos": [-1.296, 0.68, 0], "rot": [0, 0, 20], "material": "cfrp", "shell": 0.0008, "color": "#ff7a45" },
-    { "type": "sphere", "radius": 0.058, "pos": [0.396, 0.329, 0], "material": "aluminum", "shell": 0.002, "color": "#2b2d31" },
-    { "type": "computer", "size": [0.04, 0.06, 0.14], "pos": [0.57, 0.5, 0] },
-    { "type": "starlink", "size": [0.24, 0.16], "pos": [0.24, 0.73, 0] },
-    { "type": "solar_panel", "size": [0.5, 0.24], "tech": "triple_junction", "pos": [-0.192, 0.71, 0] },
-    { "type": "battery", "chem": "nmc", "size": [0.3, 0.06, 0.15], "pos": [0, 0.31, 0], "color": "#2b2d31" },
-    { "type": "cylinder", "radius": 0.013, "height": 0.9, "pos": [0, 0.013, 0.32], "rot": [0, 0, 90], "material": "cfrp", "shell": 0.001, "mirror": "z" },
-    { "type": "cylinder", "radius": 0.009, "height": 0.41, "pos": [0.264, 0.209, 0.26], "rot": [-17.021, 0, 0], "material": "cfrp", "shell": 0.001, "mirror": "xz" }
+  "format": "adf/1",
+  "name": "Valkyrie Methalox Hopper",
+  "kind": "flyer",
+  "links": [
+    {
+      "id": "airframe",
+      "root": true,
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "solids": [
+        {
+          "id": "bell",
+          "material": "titanium",
+          "color": "#495057",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "open_faces": [
+              "+Y",
+              "-Y"
+            ],
+            "target": {
+              "op": "cylinder",
+              "radius": 0.42,
+              "radius_top": 0.15,
+              "height": 0.72,
+              "pos": [
+                0,
+                0.82,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bell_lip",
+          "material": "titanium",
+          "color": "#343a40",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "open_faces": [
+              "+Y",
+              "-Y"
+            ],
+            "target": {
+              "op": "cylinder",
+              "radius": 0.435,
+              "height": 0.035,
+              "pos": [
+                0,
+                0.4775,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bell_band",
+          "material": "titanium",
+          "color": "#343a40",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.25,
+              "radius_top": 0.24,
+              "height": 0.035,
+              "pos": [
+                0,
+                0.95,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "bell_band_lo",
+          "material": "titanium",
+          "color": "#343a40",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.345,
+              "radius_top": 0.335,
+              "height": 0.03,
+              "pos": [
+                0,
+                0.7,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "powerhead",
+          "material": "titanium",
+          "color": "#343a40",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.2,
+              "height": 0.22,
+              "pos": [
+                0,
+                1.27,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "skirt",
+          "material": "insulation",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.96,
+              "radius_top": 0.86,
+              "height": 0.5,
+              "pos": [
+                0,
+                1.25,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "skirt_ring",
+          "material": "insulation",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "open_faces": [
+              "+Y",
+              "-Y"
+            ],
+            "target": {
+              "op": "cylinder",
+              "radius": 0.975,
+              "height": 0.04,
+              "pos": [
+                0,
+                1.02,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "ch4_skin",
+          "material": "insulation",
+          "color": "#e6eaee",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.86,
+              "height": 1.1,
+              "pos": [
+                0,
+                2,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "intertank",
+          "material": "insulation",
+          "color": "#df6a28",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "open_faces": [
+              "+Y",
+              "-Y"
+            ],
+            "target": {
+              "op": "cylinder",
+              "radius": 0.875,
+              "height": 0.13,
+              "pos": [
+                0,
+                2.615,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "lox_skin",
+          "material": "insulation",
+          "color": "#cfd6de",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.86,
+              "height": 1.3,
+              "pos": [
+                0,
+                3.33,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "avionics_mli",
+          "material": "insulation",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.872,
+              "height": 0.32,
+              "pos": [
+                0,
+                4.14,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "cargo_skin",
+          "material": "insulation",
+          "color": "#e6eaee",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.86,
+              "height": 0.8,
+              "pos": [
+                0,
+                4.7,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "cargo_ring",
+          "material": "insulation",
+          "color": "#df6a28",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "open_faces": [
+              "+Y",
+              "-Y"
+            ],
+            "target": {
+              "op": "cylinder",
+              "radius": 0.872,
+              "height": 0.05,
+              "pos": [
+                0,
+                5.105,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "nose",
+          "material": "insulation",
+          "color": "#cfd6de",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.03,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.86,
+              "radius_top": 0.5,
+              "height": 0.34,
+              "pos": [
+                0,
+                5.3,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "top_deck",
+          "material": "cfrp",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.5,
+              "height": 0.04,
+              "pos": [
+                0,
+                5.49,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "sensor_dome",
+          "material": "polycarbonate",
+          "color": "#2d333b",
+          "cad": {
+            "op": "hemisphere",
+            "radius": 0.13,
+            "pos": [
+              0.24,
+              5.51,
+              0
+            ]
+          }
+        },
+        {
+          "id": "door_1",
+          "material": "aluminum",
+          "color": "#df6a28",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.012,
+              0.6,
+              0.6
+            ],
+            "pos": [
+              0.612,
+              4.7,
+              0.612
+            ],
+            "rot": [
+              0,
+              -45,
+              0
+            ]
+          }
+        },
+        {
+          "id": "door_2",
+          "material": "aluminum",
+          "color": "#df6a28",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.012,
+              0.6,
+              0.6
+            ],
+            "pos": [
+              -0.612,
+              4.7,
+              0.612
+            ],
+            "rot": [
+              0,
+              -135,
+              0
+            ]
+          }
+        },
+        {
+          "id": "door_3",
+          "material": "aluminum",
+          "color": "#df6a28",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.012,
+              0.6,
+              0.6
+            ],
+            "pos": [
+              -0.612,
+              4.7,
+              -0.612
+            ],
+            "rot": [
+              0,
+              -225,
+              0
+            ]
+          }
+        },
+        {
+          "id": "door_4",
+          "material": "aluminum",
+          "color": "#df6a28",
+          "cad": {
+            "op": "box",
+            "size": [
+              0.012,
+              0.6,
+              0.6
+            ],
+            "pos": [
+              0.612,
+              4.7,
+              -0.612
+            ],
+            "rot": [
+              0,
+              -315,
+              0
+            ]
+          }
+        },
+        {
+          "id": "rcs_1",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.16,
+                0.2
+              ],
+              "pos": [
+                0.74,
+                5.22,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                22
+              ]
+            }
+          }
+        },
+        {
+          "id": "rcs_2",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.16,
+                0.2
+              ],
+              "pos": [
+                0,
+                5.22,
+                0.74
+              ],
+              "rot": [
+                0,
+                -90,
+                22
+              ]
+            }
+          }
+        },
+        {
+          "id": "rcs_3",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.16,
+                0.2
+              ],
+              "pos": [
+                -0.74,
+                5.22,
+                0
+              ],
+              "rot": [
+                0,
+                -180,
+                22
+              ]
+            }
+          }
+        },
+        {
+          "id": "rcs_4",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "box",
+              "size": [
+                0.14,
+                0.16,
+                0.2
+              ],
+              "pos": [
+                0,
+                5.22,
+                -0.74
+              ],
+              "rot": [
+                0,
+                -270,
+                22
+              ]
+            }
+          }
+        },
+        {
+          "id": "raceway_1",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.003,
+            "target": {
+              "op": "box",
+              "size": [
+                0.05,
+                2.45,
+                0.09
+              ],
+              "pos": [
+                0.622,
+                2.72,
+                0.622
+              ],
+              "rot": [
+                0,
+                -45,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "raceway_2",
+          "material": "aluminum",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.003,
+            "target": {
+              "op": "box",
+              "size": [
+                0.05,
+                2.45,
+                0.09
+              ],
+              "pos": [
+                -0.622,
+                2.72,
+                -0.622
+              ],
+              "rot": [
+                0,
+                -225,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hinge_mount_1",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "box",
+              "size": [
+                0.2,
+                0.22,
+                0.5
+              ],
+              "pos": [
+                0.9,
+                1.36,
+                0
+              ],
+              "rot": [
+                0,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hinge_mount_2",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "box",
+              "size": [
+                0.2,
+                0.22,
+                0.5
+              ],
+              "pos": [
+                0,
+                1.36,
+                0.9
+              ],
+              "rot": [
+                0,
+                -90,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hinge_mount_3",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "box",
+              "size": [
+                0.2,
+                0.22,
+                0.5
+              ],
+              "pos": [
+                -0.9,
+                1.36,
+                0
+              ],
+              "rot": [
+                0,
+                -180,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "hinge_mount_4",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "box",
+              "size": [
+                0.2,
+                0.22,
+                0.5
+              ],
+              "pos": [
+                0,
+                1.36,
+                -0.9
+              ],
+              "rot": [
+                0,
+                -270,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "leg_1",
+      "solids": [
+        {
+          "id": "pin_1",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.05,
+              "height": 0.56,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_a_1",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                0.12
+              ],
+              "rot": [
+                78.584,
+                -44.702,
+                -106.017
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_b_1",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                -0.12
+              ],
+              "rot": [
+                101.416,
+                -44.702,
+                -73.983
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_sleeve_1",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.07,
+              "height": 0.941,
+              "pos": [
+                0.345,
+                -0.361,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_rod_1",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.045,
+              "height": 0.856,
+              "pos": [
+                0.905,
+                -0.95,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "brace_1",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.03,
+              "height": 0.264,
+              "pos": [
+                0.54,
+                -0.567,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                -180
+              ]
+            }
+          }
+        },
+        {
+          "id": "ankle_1",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "sphere",
+              "radius": 0.085,
+              "pos": [
+                1.2,
+                -1.26,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "footpad_1",
+          "material": "aluminum",
+          "color": "#5c6670",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.25,
+              "radius_top": 0.19,
+              "height": 0.08,
+              "pos": [
+                1.2,
+                -1.32,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "leg_2",
+      "solids": [
+        {
+          "id": "pin_2",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.05,
+              "height": 0.56,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_a_2",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                0.12
+              ],
+              "rot": [
+                78.584,
+                -44.702,
+                -106.017
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_b_2",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                -0.12
+              ],
+              "rot": [
+                101.416,
+                -44.702,
+                -73.983
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_sleeve_2",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.07,
+              "height": 0.941,
+              "pos": [
+                0.345,
+                -0.361,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_rod_2",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.045,
+              "height": 0.856,
+              "pos": [
+                0.905,
+                -0.95,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "brace_2",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.03,
+              "height": 0.264,
+              "pos": [
+                0.54,
+                -0.567,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                -180
+              ]
+            }
+          }
+        },
+        {
+          "id": "ankle_2",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "sphere",
+              "radius": 0.085,
+              "pos": [
+                1.2,
+                -1.26,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "footpad_2",
+          "material": "aluminum",
+          "color": "#5c6670",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.25,
+              "radius_top": 0.19,
+              "height": 0.08,
+              "pos": [
+                1.2,
+                -1.32,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "leg_3",
+      "solids": [
+        {
+          "id": "pin_3",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.05,
+              "height": 0.56,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_a_3",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                0.12
+              ],
+              "rot": [
+                78.584,
+                -44.702,
+                -106.017
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_b_3",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                -0.12
+              ],
+              "rot": [
+                101.416,
+                -44.702,
+                -73.983
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_sleeve_3",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.07,
+              "height": 0.941,
+              "pos": [
+                0.345,
+                -0.361,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_rod_3",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.045,
+              "height": 0.856,
+              "pos": [
+                0.905,
+                -0.95,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "brace_3",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.03,
+              "height": 0.264,
+              "pos": [
+                0.54,
+                -0.567,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                -180
+              ]
+            }
+          }
+        },
+        {
+          "id": "ankle_3",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "sphere",
+              "radius": 0.085,
+              "pos": [
+                1.2,
+                -1.26,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "footpad_3",
+          "material": "aluminum",
+          "color": "#5c6670",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.25,
+              "radius_top": 0.19,
+              "height": 0.08,
+              "pos": [
+                1.2,
+                -1.32,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "leg_4",
+      "solids": [
+        {
+          "id": "pin_4",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.005,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.05,
+              "height": 0.56,
+              "rot": [
+                90,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_a_4",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                0.12
+              ],
+              "rot": [
+                78.584,
+                -44.702,
+                -106.017
+              ]
+            }
+          }
+        },
+        {
+          "id": "strut_b_4",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.042,
+              "height": 1.756,
+              "pos": [
+                0.6,
+                -0.63,
+                -0.12
+              ],
+              "rot": [
+                101.416,
+                -44.702,
+                -73.983
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_sleeve_4",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.07,
+              "height": 0.941,
+              "pos": [
+                0.345,
+                -0.361,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "shock_rod_4",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.045,
+              "height": 0.856,
+              "pos": [
+                0.905,
+                -0.95,
+                0
+              ],
+              "rot": [
+                90,
+                -46.42,
+                -90
+              ]
+            }
+          }
+        },
+        {
+          "id": "brace_4",
+          "material": "titanium",
+          "color": "#7e8894",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.03,
+              "height": 0.264,
+              "pos": [
+                0.54,
+                -0.567,
+                0
+              ],
+              "rot": [
+                90,
+                0,
+                -180
+              ]
+            }
+          }
+        },
+        {
+          "id": "ankle_4",
+          "material": "titanium",
+          "color": "#2d333b",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.006,
+            "target": {
+              "op": "sphere",
+              "radius": 0.085,
+              "pos": [
+                1.2,
+                -1.26,
+                0
+              ]
+            }
+          }
+        },
+        {
+          "id": "footpad_4",
+          "material": "aluminum",
+          "color": "#5c6670",
+          "cad": {
+            "op": "shell",
+            "thickness": 0.004,
+            "target": {
+              "op": "cylinder",
+              "radius": 0.25,
+              "radius_top": 0.19,
+              "height": 0.08,
+              "pos": [
+                1.2,
+                -1.32,
+                0
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "leg_1_hinge",
+      "type": "revolute",
+      "parent": "airframe",
+      "child": "leg_1",
+      "parent_pos": [
+        0.99,
+        1.36,
+        0
+      ],
+      "parent_rot": [
+        0,
+        0,
+        0
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -5,
+        130
+      ],
+      "stowed_q": 125,
+      "joint_stiffness": 250000,
+      "springref": 0,
+      "joint_damping": 6000,
+      "armature": 0.6
+    },
+    {
+      "id": "leg_2_hinge",
+      "type": "revolute",
+      "parent": "airframe",
+      "child": "leg_2",
+      "parent_pos": [
+        0,
+        1.36,
+        0.99
+      ],
+      "parent_rot": [
+        0,
+        -90,
+        0
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -5,
+        130
+      ],
+      "stowed_q": 125,
+      "joint_stiffness": 250000,
+      "springref": 0,
+      "joint_damping": 6000,
+      "armature": 0.6
+    },
+    {
+      "id": "leg_3_hinge",
+      "type": "revolute",
+      "parent": "airframe",
+      "child": "leg_3",
+      "parent_pos": [
+        -0.99,
+        1.36,
+        0
+      ],
+      "parent_rot": [
+        0,
+        -180,
+        0
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -5,
+        130
+      ],
+      "stowed_q": 125,
+      "joint_stiffness": 250000,
+      "springref": 0,
+      "joint_damping": 6000,
+      "armature": 0.6
+    },
+    {
+      "id": "leg_4_hinge",
+      "type": "revolute",
+      "parent": "airframe",
+      "child": "leg_4",
+      "parent_pos": [
+        0,
+        1.36,
+        -0.99
+      ],
+      "parent_rot": [
+        0,
+        -270,
+        0
+      ],
+      "child_pos": [
+        0,
+        0,
+        0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "limits": [
+        -5,
+        130
+      ],
+      "stowed_q": 125,
+      "joint_stiffness": 250000,
+      "springref": 0,
+      "joint_damping": 6000,
+      "armature": 0.6
+    }
+  ],
+  "components": [
+    {
+      "id": "engine",
+      "type": "thruster",
+      "link": "airframe",
+      "pos": [
+        0,
+        0.82,
+        0
+      ],
+      "radius": 0.42,
+      "height": 0.72,
+      "thrust_n": 28000,
+      "isp_s": 365
+    },
+    {
+      "id": "ch4_tank",
+      "type": "tank",
+      "link": "airframe",
+      "pos": [
+        0,
+        2,
+        0
+      ],
+      "radius": 0.54,
+      "height": 1.08,
+      "fluid": "methane",
+      "material": "aluminum",
+      "prop_mass_kg": 272
+    },
+    {
+      "id": "lox_tank",
+      "type": "tank",
+      "link": "airframe",
+      "pos": [
+        0,
+        3.33,
+        0
+      ],
+      "radius": 0.6,
+      "height": 1.24,
+      "fluid": "oxygen",
+      "material": "aluminum",
+      "prop_mass_kg": 952
+    },
+    {
+      "id": "payload",
+      "type": "cargo_bay",
+      "link": "airframe",
+      "pos": [
+        0,
+        4.7,
+        0
+      ],
+      "size": [
+        0.95,
+        0.7,
+        0.95
+      ],
+      "capacity_kg": 450
+    },
+    {
+      "id": "gear_1",
+      "type": "landing_leg",
+      "link": "leg_1",
+      "pos": [
+        0.6,
+        -0.63,
+        0
+      ],
+      "height": 1.75,
+      "radius": 0.07,
+      "material": "titanium"
+    },
+    {
+      "id": "gear_2",
+      "type": "landing_leg",
+      "link": "leg_2",
+      "pos": [
+        0.6,
+        -0.63,
+        0
+      ],
+      "height": 1.75,
+      "radius": 0.07,
+      "material": "titanium"
+    },
+    {
+      "id": "gear_3",
+      "type": "landing_leg",
+      "link": "leg_3",
+      "pos": [
+        0.6,
+        -0.63,
+        0
+      ],
+      "height": 1.75,
+      "radius": 0.07,
+      "material": "titanium"
+    },
+    {
+      "id": "gear_4",
+      "type": "landing_leg",
+      "link": "leg_4",
+      "pos": [
+        0.6,
+        -0.63,
+        0
+      ],
+      "height": 1.75,
+      "radius": 0.07,
+      "material": "titanium"
+    },
+    {
+      "id": "pack",
+      "type": "battery",
+      "link": "airframe",
+      "pos": [
+        0,
+        4.14,
+        -0.25
+      ],
+      "size": [
+        0.5,
+        0.2,
+        0.3
+      ],
+      "chem": "lfp"
+    },
+    {
+      "id": "fc",
+      "type": "computer",
+      "link": "airframe",
+      "pos": [
+        0.3,
+        4.14,
+        0.2
+      ],
+      "size": [
+        0.22,
+        0.14,
+        0.22
+      ],
+      "power_w": 45
+    },
+    {
+      "id": "nav_imu",
+      "type": "imu",
+      "link": "airframe",
+      "pos": [
+        -0.3,
+        4.14,
+        0.2
+      ]
+    },
+    {
+      "id": "landing_lidar",
+      "type": "lidar",
+      "link": "airframe",
+      "pos": [
+        0.47,
+        0.97,
+        0.47
+      ],
+      "rot": [
+        0,
+        0,
+        0
+      ],
+      "range_m": 120,
+      "fov_deg": 60,
+      "rays": 64
+    },
+    {
+      "id": "uplink",
+      "type": "starlink",
+      "link": "airframe",
+      "pos": [
+        -0.15,
+        5.52,
+        0
+      ]
+    },
+    {
+      "id": "bay_heater",
+      "type": "heater",
+      "link": "airframe",
+      "pos": [
+        0,
+        4.14,
+        0.3
+      ],
+      "power_w": 3600
+    },
+    {
+      "id": "rad_l",
+      "type": "radiator",
+      "link": "airframe",
+      "pos": [
+        0,
+        4.14,
+        -0.905
+      ],
+      "size": [
+        0.62,
+        0.26,
+        0.02
+      ],
+      "area_m2": 0.3
+    },
+    {
+      "id": "rad_r",
+      "type": "radiator",
+      "link": "airframe",
+      "pos": [
+        0,
+        4.14,
+        0.905
+      ],
+      "size": [
+        0.62,
+        0.26,
+        0.02
+      ],
+      "area_m2": 0.3
+    }
   ]
 }

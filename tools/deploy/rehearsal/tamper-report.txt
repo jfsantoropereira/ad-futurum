@@ -1,0 +1,9 @@
+== node tools/econ/audit-tamper.mjs at f0c6869, on data/deploy/tamper-sim4 (node tools/econ/sim.mjs --sols 4 --seed 1 --switch sockets,delivery,fabricator,grid, at 8f7f562); 20.9 s
+baseline                   clean     {} | none
+A-overpay                  reported  {"grid_quantity":1} | receipt 1005 (order 1171) pays 100 J more; ledger and titles moved to match; order_progress left as the engine wrote it
+A2-overpay-progress        reported  {"grid_quantity":1} | as A, and the receipt's order_progress.paid_mJ raised to agree
+B-installments             reported  {"grid_quantity":1,"grid_meter":1,"grid_loss_meter":1} | receipt 1005: given +1 MJ, delivered +0.9 MJ (cost_mJ kept in step), payment and order_progress unchanged
+B2-installments-progress   reported  {"grid_quantity":1,"grid_meter":1,"grid_loss_meter":1} | as B, and order_progress raised to agree
+C-stored-totals            reported  {"energy_delivery_volume":1} | open energy order 1582: stored delivered +1 MJ, given +1.11 MJ, no receipt
+PASSED: the baseline is clean and every planted fault is reported
+exit 0

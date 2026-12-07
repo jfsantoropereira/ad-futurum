@@ -19,6 +19,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import WebSocket from 'ws';
 import { startServer } from '../index.js';
+import { designContent, makeDesign } from '../input.js';
 import { createPhysicsBridge } from '../physics-bridge.js';
 import { auditEconomy } from '../econ/audit.js';
 import { openStore } from '../storage.js';
@@ -396,8 +397,10 @@ test('proving ground end to end: course, gate, rigid failure, suspended pass, ed
   let row = vehicles.body.vehicles.find((v) => v.id === id);
   assert.ok(row, 'own adf/1 vehicle listed');
   assert.deepEqual([row.proved, row.can_ship, row.owner.name], [false, false, 'PROVER']);
-  // The founder's adf/0 seed vehicles are not adf/1: not listed.
-  assert.ok(vehicles.body.vehicles.every((v) => v.owner.name !== 'FOUNDER'));
+  // The founder's seeded Season 0 adf/1 vehicles are listed and pre-proved on startup.
+  const founderVehicles = vehicles.body.vehicles.filter((v) => v.owner.name === 'FOUNDER');
+  assert.equal(founderVehicles.length, 5);
+  assert.ok(founderVehicles.every((v) => v.proved === true && v.can_ship === true));
 
   const refused = await raw('manifest_add', { design_id: id, count: 1 });
   assert.equal(refused.isError, true);
@@ -456,12 +459,24 @@ test('proving ground end to end: course, gate, rigid failure, suspended pass, ed
   assert.equal((await call('design_get', { id })).can_ship, true);
   assert.deepEqual((await call('manifest_get', { ship: 1 })).items.map((it) => [it.design_id, it.qty]), [[id, 1]]);
 
-  // Grandfathering: an adf/0 vehicle, and adf/1 structures and flyers, need no proof.
-  const published = await call('design_list', { published: true, limit: 100 });
-  const adf0Vehicle = published.designs.find((d) => d.kind === 'vehicle' && d.can_ship);
-  assert.ok(adf0Vehicle, 'a published adf/0 seed vehicle');
-  assert.equal(srv.store.designJson(adf0Vehicle.id).includes('"format":"adf/1"'), false);
-  assert.equal((await call('manifest_add', { design_id: adf0Vehicle.id, count: 1, ship: 2 })).placements_count, 1);
+  // Grandfathering: a pre-existing SQLite adf/0 vehicle, and adf/1 structures and flyers, need no proof.
+  const legacyRover = {
+    format: 'adf/0', name: 'Grandfathered Rigid Rover', kind: 'vehicle',
+    parts: [
+      { type: 'box', material: 'aluminum', size: [1.6, 0.3, 1.0], pos: [0, 0.45, 0] },
+      { type: 'battery', chem: 'nmc', size: [0.6, 0.25, 0.6], pos: [0, 0.72, 0] },
+      { type: 'motor', power_w: 1500, size: [0.3, 0.2, 0.25], pos: [0.5, 0.7, 0] },
+      { type: 'computer', size: [0.2, 0.1, 0.2], pos: [-0.4, 0.65, 0] },
+      { type: 'starlink', pos: [-0.4, 0.76, 0] },
+      { type: 'wheel', material: 'aluminum', radius: 0.25, width: 0.16, pos: [0.55, 0.25, 0.62], mirror: 'z' },
+      { type: 'wheel', material: 'aluminum', radius: 0.25, width: 0.16, pos: [-0.55, 0.25, 0.62], mirror: 'z' },
+    ],
+  };
+  const legacyEntry = makeDesign(legacyRover, designContent(legacyRover));
+  const founder = srv.store.ensureFounder();
+  srv.store.transaction(() => srv.store.putDesign(founder.id, legacyEntry, true));
+  assert.equal(srv.store.designJson(legacyEntry.id).includes('"format":"adf/1"'), false);
+  assert.equal((await call('manifest_add', { design_id: legacyEntry.id, count: 1, ship: 2 })).placements_count, 1);
   const structure = await call('design_save', { design: ADF1_STRUCTURE });
   assert.equal(structure.can_ship, true, JSON.stringify(structure.cannot_ship));
   assert.equal((await call('manifest_add', { design_id: structure.id, count: 1, ship: 3 })).placements_count, 1);

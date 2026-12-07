@@ -23,7 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const scratch = path.resolve(root, '../adf-data/screens');
+const scratch = path.resolve(root, '../adf-market-data/screens');
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : fallback; };
 const url = option('url', 'http://127.0.0.1:4347');

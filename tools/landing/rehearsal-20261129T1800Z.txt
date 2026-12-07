@@ -1,0 +1,178 @@
+
+== before (the copy as backed up)
+{
+ "integrity_check": "ok",
+ "foreign_key_check": 0,
+ "counts": {
+  "agent_keys": 5,
+  "design_owners": 49,
+  "design_stats": 49,
+  "designs": 49,
+  "hidden_designs": 0,
+  "identities": 0,
+  "identity_grants": 0,
+  "manifest": 0,
+  "placements": 1369,
+  "players": 6,
+  "publish_holds": 0,
+  "seed_designs": 49,
+  "sessions": 2,
+  "ship_cargo": 0,
+  "ships": 5,
+  "site_bites": 0,
+  "site_checkpoints": 2,
+  "site_events": 1967,
+  "site_links": 2,
+  "site_tiles": 757,
+  "suspended_accounts": 0,
+  "thing_programs": 40,
+  "things": 1449,
+  "world": 1,
+  "world_bite_log": 3,
+  "world_designs": 30,
+  "world_parcels": 0,
+  "world_pauses": 0,
+  "world_planning": 1,
+  "world_runtime": 1,
+  "world_sites": 2
+ },
+ "players": "1f961af2946b7757",
+ "designs": "8b761ee4006ba722",
+ "design_stats": "5a0d3b490f886008",
+ "design_owners": "785ec9c2af966eaf"
+}
+ships check: BETWEEN 1 AND 2
+
+== after the ships migration (run twice)
+{
+ "integrity_check": "ok",
+ "foreign_key_check": 0,
+ "counts": {
+  "agent_keys": 5,
+  "design_owners": 49,
+  "design_stats": 49,
+  "designs": 49,
+  "hidden_designs": 0,
+  "identities": 0,
+  "identity_grants": 0,
+  "landing_windows": 0,
+  "landings": 0,
+  "manifest": 0,
+  "placements": 1369,
+  "players": 6,
+  "publish_holds": 0,
+  "seed_designs": 49,
+  "sessions": 2,
+  "ship_cargo": 0,
+  "ships": 15,
+  "site_bites": 0,
+  "site_checkpoints": 2,
+  "site_events": 1967,
+  "site_links": 2,
+  "site_tiles": 757,
+  "suspended_accounts": 0,
+  "thing_programs": 40,
+  "things": 1449,
+  "world": 1,
+  "world_bite_log": 3,
+  "world_designs": 30,
+  "world_parcels": 0,
+  "world_pauses": 0,
+  "world_planning": 1,
+  "world_runtime": 1,
+  "world_sites": 2
+ },
+ "players": "1f961af2946b7757",
+ "designs": "8b761ee4006ba722",
+ "design_stats": "5a0d3b490f886008",
+ "design_owners": "785ec9c2af966eaf"
+}
+ships check: BETWEEN 1 AND 3
+ship rows kept exactly: true
+ships per account: [{"name":"bia","ships":"1:legacy 2:grant 3:grant"},{"name":"test","ships":"1:legacy 2:grant 3:grant"},{"name":"Prime","ships":"1:legacy 2:grant 3:grant"},{"name":"CenatoPork","ships":"1:password 2:grant 3:grant"},{"name":"iohollow","ships":"1:password 2:grant 3:grant"}]
+
+cargo (ship 1 of each): {"bia":["1x bank@-1","2x solar@-1","1x Pup@-1"],"test":["1x broken@-1"],"Prime":["1x bank@-1","1x broken@-1","2x Pup@-1"],"CenatoPork":["2x bank@0","1x solar@1","1x Pup@2"],"iohollow":["2x solar@-1","3x Pup@-1"]}
+
+== plan (time 2026-12-10T01:21:13.042Z)
+bia#1 -> jezero spot 0 [750,-3450] rect [690,-3510,810,-3390]
+   land-<ship>-ship  Starship  [750,-3450]
+   land-<ship>-1  Solar array  [710,-3490]
+   land-<ship>-2  Solar array  [754,-3490]
+   land-<ship>-3  Battery bank  [780,-3504]
+   land-<ship>-4  Pup  [694,-3506]
+Prime#1 -> jezero spot 1 [2100,-3000] rect [2040,-3060,2160,-2940]
+   land-<ship>-ship  Starship  [2100,-3000]
+   land-<ship>-2  Battery bank  [2046,-3054]
+   land-<ship>-3  Pup  [2052,-3056]
+   land-<ship>-4  Pup  [2056,-3056]
+CenatoPork#1 -> jezero spot 2 [950,-3550] rect [890,-3610,1010,-3490]
+   land-<ship>-ship  Starship  [950,-3550]
+   land-<ship>-1  Battery bank  [936,-3604]
+   land-<ship>-2  Battery bank  [952,-3604]
+   land-<ship>-3  Solar array  [910,-3590]
+   land-<ship>-4  Pup  [894,-3606]
+iohollow#1 -> jezero spot 3 [1800,-3450] rect [1740,-3510,1860,-3390]
+   land-<ship>-ship  Starship  [1800,-3450]
+   land-<ship>-1  Solar array  [1760,-3490]
+   land-<ship>-2  Solar array  [1804,-3490]
+   land-<ship>-3  Pup  [1744,-3506]
+   land-<ship>-4  Pup  [1748,-3506]
+   land-<ship>-5  Pup  [1772,-3506]
+empty: bia#2, bia#3, test#1, test#2, test#3, Prime#2, Prime#3, CenatoPork#2, CenatoPork#3, iohollow#2, iohollow#3
+waiting: (none)
+kept in the hold: ["Prime#1 n=1 badbadbad000 invalid_design","test#1 n=1 badbadbad000 invalid_design"]
+same plan from reversed rows: true
+
+run 1: landed landed 4 | run 2: done | world calls: 1
+landings rows: [{"ship_id":"CenatoPork#1","site":"jezero","spot":2,"plot_id":"plot-469092b10b84f363257aefd2197fce91","time":1796865673042},{"ship_id":"Prime#1","site":"jezero","spot":1,"plot_id":"plot-97ffc5869c190c9e920e56b44497f98f","time":1796865673042},{"ship_id":"iohollow#1","site":"jezero","spot":3,"plot_id":"plot-caf414a5a95d6afd8c01ca3b5845ebf7","time":1796865673042},{"ship_id":"bia#1","site":"jezero","spot":0,"plot_id":"plot-d50b6c4bcdb4d39c718616e6e36bf9be","time":1796865673042}]
+pinned (world_designs) has every landed design: true
+
+== after cargo, plan and landing records
+{
+ "integrity_check": "ok",
+ "foreign_key_check": 0,
+ "counts": {
+  "agent_keys": 5,
+  "design_owners": 49,
+  "design_stats": 50,
+  "designs": 50,
+  "hidden_designs": 0,
+  "identities": 0,
+  "identity_grants": 0,
+  "landing_windows": 1,
+  "landings": 4,
+  "manifest": 0,
+  "placements": 1369,
+  "players": 6,
+  "publish_holds": 0,
+  "seed_designs": 49,
+  "sessions": 2,
+  "ship_cargo": 12,
+  "ships": 15,
+  "site_bites": 0,
+  "site_checkpoints": 2,
+  "site_events": 1967,
+  "site_links": 2,
+  "site_tiles": 757,
+  "suspended_accounts": 0,
+  "thing_programs": 40,
+  "things": 1449,
+  "world": 1,
+  "world_bite_log": 3,
+  "world_designs": 32,
+  "world_parcels": 0,
+  "world_pauses": 0,
+  "world_planning": 1,
+  "world_runtime": 1,
+  "world_sites": 2
+ },
+ "players": "1f961af2946b7757",
+ "designs": "f9ec616d2c721bae",
+ "design_stats": "976e609b2051073a",
+ "design_owners": "785ec9c2af966eaf"
+}
+
+players: unchanged | design_owners: unchanged
+designs other than the one added for the test: unchanged (49 rows)
+design_stats other than the added one: unchanged
+row count changes: {"design_stats":"49 -> 50","designs":"49 -> 50","landing_windows":"- -> 1","landings":"- -> 4","ship_cargo":"0 -> 12","ships":"5 -> 15","world_designs":"30 -> 32"}

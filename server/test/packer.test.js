@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { PALLET, STARSHIP } from '../../shared/constants.js';
 import { computeDesign, eulerToMatrix, expandParts, partHalfExtents } from '../../shared/design.js';
+import '../../shared/v3/compat.js';
 import { cargoHullOffsets, PALLET_LOAD, packCargo, packLoad } from '../packer.js';
 
 function designItem(design_id, design, qty = 1, stowed = false) {
@@ -359,15 +360,15 @@ test('stands flat cargo up when doing so packs more pieces', () => {
 
 const season0Loads = [
   // The Data centre now carries a 21 m radiator mast (sized to reject its heat), which
-  // ships folded; the packer takes the stowed shape, and this load fills 37% of the bay.
-  { name: 'compute depots', count: 14, fill: 0.37, stowed: ['data-centre'], cargo: {
+  // ships folded; the packer takes the stowed shape, and this load fills 47% of the bay.
+  { name: 'compute depots', count: 14, fill: 0.45, stowed: ['data-centre'], cargo: {
     'data-centre': 6, 'lamp-post': 4, 'starter-truck': 2, scout: 2,
   } },
-  { name: 'polar grid support', count: 26, fill: 0.47, cargo: {
-    'solar-tower': 1, 'starter-flyer': 4, 'pathfinder-rover': 6, 'starter-digger': 5, 'lamp-post': 4, scout: 6,
+  { name: 'polar grid support', count: 13, fill: 0.28, stowed: ['starter-flyer'], cargo: {
+    'starter-flyer': 1, grader: 1, 'pathfinder-rover': 3, 'starter-digger': 2, 'lamp-post': 4, scout: 2,
   } },
-  { name: 'ice excavation', count: 20, fill: 0.53, cargo: {
-    'ice-rig': 1, excavator: 1, 'pathfinder-rover': 5, 'starter-digger': 4, 'lamp-post': 1, scout: 4, 'starter-truck': 4,
+  { name: 'ice excavation', count: 12, fill: 0.28, cargo: {
+    'ice-rig': 1, excavator: 1, 'pathfinder-rover': 3, 'starter-digger': 2, 'lamp-post': 1, scout: 2, 'starter-truck': 2,
   } },
 ];
 

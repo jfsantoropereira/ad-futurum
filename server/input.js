@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { computeDesign, LIMITS } from '../shared/design.js';
+import '../shared/v3/compat.js';
 
 export const BODY_LIMIT = 2 * 1024 * 1024;
 export const MANIFEST_MODES = ['bay', 'pallets'];

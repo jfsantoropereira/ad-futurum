@@ -173,7 +173,8 @@ docs/API.md.
 Ships land on plots with every battery at 30%, players command their machines,
 the exhibit is fenced off, three public reactors per site (machines only,
 equal shares per owner), `discharge`, `pay` and `give`, the land rules
-hardened.
+hardened. The findings behind this slice and the lead's rulings on them are in
+council/2026-11-29/slice2-groundwork.md.
 
 ### Landing
 

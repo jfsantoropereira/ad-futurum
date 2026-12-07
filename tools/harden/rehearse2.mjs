@@ -16,9 +16,9 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { startServer as candidate } from '../../server/index.js';
 
-const LIVE = process.env.ADF_LIVE ?? '../live';
+const LIVE = process.env.ADF_LIVE ?? '/srv/workspaces/personal/scratch/2026-11-25-new-project-idea-let-s-5d41ed0a';
 const { startServer: previous } = await import(path.join(LIVE, 'server/index.js'));
-const backups = (process.env.ADF_BACKUPS || 'backups/hourly');
+const backups = '/home/admin/adf-backups/hourly';
 const work = path.resolve(process.argv[2] ?? '');
 assert.ok(process.argv[2] && !work.startsWith('/tmp'), 'give a work directory off /tmp');
 const port = Number(process.argv[3] ?? 4481), origin = 'http://127.0.0.1:' + port;

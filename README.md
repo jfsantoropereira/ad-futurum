@@ -35,15 +35,14 @@ design format.
 - `client/`: the game. `content/season0/`: the founder's base, as designs.
 
 ## Status
-Prototype, live at adfuturum.space with the economy release: players' ships
-land on Mars when the launch window closes, players command their own
-machines, and energy is traded on a market (sales, rentals, loans, soil and
-power orders, paid charging).
+Prototype, live at adfuturum.space since 2026-11-30 with the economy release:
+players' ships land on Mars when the launch window closes, players command
+their own machines, and energy is traded on a market (sales, rentals, loans,
+soil and power orders, paid charging).
 Sign-in is a callsign and a password; there is no password recovery.
-
-## Licence
-AGPL-3.0-or-later; see `LICENSE`. If you run a modified copy as a server,
-its players are entitled to your source.
+Licence: AGPL-3.0 for the server and game code, decided by the owner
+(PLAN.md); the licence file itself and a licence for contributed art are still
+to be added.
 
 ## Data and credits
 - Mars elevation: NASA MOLA (MGS) and USGS Astrogeology; see `client/public/mars/CREDITS.md`.

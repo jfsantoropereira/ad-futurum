@@ -1,0 +1,35 @@
+== What CenatoPork sees the moment the new server is up (a copy of adf-20261130T2000Z.db; a session and an agent key made on the copy only)
+GET /api/me: 200 {"player":{"id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","name":"CenatoPork"},"site":"jezero","ships":[{"number":1,"site":"jezero","mode":"pallets","version":21,"pieces":0,"created_at":"2026-11-28T15:03:13.784Z"},{"number":2,"site":"jezero","mode":"bay","version":0,"pieces":0,"created_at":"2026-11-30T20:43:24.034Z"},{"number":3,"site":"jezero","mode":"bay","version":0,"pieces":0,"created_at":"2026-11-30T20:43:24.034Z"}],"auth":"session","account":{"password":true,"claimed":true,"providers":[],"created_at":"2026-11-28T15:03:13.784Z"},"mcp":{"url":"https://adfuturum.space/mcp","key":null,"command":null,"link":null,"keys":[{"id":"eb7838a83e0aa90c","label":"agent","hint":"KJ7k","legacy":false,"created_at":"2026-11-28T15:05:52.313Z","used_at":null},{"id":"b2342132886f3ede","label":"deploy rehearsal","hint":"mLlY","legacy":false,"created_at":"2026-11-30T20:43:25.183Z","used_at":null}]}}
+   ships: [{"number":1,"site":"jezero","pieces":0},{"number":2,"site":"jezero","pieces":0},{"number":3,"site":"jezero","pieces":0}]
+GET /api/manifest?ship=1: 200 mode pallets, items 0, plot {"side_m":120,"fits":true,"placed":0,"unplaced":[],"more":[]}
+GET /api/land (plots): 200 {"time":1796071406765,"parcels":[]}
+GET /api/machines: 200 {"time":1796071406779,"machines":[],"after":null}
+GET /api/balances/me: 200 {"owner":{"id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","name":"CenatoPork"},"balances":[{"site":"jezero","time":1796071406795,"balance_J":0,"bank_J":0,"title_J":0,"held_J":0,"available_J":0,"spendable_J":0,"balance_mJ":0,"bank_mJ":0,"title_mJ":0,"held_mJ":0,"available_mJ":0,"spendable_mJ":0},{"site":"korolev","time":1796071406797,"balance_J":0,"bank_J":0,"title_J":0,"held_J":0,"available_J":0,"spendable_J":0,"balance_mJ":0,"bank_mJ":0,"title_mJ":0,"held_mJ":0,"available_mJ":0,"spendable_mJ":0}]}
+GET /api/sites/jezero/balances: 200 {"site":"jezero","time":1796071406807,"count":0,"total_J":0,"total_mJ":0,"balances":[],"after":null}
+GET /api/sites/jezero/energy: 200 {"site":"jezero","time":1796071406815,"sol":54358,"local_solar_hour":3.991116515326926,"sols":[{"sol":54358,"open":true,"generated_J":926800,"stored_J":617565.056,"lost_J":68618.335,"curtailed_J":240616.609,"used_J":46634.897,"kinds":{"drive":{"J":33088.646,"ms":9041},"idle":{"J":13546.251,"ms":29100},"generated":{"J":926800,"ms":23170},"stored":{"J":617565.056,"ms":10615},"store_loss":{"J":68618.
+GET /api/sites/jezero/offers: 200 {"site":"jezero","time":1796071406828,"offers":[],"after":null}
+GET /api/sites/jezero/rentals: 200 {"site":"jezero","time":1796071406836,"rentals":[],"after":null}
+GET /api/sites/jezero/loans: 200 {"site":"jezero","time":1796071406844,"loans":[],"after":null}
+GET /api/sites/jezero/orders: 200 {"site":"jezero","time":1796071406852,"orders":[],"after":null}
+GET /api/sites/jezero/sockets: 200 {"site":"jezero","time":1796071406861,"sockets":[],"after":null}
+GET /api/sites/jezero/trades: 200 {"site":"jezero","time":1796071406870,"trades":[],"after":null}
+GET /api/sites/jezero/deliveries: 200 {"site":"jezero","time":1796071406878,"deliveries":[],"after":null}
+GET /api/sites/jezero/holdings: 200 {"site":"jezero","time":1796071406886,"owner":{"id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","name":"CenatoPork"},"holdings":[],"balance":{"balance_J":0,"bank_J":0,"title_J":0,"held_J":0,"available_J":0
+POST /api/manifest/items 1 Fold array: 200, plot {"side_m":120,"fits":true,"placed":1,"unplaced":[],"more":[{"design_id":"884f3595bac0","qty":79}]}
+DELETE it again: 200, items 0, plot {"side_m":120,"fits":true,"placed":0,"unplaced":[],"more":[]}
+POST /api/pay 1 MJ to another player: 409 {"error":"no_plot"}
+POST /api/offers (a buy offer for a Pup with no money): 409 {"error":"no_plot"}
+
+== The Round 4 MCP link /mcp/<agent key>
+tools/list: 200, 46 tools: guide, catalog, design_validate, design_save, design_get, design_list, design_preview, design_publish, design_unpublish, design_delete, ships_list, manifest_get, manifest_set_mode, manifest_add, manifest_remove, site_choose, world_status, site_snapshot, site_changes, machines_list, machine_get, terrain_scan, site_things, land_get, parcel_open, machine_command, program_set, program_stop, site_energy, machine_energy, machine_recharges, site_balances, balance_get, site_ledger, site_books, site_gifts, market_list, pay, give, gift_accept, gift_decline, market_post, market_take, redeem, market_close, socket_set
+ships_list: {"ships":[{"number":1,"site":"jezero","mode":"pallets","version":23,"pieces":0,"created_at":"2026-11-28T15:03:13.784Z"},{"number":2,"site":"jezero","mode":"bay","version":0,"pieces":0,"created_at":"2026-11-30T20:43:24.034Z"},{"number":3,"site":"jezero","mode":"bay","version":0,"pieces":0,"created_at
+manifest_get: {"mode":"pallets","version":23,"ship":{"payload_kg":100000,"bay_diameter_m":8,"bay_height_m":17.24,"max_pieces":240,"number":1,"site":"jezero","pallet":{"count":6,"diameter_m":8,"deck_thickness_m":0.15,"deck_areal_density_kg_per_m2":25,"deck_mass_kg":1256.6370614359173,"pitch_m":2.873333333333333,"l
+balance_get: {"owner":{"id":"dd57fda3-8540-4fad-82ec-0dc3d878adca","name":"CenatoPork"},"balances":[{"site":"jezero","time":1796071406985,"balance_J":0,"bank_J":0,"title_J":0,"held_J":0,"available_J":0,"spendable_J":0,"balance_mJ":0,"bank_mJ":0,"title_mJ":0,"held_mJ":0,"available_mJ":0,"spendable_mJ":0},{"site":
+market_list: {"site":"jezero","time":1796071406998,"offers":[],"after":null}
+machines_list: {"time":1796071407011,"machines":[],"after":null}
+land_get: {"time":1796071407021,"parcels":[]}
+site_balances: {"site":"jezero","time":1796071407030,"count":0,"total_J":0,"total_mJ":0,"balances":[],"after":null}
+world_status: {"season":1,"window":{"opens_at":"2026-11-26T01:21:13.042Z","closes_at":"2026-12-10T01:21:13.042Z"},"now":"2026-11-30T20:43:27.043Z","players":5,"ships":{"jezero":0,"korolev":0}}
+a dead link: 401 {"status":401,"error":"auth_required"}
+the plain /mcp without a key: 200, 30 tools
+ship_cargo rows at the end: 0 (the hold was emptied again)

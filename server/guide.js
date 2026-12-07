@@ -108,9 +108,16 @@ const RULES = [
   ].join('\n'),
 ];
 
-/** The sample rover, one part to a line, with the ID it is published under. */
+/** The sample rover, with the ID it is published under. */
 function sampleText(sample) {
-  const { parts, ...head } = JSON.parse(sample.json);
+  const parsed = JSON.parse(sample.json);
+  if (parsed.format === 'adf/1') {
+    const links = parsed.links?.length ?? 0;
+    const comps = parsed.components?.length ?? 0;
+    const eq = parsed.equality?.length ?? 0;
+    return `## Sample rover\n\nA proved Season 0 \`adf/1\` published rover — **${parsed.name}** (ID \`${sample.id}\`, ${links} links, ${comps} components, ${eq} equality constraints): \`design_get({id:"${sample.id}"})\` reads its full articulated design, and \`manifest_add\` ships it right away.`;
+  }
+  const { parts = [], ...head } = parsed;
   return [
     `## Sample rover\n\nA grandfathered Season 0 \`adf/0\` published rover (ID ${sample.id}): design_get reads it and manifest_add ships it as it is. New vehicles saved under your own name must use format \`adf/1\` (see the suspension templates above).`,
     '```json\n{\n' + Object.entries(head).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)},`).join('\n') +

@@ -3,7 +3,7 @@
 //   node tools/econ/soak.mjs [--backup <adf-*.db>] [--data <dir>] [--sols 5]
 //        [--kills 2] [--seed <n>] [--src <tree>] [--baseline] [--step-ms 5000]
 //
-// Copies the backup (default: the newest $ADF_BACKUPS/adf-*.db)
+// Copies the backup (default: the newest /home/admin/adf-backups/hourly/adf-*.db)
 // to <data>/adf.db and never opens the original. Runs the world of <src> (default:
 // the tree this file is in) as server/index.js does (auto scheduler, Season 0
 // seeds, the store's meter), on a simulated clock that steps much faster than
@@ -53,10 +53,10 @@ else await parent();
 async function parent() {
   const src = path.resolve(option('src', path.join(here, '../..')));
   const baseline = flag('baseline');
-  const hourly = (process.env.ADF_BACKUPS || 'backups/hourly');
+  const hourly = '/home/admin/adf-backups/hourly';
   const backup = path.resolve(option('backup', path.join(hourly,
     readdirSync(hourly).filter((f) => /^adf-.*\.db$/.test(f)).sort().at(-1))));
-  const data = path.resolve(option('data', '/tmp/adf-data/soak'));
+  const data = path.resolve(option('data', '/srv/workspaces/personal/scratch/adf-market-data/soak'));
   const sols = Number(option('sols', 5)), kills = baseline ? 0 : Number(option('kills', 2));
   const seed = Number(option('seed', Date.now() % 1e9)), step = Number(option('step-ms', 5000));
   const file = path.join(data, 'adf.db');

@@ -20,7 +20,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : fallback; };
 const tree = path.resolve(option('src', path.join(here, '../..')));
-const hourly = (process.env.ADF_BACKUPS || 'backups/hourly');
+const hourly = '/home/admin/adf-backups/hourly';
 const backup = path.resolve(option('backup', path.join(hourly, readdirSync(hourly).filter((f) => /^adf-.*\.db$/.test(f)).sort().at(-1))));
 const data = path.resolve(option('data', path.join(here, '../../data/landing/close-cost')));
 const extra = Number(option('ships', 0)), site = option('site', 'jezero'), real = args.includes('--real');
@@ -29,7 +29,7 @@ process.env.ADF_LANDING = 'on';
 const imp = (file) => import(pathToFileURL(path.join(tree, file)).href);
 
 const file = path.join(data, 'adf.db');
-if (file === backup || (process.env.ADF_LIVE && backup.startsWith(process.env.ADF_LIVE))) throw new Error('refusing to open the backup or live data');
+if (file === backup || backup.startsWith('/srv/workspaces/personal/scratch/2026-11-25')) throw new Error('refusing to open the backup or live data');
 mkdirSync(data, { recursive: true });
 for (const name of readdirSync(data)) if (name.startsWith('adf.db')) rmSync(path.join(data, name));
 copyFileSync(backup, file);

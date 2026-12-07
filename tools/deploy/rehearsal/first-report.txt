@@ -1,0 +1,124 @@
+== The first start of 8f7f562 on a copy of adf-20261130T2000Z.db (live runs 896216f), port 4361
+before: integrity ok, foreign keys 0 problems, 23.2 MB
+backup (VACUUM INTO and its check): 2.91 s; code and dist copied with rsync: 0.34 s
+first start: answering after 1.62 s; /api/world {"season":1,"window":{"opens_at":"2026-11-26T01:21:13.042Z","closes_at":"2026-12-10T01:21:13.042Z"},"now":"2026-11-30T20:43:26.837Z","players":5,"ships":{"jezero":0,"korolev":0},"presence":{"viewers":0,"agents":0}}
+after: integrity ok, foreign keys 0 problems, 23.7 MB
+server log at start (warnings and errors): ["ad-futurum prod on http://127.0.0.1:4361  data=/srv/workspaces/personal/scratch/adf-market/data/deploy/first/data"]
+
+== What the first start changed, table by table
+players: 6 unchanged apart from balance_J, 0 otherwise changed, added ["PUBLIC"], removed 0; balance_J cleared for ["bia","test","Prime"]
+sessions: 2 unchanged, 0 changed, 0 added, 0 removed
+agent_keys: 5 unchanged, 0 changed, 0 added, 0 removed
+identities: 0 unchanged, 0 changed, 0 added, 0 removed
+identity_grants: 0 unchanged, 0 changed, 0 added, 0 removed
+ship_cargo: 0 unchanged, 0 changed, 0 added, 0 removed
+manifest: 0 unchanged, 0 changed, 0 added, 0 removed
+hidden_designs: 0 unchanged, 0 changed, 0 added, 0 removed
+publish_holds: 0 unchanged, 0 changed, 0 added, 0 removed
+suspended_accounts: 0 unchanged, 0 changed, 0 added, 0 removed
+ships: 5 unchanged, 0 changed, 10 added (["5x #2:grant","5x #3:grant"]), 0 removed
+designs: 49 unchanged, 0 changed, 23 added (new Season 0 design files), 0 removed
+design_owners: players' rows 0 unchanged, 0 changed, 0 removed; founder's rows: 23 added, 22 changed (retired or listed), 0 removed
+seed_designs: 27 unchanged, 22 changed, 23 added (22 retired versions kept as file@id), 0 removed
+design_stats: before v2: 49; after v2: 49, v5: 23 (recomputed lazily when a design is next read)
+things: 1449 -> 1455; 104 adopted a new design (["104 placements"]); added ["3x public-jezero-reactor","3x public-korolev-reactor"]; removed []
+machines: 80; with a new design: 0
+thing_programs: 13 unchanged, 26 changed ["season0-jezero-machine-excavator-1","season0-jezero-machine-excavator-2","season0-jezero-machine-excavator-5","season0-jezero-machine-excavator-6","season0-jezero-machine-hauler-1","season0-jezero-machine-hauler-2","season0-jezero-machine-hauler-3","season0-jezero-machine-hauler-4","season0-jezero-machine-hauler-5","season0-jezero-machine-hauler-6","season0-jezero-machine-carrier-1","season0-jezero-machine-carrier-2","season0-jezero-machine-carrier-3","season0-jezero-machine-carrier-4","season0-korolev-machine-excavator-1","season0-korolev-machine-excavator-2","season0-korolev-machine-excavator-6","season0-korolev-machine-hauler-2","season0-korolev-machine-hauler-5","season0-korolev-machine-hauler-6","season0-korolev-machine-carrier-2","season0-korolev-machine-carrier-3","season0-korolev-machine-carrier-4","season0-korolev-machine-handler-4","season0-korolev-machine-scout-1","season0-korolev-machine-scout-2"], 3 added, 1 removed
+placements (the sites' layout rows): 1265 unchanged, 104 changed, 0 added, 0 removed
+world (the window): [{"season":1,"opens_at":"2026-11-26T01:21:13.042Z","closes_at":"2026-12-10T01:21:13.042Z"}] -> [{"season":1,"opens_at":"2026-11-26T01:21:13.042Z","closes_at":"2026-12-10T01:21:13.042Z"}]
+landing_times: [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042,"set_at":1796071406339}]; landings 0; landing_windows 0
+PUBLIC: player row c2645a2d-0dc1-4b0a-8946-57cf073f9096, has_ship 0; its things: ["public-jezero-reactor-1","public-jezero-reactor-2","public-jezero-reactor-3","public-korolev-reactor-1","public-korolev-reactor-2","public-korolev-reactor-3"]
+tables created: econ_asset_moves, econ_bank_moves, econ_book_invoices, econ_book_meter, econ_book_progress, econ_book_titles, econ_books, econ_charge_legs, econ_charges, econ_deliveries, econ_delivery_archive, econ_delivery_carry, econ_delivery_cut, econ_discharge_legs, econ_gifts, econ_grid_clock, econ_grid_payments, econ_grid_round, econ_grid_stopped, econ_holds, econ_ledger, econ_market, econ_meter, econ_recharge_archive, econ_sockets, econ_soil_costs, econ_titles, econ_trades, landing_times, landing_windows, landings, world_deadline_failures, world_site_planning
+
+economy tables before the deploy: none; after: econ_asset_moves 0, econ_bank_moves 0, econ_book_invoices 0, econ_book_meter 0, econ_book_progress 0, econ_book_titles 0, econ_books 0, econ_charge_legs 0, econ_charges 0, econ_deliveries 0, econ_delivery_archive 0, econ_delivery_carry 0, econ_delivery_cut 0, econ_discharge_legs 0, econ_gifts 0, econ_grid_clock 0, econ_grid_payments 0, econ_grid_round 0, econ_grid_stopped 0, econ_holds 0, econ_ledger 0, econ_market 0, econ_meter 590, econ_recharge_archive 0, econ_sockets 0, econ_soil_costs 0, econ_titles 0, econ_trades 0
+a design with v2 stats (b202dfe7811c): GET 200; the answer has shipping_J undefined, landed_cost_J undefined, cost_J 1177736222208.9727; its stored row is now v5
+GET /api/sites/jezero/books: 200 {"site":"jezero","last_audit":null,"verdict":"pending","violations":[],"checked_through_seq":0,"ledger_progress":null,"books_errors":[],"deadlines_deferred":[],"grid_links_stopped":[]}
+GET /api/sites/korolev/books: 200 {"site":"korolev","last_audit":null,"verdict":"pending","violations":[],"checked_through_seq":0,"ledger_progress":null,"books_errors":[],"deadlines_deferred":[],"grid_links_stopped":[]}
+
+== The exhibit on the real clock for 30 minutes (80 FOUNDER machines), every 10 minutes
+20:53:29 +10 min: 472 events; 33 of 80 machines changed; stopped reasons {"at_grade":6,"cancelled":4,"no_soil":2}; excavator-1 at -731.3,-1479.3 working; excavator-2 at -768.3,-1463.8 working; /api/world 200
+21:03:30 +20 min: 371 events; 32 of 80 machines changed; stopped reasons {"at_grade":6,"cancelled":4,"no_soil":2}; excavator-1 at -755.0,-1441.5 working; excavator-2 at -769.0,-1441.5 working; /api/world 200
+21:13:30 +30 min: 298 events; 28 of 80 machines changed; stopped reasons {"at_grade":6,"cancelled":4,"no_soil":2}; excavator-1 at -755.0,-1441.5 working; excavator-2 at -768.3,-1469.5 working; /api/world 200
+by team (machines, changed at least once, battery under 6%): {"jezero cable-layer":{"machines":2,"active":0,"stranded":0},"jezero carrier":{"machines":4,"active":4,"stranded":0},"jezero excavator":{"machines":6,"active":4,"stranded":0},"jezero grader":{"machines":5,"active":0,"stranded":0},"jezero handler":{"machines":4,"active":1,"stranded":0},"jezero hauler":{"machines":6,"active":6,"stranded":0},"jezero pathfinder-rover":{"machines":2,"active":1,"stranded":0},"jezero paver":{"machines":10,"active":4,"stranded":0},"jezero scout":{"machines":2,"active":2,"stranded":0},"korolev cable-layer":{"machines":2,"active":0,"stranded":0},"korolev carrier":{"machines":4,"active":4,"stranded":0},"korolev excavator":{"machines":6,"active":5,"stranded":0},"korolev grader":{"machines":5,"active":0,"stranded":0},"korolev handler":{"machines":4,"active":1,"stranded":0},"korolev hauler":{"machines":6,"active":4,"stranded":0},"korolev pathfinder-rover":{"machines":2,"active":0,"stranded":0},"korolev paver":{"machines":8,"active":4,"stranded":0},"korolev scout":{"machines":2,"active":2,"stranded":0}}
+
+== A clean stop took 0.52 s (exit 0); integrity ok, foreign keys 0
+second start: answering after 0.88 s
+second start: integrity ok, foreign keys 0; accounts, designs, ships, holds, placements and the landing tables unchanged; things (id, design, owner) unchanged (1455)
+kill 1 (SIGKILL while the world runs): integrity ok, foreign keys 0
+restart 1: answering after 0.62 s
+restart 1: integrity ok, foreign keys 0; accounts, designs, ships, holds, placements and the landing tables unchanged; things (id, design, owner) unchanged (1455)
+kill 2 (SIGKILL while the world runs): integrity ok, foreign keys 0
+restart 2: answering after 0.61 s
+restart 2: integrity ok, foreign keys 0; accounts, designs, ships, holds, placements and the landing tables unchanged; things (id, design, owner) unchanged (1455)
+kill 3 (SIGKILL while the world runs): integrity ok, foreign keys 0
+restart 3: answering after 0.57 s
+restart 3: integrity ok, foreign keys 0; accounts, designs, ships, holds, placements and the landing tables unchanged; things (id, design, owner) unchanged (1455)
+
+== The window: landing_times [{"closes_at":"2026-12-10T01:21:13.042Z","time":1796865673042,"set_at":1796071406339}]; windows []; landings 0
+final stop 0.03 s; integrity ok, foreign keys 0
+row counts, before the deploy -> after the first start -> at the end:
+   agent_keys                    5        5        5   (same)
+   design_owners                49       72       72
+   design_stats                 49       72       72
+   designs                      49       72       72
+   econ_asset_moves              -        0        0
+   econ_bank_moves               -        0        0
+   econ_book_invoices            -        0        0
+   econ_book_meter               -        0        0
+   econ_book_progress            -        0        0
+   econ_book_titles              -        0        0
+   econ_books                    -        0        0
+   econ_charge_legs              -        0        8
+   econ_charges                  -        0      796
+   econ_deliveries               -        0        0
+   econ_delivery_archive         -        0        0
+   econ_delivery_carry           -        0        0
+   econ_delivery_cut             -        0        0
+   econ_discharge_legs           -        0        0
+   econ_gifts                    -        0        0
+   econ_grid_clock               -        0        0
+   econ_grid_payments            -        0        0
+   econ_grid_round               -        0        0
+   econ_grid_stopped             -        0        0
+   econ_holds                    -        0        0
+   econ_ledger                   -        0        0
+   econ_market                   -        0        0
+   econ_meter                    -      590      713
+   econ_recharge_archive         -        0        0
+   econ_sockets                  -        0        0
+   econ_soil_costs               -        0        0
+   econ_titles                   -        0        0
+   econ_trades                   -        0        0
+   hidden_designs                0        0        0   (same)
+   identities                    0        0        0   (same)
+   identity_grants               0        0        0   (same)
+   landing_times                 -        1        1
+   landing_windows               -        0        0
+   landings                      -        0        0
+   manifest                      0        0        0   (same)
+   placements                 1369     1369     1369   (same)
+   players                       6        7        7
+   publish_holds                 0        0        0   (same)
+   seed_designs                 49       72       72
+   sessions                      2        2        2   (same)
+   ship_cargo                    0        0        0   (same)
+   ships                         5       15       15
+   site_bites                    0        0        0   (same)
+   site_checkpoints              2        2        2   (same)
+   site_events                1959     1730     2035
+   site_links                    2        2        2   (same)
+   site_tiles                  769      769      783
+   suspended_accounts            0        0        0   (same)
+   thing_programs               40       42       42
+   things                     1449     1455     1455
+   world                         1        1        1   (same)
+   world_bite_log                0        0        0   (same)
+   world_deadline_failures        -        0        0
+   world_designs                30       43       43
+   world_parcels                 0        0        0   (same)
+   world_pauses                  0        1        1
+   world_planning                1        1        1   (same)
+   world_runtime                 1        1        1   (same)
+   world_site_planning           -        2        2
+   world_sites                   2        2        2   (same)
+migrated copy for the soak: /srv/workspaces/personal/scratch/adf-market/data/deploy/migrated.db

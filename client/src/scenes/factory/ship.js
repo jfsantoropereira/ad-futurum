@@ -52,7 +52,7 @@ const size2 = new THREE.Vector2();
 /** One merged geometry for a design as it ships, colours in its vertices, centred on its stowed box. */
 function shippingGeometry(rec) {
   // a design of few parts keeps its full roundness; dense ones drop segments
-  const detail = (rec.stats?.parts_count ?? rec.design.parts.length) <= 40 ? 1 : DETAIL;
+  const detail = (rec.stats?.parts_count ?? rec.design.parts?.length ?? rec.design.links?.length ?? 0) <= 40 ? 1 : DETAIL;
   const built = buildDesignObject(rec.design, { state: 'stowed', edges: false, detail });
   built.group.updateMatrixWorld(true);
   const box = stateBox(rec.stats, 'stowed');
@@ -344,7 +344,7 @@ export function createShip(rig) {
           plan.push({ id, list, g, hull: false, name: typeof item.name === 'string' ? item.name : '' });
           continue;
         }
-        const key = JSON.stringify(rec.stats?.states?.stowed?.bbox || rec.stats?.bbox || null) + rec.design.name + rec.design.parts.length;
+        const key = JSON.stringify(rec.stats?.states?.stowed?.bbox || rec.stats?.bbox || null) + rec.design.name + (rec.design.parts?.length ?? rec.design.links?.length ?? 0);
         let g = geoCache.get(id);
         if (!g || g.key !== key) { g?.geometry?.dispose(); g?.hull?.dispose(); g?.box?.dispose(); g = { ...shippingGeometry(rec), key }; geoCache.set(id, g); }
         keep.add(id);

@@ -1,6 +1,6 @@
 // Helpers for the deploy rehearsal (tools/deploy/rehearse.mjs). Nothing here
 // touches the live folder, its data or any service: every database is a copy
-// under data/, every server a child process on its own port.
+// under adf-market/data/, every server a child process on its own port.
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
@@ -8,8 +8,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-export const HOURLY = (process.env.ADF_BACKUPS || 'backups/hourly');
-export const LIVE_FOLDER = process.env.ADF_LIVE || '/nonexistent-live-folder';
+export const HOURLY = '/home/admin/adf-backups/hourly';
+export const LIVE_FOLDER = '/srv/workspaces/personal/scratch/2026-11-25-new-project-idea-let-s-5d41ed0a';
 export const PUBLIC_URL = 'https://adfuturum.space';
 
 /** The newest hourly backup. */

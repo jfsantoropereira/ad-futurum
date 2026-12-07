@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
 
 export const BASE = process.argv[2] || 'http://127.0.0.1:4490';
-export const OUT = process.env.OUT || '/tmp/adf-r3-evidence/clientfix2/shots';
+export const OUT = process.env.OUT || '/srv/workspaces/personal/scratch/adf-r3-evidence/clientfix2/shots';
 fs.mkdirSync(OUT, { recursive: true });
 
 export const VIEWS = {

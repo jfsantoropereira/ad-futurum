@@ -1,6 +1,6 @@
 // The plot as a manifest limit, rehearsed on a COPY of a live backup:
 //   node tools/landing/rehearse-manifest.mjs [--backup <adf-*.db>] [--data <dir>]
-// Copies the backup (default: the newest $ADF_BACKUPS/adf-*.db) into
+// Copies the backup (default: the newest /home/admin/adf-backups/hourly/adf-*.db) into
 // <data>/adf.db, opens it with the store as the server does (its own migrations, then the
 // Season 0 seeds), and reads every player's ships through the manifest handler: each hold
 // and its plot. Every hold must read back unchanged. Then on one player's empty ship: a copy
@@ -13,7 +13,7 @@ import { DatabaseSync } from 'node:sqlite';
 const here = path.dirname(fileURLToPath(import.meta.url)), root = path.resolve(here, '../..');
 const args = process.argv.slice(2);
 const option = (name, fallback) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : fallback; };
-const hourly = (process.env.ADF_BACKUPS || 'backups/hourly');
+const hourly = '/home/admin/adf-backups/hourly';
 const backup = path.resolve(option('backup', path.join(hourly, readdirSync(hourly).filter((f) => /^adf-.*\.db$/.test(f)).sort().at(-1))));
 const data = path.resolve(option('data', path.join(root, 'data/landing/manifest')));
 const file = path.join(data, 'adf.db');
