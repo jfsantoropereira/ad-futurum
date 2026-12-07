@@ -78,7 +78,7 @@ test('site_things and site_changes give an agent compact rows unless it asks for
     headers: { Accept: 'application/json, text/event-stream' },
     body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } })).json()).result;
   // Seed a moving rover on a test plot so both site_things and site_changes carry non-empty plans.
-  const design = await f.json('/api/designs', { method: 'POST', token: me.token, body: { design: sample } });
+  const design = await f.json('/api/designs', { method: 'POST', token: me.token, body: { design: { ...sample, kind: 'machine' } } });
   const placed = await f.json('/api/sites/jezero/test-placement', { method: 'POST', token: me.token,
     body: { design_id: design.id, pos: [3000, 3000], plot: { pos: [3000, 3000] } } }, 201);
   const roverId = placed.thing.id;

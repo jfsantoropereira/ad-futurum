@@ -73,6 +73,9 @@ function checkDesignName(design) {
   'bad_design_name');
 }
 
+export const ADF0_VEHICLE_RETIRED_ERROR =
+  'adf/0 vehicle designs are retired: new vehicles require format "adf/1" with articulated links and suspension joints (joint_stiffness, springref, joint_damping, armature, equality); call guide({topic:"design"}) for working suspension templates.';
+
 // Only incoming designs use the storage schema. Previously stored content keeps
 // its original bytes and id and is recomputed by storage as needed.
 export function validateIncomingDesign(design) {
@@ -82,6 +85,11 @@ export function validateIncomingDesign(design) {
     const content = designContent(design);
     if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
     return { ...content, stats: computeAdf1Design(design) };
+  }
+  // New vehicles must author articulated adf/1 links and suspension joints;
+  // already-saved adf/0 vehicles remain grandfathered in storage.
+  if (object(design) && design.kind === 'vehicle') {
+    return { stats: { ok: false, errors: [ADF0_VEHICLE_RETIRED_ERROR], warnings: [] } };
   }
   if (!object(design) || !Array.isArray(design.parts) || !design.parts.length ||
       design.parts.length > LIMITS.max_parts || !design.parts.every(object)) return { stats: computeDesign(design) };

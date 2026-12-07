@@ -76,6 +76,8 @@ import { stateAt } from '@shared/sim/index.js';
 import { unpackPlan } from '@shared/sim/state.js';
 import { biteBounds, GRADED, PAVED } from '@shared/ground.js';
 import { expandParts, computeDesign } from '@shared/design.js';
+import { isAdf1 } from '@shared/v3/contract.js';
+import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
 import { makeKit, soup, soupGeometry } from './baseKits.js';
 import { palletKit } from './baseShip.js';
 import { palletRun } from './carrierRun.js';
@@ -189,13 +191,17 @@ export function createV3PosePlayer({
   url = null,
   socketOf = (wsUrl) => (typeof WebSocket !== 'undefined' ? new WebSocket(wsUrl) : null),
   interpWindowMs = 50,
+  liveTimeoutMs = 2500,
+  eagerConnect = false,
 } = {}) {
   const targets = new Map(); // machineId -> { obj, linkOrder }
-  const buffers = new Map(); // machineId -> { prev, next, recvMs, intervalMs, linkIds }
+  const buffers = new Map(); // machineId -> { prev, next, recvMs, intervalMs, linkIds, status, seq, appliedSeq, settled, moving, rootPos }
   const pA = new THREE.Vector3();
   const pB = new THREE.Vector3();
   const qA = new THREE.Quaternion();
   const qB = new THREE.Quaternion();
+  const wp = new THREE.Vector3();
+  const wq = new THREE.Quaternion();
 
   let ws = null;
   let active = false;
@@ -203,6 +209,7 @@ export function createV3PosePlayer({
   let retryTimer = null;
   let retryMs = 1500;
   let framesReceived = 0;
+  let lastFrameMs = 0;
 
   function resolveUrl() {
     if (url) return url;
@@ -213,47 +220,165 @@ export function createV3PosePlayer({
     return `/ws/v3/poses/${encodeURIComponent(site)}`;
   }
 
+  function posesDiffer(prevLinks, nextLinks) {
+    if (!Array.isArray(prevLinks) || prevLinks.length !== nextLinks.length) return true;
+    for (let i = 0; i < nextLinks.length; i++) {
+      const a = prevLinks[i], b = nextLinks[i];
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length < 7 || b.length < 7) return true;
+      for (let k = 0; k < 7; k++) {
+        if (Math.abs(a[k] - b[k]) > 1e-4) return true;
+      }
+    }
+    return false;
+  }
+
+  function restoreRestPose(obj) {
+    const linksMap = obj?.links;
+    if (!linksMap) return;
+    for (const linkObj of Object.values(linksMap)) {
+      if (!linkObj) continue;
+      if (linkObj.userData?.restPos) linkObj.position.copy(linkObj.userData.restPos);
+      if (linkObj.userData?.restQuat) linkObj.quaternion.copy(linkObj.userData.restQuat);
+    }
+  }
+
   function ingestFrame(frame, recvMs = performance.now()) {
     if (!frame || frame.type !== 'pose_frame' || !Array.isArray(frame.machines)) return;
+    if (frame.site && site && frame.site !== site) return;
     framesReceived += 1;
+    lastFrameMs = recvMs;
     for (const m of frame.machines) {
       if (!m || typeof m.id !== 'string' || !Array.isArray(m.links)) continue;
       const existing = buffers.get(m.id);
-      const dt = existing ? Math.max(16, Math.min(250, recvMs - existing.recvMs)) : interpWindowMs;
+      const continuous = Boolean(existing && (recvMs - existing.recvMs) <= liveTimeoutMs);
+      const dt = continuous ? Math.max(16, Math.min(250, recvMs - existing.recvMs)) : interpWindowMs;
+      const prev = continuous ? existing.next : m.links;
+      const moving = !continuous || posesDiffer(prev, m.links);
+      const root0 = Array.isArray(m.links[0]) && m.links[0].length >= 3
+        ? [m.links[0][0], m.links[0][1], m.links[0][2]]
+        : (existing?.rootPos ?? null);
       buffers.set(m.id, {
-        prev: existing ? existing.next : m.links,
+        prev,
         next: m.links,
         recvMs,
         intervalMs: dt,
         linkIds: Array.isArray(m.link_ids) ? m.link_ids : existing?.linkIds ?? null,
+        status: typeof m.status === 'string' ? m.status : existing?.status ?? null,
+        seq: (existing?.seq ?? 0) + 1,
+        appliedSeq: 0,
+        settled: false,
+        moving,
+        rootPos: root0,
       });
     }
   }
 
-  function apply(nowMs = performance.now()) {
-    if (disposed || targets.size === 0) return;
-    for (const [machineId, target] of targets) {
-      const buf = buffers.get(machineId);
-      const linksMap = target.obj?.links;
-      if (!buf || !linksMap) continue;
-      const alpha = Math.max(0, Math.min(1, (nowMs - buf.recvMs) / Math.max(1, buf.intervalMs)));
-      const order = target.linkOrder ?? buf.linkIds ?? Object.keys(linksMap);
-      const n = Math.min(order.length, buf.next.length);
-      for (let i = 0; i < n; i++) {
-        const linkObj = linksMap[order[i]];
-        const b = buf.next[i];
-        if (!linkObj || !Array.isArray(b) || b.length < 7) continue;
-        const a = (Array.isArray(buf.prev?.[i]) && buf.prev[i].length >= 7) ? buf.prev[i] : b;
-        // Contract pose format: [px, py, pz, qw, qx, qy, qz] in ADF Y-up;
-        // THREE.Quaternion stores (x, y, z, w).
-        pA.set(a[0], a[1], a[2]);
-        pB.set(b[0], b[1], b[2]);
-        linkObj.position.copy(pA).lerp(pB, alpha);
-        qA.set(a[4], a[5], a[6], a[3]).normalize();
-        qB.set(b[4], b[5], b[6], b[3]).normalize();
-        linkObj.quaternion.copy(qA).slerp(qB, alpha);
+  function applyOne(machineId, target, nowMs) {
+    const buf = buffers.get(machineId);
+    const linksMap = target.obj?.links;
+    if (!buf || !linksMap) return { live: false, moved: false };
+    const age = nowMs - buf.recvMs;
+    const live = age <= liveTimeoutMs;
+    if (!live && buf.settled) return { live: false, moved: false };
+
+    // MuJoCo streams site world-space ADF Y-up transforms for every link, so the
+    // parent group must stay at identity to avoid double-transforming link poses.
+    const grp = target.obj?.group;
+    if (grp) {
+      grp.position.set(0, 0, 0);
+      grp.quaternion.identity();
+      grp.scale.set(1, 1, 1);
+    }
+
+    const alpha = Math.max(0, Math.min(1, age / Math.max(1, buf.intervalMs)));
+    const order = buf.linkIds ?? target.linkOrder ?? Object.keys(linksMap);
+    const n = Math.min(order.length, buf.next.length);
+    for (let i = 0; i < n; i++) {
+      const linkObj = linksMap[order[i]];
+      const b = buf.next[i];
+      if (!linkObj || !Array.isArray(b) || b.length < 7) continue;
+      const a = (Array.isArray(buf.prev?.[i]) && buf.prev[i].length >= 7) ? buf.prev[i] : b;
+      // Contract pose format: [px, py, pz, qw, qx, qy, qz] in ADF Y-up;
+      // THREE.Quaternion stores (x, y, z, w).
+      pA.set(a[0], a[1], a[2]);
+      pB.set(b[0], b[1], b[2]);
+      linkObj.position.copy(pA).lerp(pB, alpha);
+      qA.set(a[4], a[5], a[6], a[3]).normalize();
+      qB.set(b[4], b[5], b[6], b[3]).normalize();
+      linkObj.quaternion.copy(qA).slerp(qB, alpha);
+      if (i === 0) {
+        buf.rootPos = [linkObj.position.x, linkObj.position.y, linkObj.position.z];
       }
     }
+
+    if (!live && alpha >= 1) buf.settled = true;
+    const moved = live && (buf.moving || buf.appliedSeq !== buf.seq);
+    buf.appliedSeq = buf.seq;
+    return { live, moved };
+  }
+
+  function apply(nowMs = performance.now()) {
+    let liveCount = 0;
+    let movedCount = 0;
+    if (disposed || targets.size === 0) return { liveCount, movedCount };
+    for (const [machineId, target] of targets) {
+      const res = applyOne(machineId, target, nowMs);
+      if (res.live) liveCount++;
+      if (res.moved) movedCount++;
+    }
+    return { liveCount, movedCount };
+  }
+
+  function isLive(machineId, nowMs = performance.now()) {
+    const buf = buffers.get(machineId);
+    return Boolean(buf && (nowMs - buf.recvMs) <= liveTimeoutMs);
+  }
+
+  function hasPose(machineId) {
+    return buffers.has(machineId);
+  }
+
+  function clearPose(machineId) {
+    buffers.delete(machineId);
+    const target = targets.get(machineId);
+    if (target?.obj) restoreRestPose(target.obj);
+  }
+
+  function getRootPos(machineId) {
+    const buf = buffers.get(machineId);
+    return buf?.rootPos ? [...buf.rootPos] : null;
+  }
+
+  function getMachineInfo(machineId, nowMs = performance.now()) {
+    const target = targets.get(machineId);
+    if (!target) return null;
+    const buf = buffers.get(machineId);
+    const grp = target.obj?.group;
+    if (grp) grp.updateMatrixWorld(true);
+    const linksMap = target.obj?.links ?? {};
+    const order = buf?.linkIds ?? target.linkOrder ?? Object.keys(linksMap);
+    const links = {};
+    for (const id of order) {
+      const linkObj = linksMap[id];
+      if (!linkObj) continue;
+      linkObj.getWorldPosition(wp);
+      linkObj.getWorldQuaternion(wq);
+      links[id] = {
+        pos: [wp.x, wp.y, wp.z],
+        quat: [wq.x, wq.y, wq.z, wq.w],
+      };
+    }
+    return {
+      id: machineId,
+      attached: true,
+      live: isLive(machineId, nowMs),
+      hasPose: Boolean(buf),
+      status: buf?.status ?? null,
+      lastRecvMs: buf?.recvMs ?? null,
+      groupPos: grp ? [grp.position.x, grp.position.y, grp.position.z] : [0, 0, 0],
+      linkOrder: [...order],
+      links,
+    };
   }
 
   function closeSocket() {
@@ -301,7 +426,12 @@ export function createV3PosePlayer({
 
   return {
     attach(machineId, obj, linkOrder = null) {
-      targets.set(machineId, { obj, linkOrder: Array.isArray(linkOrder) ? [...linkOrder] : null });
+      const order = Array.isArray(linkOrder)
+        ? [...linkOrder]
+        : (Array.isArray(obj?.linkOrder) ? [...obj.linkOrder] : null);
+      const entry = { obj, linkOrder: order };
+      targets.set(machineId, entry);
+      if (buffers.has(machineId)) applyOne(machineId, entry, performance.now());
       if (active && !ws) connect();
     },
     detach(machineId) {
@@ -310,10 +440,18 @@ export function createV3PosePlayer({
     },
     ingestFrame,
     apply,
+    isLive,
+    hasPose,
+    clearPose,
+    getRootPos,
+    getMachineInfo,
+    listAttached() {
+      return [...targets.keys()];
+    },
     start() {
       if (disposed) return;
       active = true;
-      if (targets.size > 0 || url) connect();
+      if (targets.size > 0 || url || eagerConnect) connect();
     },
     stop() {
       active = false;
@@ -327,7 +465,17 @@ export function createV3PosePlayer({
       buffers.clear();
     },
     get stats() {
-      return { active, connected: ws?.readyState === 1, attached: targets.size, framesReceived };
+      const nowMs = performance.now();
+      let live = 0;
+      for (const id of targets.keys()) if (isLive(id, nowMs)) live++;
+      return {
+        active,
+        connected: ws?.readyState === 1,
+        attached: targets.size,
+        live,
+        framesReceived,
+        lastFrameMs,
+      };
     },
   };
 }
@@ -349,6 +497,7 @@ export function createMachines({
   const Q = QUALITY[terrain.quality] ?? 1;
   const list = base.machines.map((m, index) => ({
     ...m, index, id: `season0-${site}-machine-${m.key}`, set: null, row: null, known: false,
+    isAdf1: isAdf1(m.design), adf1Obj: null, adf1Lit: null,
     x: m.pos[0], z: m.pos[1], y: m.y, yaw: m.heading, turn: new THREE.Quaternion().setFromRotationMatrix(m.matrix), matrix: m.matrix.clone(),
     activity: 'idle', load: 0, spin: 0, near: false, drawn: false, seen: false, dirty: true, seatAt: [NaN, NaN], moving: false, tool: 0, carrying: false,
     cargo: base.layout.machines?.find((x) => x.key === m.key)?.cargo ?? null, far0: 0, farN: 0, at: new THREE.Vector3(m.pos[0], m.y, m.pos[1]),
@@ -360,7 +509,7 @@ export function createMachines({
   const knownPlans = new Map();
   const group = new THREE.Group();
   group.name = 'machines';
-  const v3Poses = createV3PosePlayer({ site, ...(socketOf ? { socketOf } : {}) });
+  const v3Poses = createV3PosePlayer({ site, eagerConnect: enableV3Poses, ...(socketOf ? { socketOf } : {}) });
   const drops = [];                      // what gives back each mesh lent to the base
   let disposed = false, running = false, rig = null, lampsOn = 0, ready = false;
 
@@ -380,11 +529,49 @@ export function createMachines({
   const DUST = 96, dustPos = new Float32Array(DUST * 3), dustCol = new Float32Array(DUST * 4), dustAge = new Float32Array(DUST).fill(9), dustVel = new Float32Array(DUST * 3);
   let dustNext = 0;
 
+  function dressAdf1(m) {
+    if (!m.adf1Obj) return;
+    if ((m.adf1Lit?.rig ?? null) === (rig ?? null)) return;
+    if (m.adf1Lit) {
+      m.adf1Lit.ink?.dispose();
+      m.adf1Lit.undo(true);
+      m.adf1Lit = null;
+    }
+    if (!rig) return;
+    const undo = rig.adopt(m.adf1Obj.group, { cast: true });
+    const movers = Object.values(m.adf1Obj.links || {}).filter(Boolean);
+    const ink = rig.outlineObject(m.adf1Obj.group, { movers });
+    m.adf1Lit = { rig, undo, ink };
+  }
+
   const build = (async () => {
-    const found = await Promise.all(list.map((m) => kitSet(m.file, m.design)));
+    const found = await Promise.all(list.map((m) => (m.isAdf1 ? null : kitSet(m.file, m.design))));
     if (disposed) return;
     let farVerts = 0;
     list.forEach((m, i) => {
+      if (m.isAdf1 && m.design) {
+        try {
+          const obj = buildDesignObject(m.design);
+          obj.group.traverse((o) => { o.raycast = noRaycast; });
+          obj.group.visible = false;
+          group.add(obj.group);
+          m.adf1Obj = obj;
+          const box = obj.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5)) : obj.box;
+          const radius = box.getBoundingSphere(new THREE.Sphere()).radius;
+          m.set = {
+            box, radius,
+            axles: [Math.min(-0.3, box.min.x * 0.8), Math.max(0.3, box.max.x * 0.8)],
+            half: Math.max(0.3, (box.max.z - box.min.z) * 0.4),
+            wheels: [], bulbs: [],
+            capacity: computeDesign(m.design).perf?.battery_Wh ?? 0,
+          };
+          v3Poses.attach(m.id, obj, obj.linkOrder);
+          if (running) v3Poses.start();
+        } catch {
+          m.adf1Obj = null;
+        }
+        return;
+      }
       m.set = found[i];
       if (!m.set) return;
       let d = designs.get(m.file);
@@ -445,6 +632,7 @@ export function createMachines({
   function dress() {
     if (bulbs) bulbs.material = rig ? rig.lit(bulbMat, 'unlit') : bulbMat;
     if (dust) dust.material = rig ? rig.lit(dustMat, 'points') : dustMat;
+    for (const m of list) if (m.adf1Obj) dressAdf1(m);
   }
   function meshesOf(d) {
     if (d.body) return d;
@@ -952,9 +1140,16 @@ export function createMachines({
   const stats = { state: 'off', known: 0, near: 0, far: 0, moving: 0, bites: 0, regions: 0 };
 
   function update(dt, camera, look) {
-    if (disposed || !ready) return;
+    if (disposed) return;
     frame++;
     const clock = performance.now();
+    // Apply lightweight V3 streamed link poses every frame (zero browser physics), even while Season 0 kits build.
+    const v3Applied = v3Poses.apply(clock);
+    const v3Moving = v3Applied.movedCount > 0;
+    if (!ready) {
+      if (rig && v3Moving && frame - lastCast >= 4) { rig.invalidate(); lastCast = frame; }
+      return;
+    }
     // Where to follow: the place the camera looks at.
     if (running && look) {
       track(look, dt);
@@ -1026,8 +1221,18 @@ export function createMachines({
           known++;
         }
       }
+      if (m.adf1Obj && v3Poses.isLive(m.id, clock)) {
+        shown = true;
+        const rp = v3Poses.getRootPos(m.id);
+        if (rp) { x = rp[0]; m.y = rp[1]; z = rp[2]; m.x = x; m.z = z; m.at.set(x, m.y, z); }
+      }
       m.shown = shown;
-      if (!shown) { if (m.drawn) writeStandIn(m, false); m.near = false; m.planAt = null; m.stale = true; continue; }
+      if (!shown) {
+        if (m.adf1Obj) m.adf1Obj.group.visible = false;
+        if (m.drawn) writeStandIn(m, false);
+        m.near = false; m.planAt = null; m.stale = true;
+        continue;
+      }
       // In the frame where the plan has it, or where it is drawn (it may be on its way from one to the other).
       sphere.center.set(x, m.y + 1.5, z); sphere.radius = m.set.radius + 2;
       m.seen = frustum.intersectsSphere(sphere);
@@ -1035,7 +1240,11 @@ export function createMachines({
       // What the plan moved it by since the last frame, and how far that leaves it from where it is drawn.
       const step = m.planAt ? Math.hypot(x - m.planAt[0], z - m.planAt[1]) : 0;
       (m.planAt ??= [0, 0])[0] = x; m.planAt[1] = z;
-      if (!m.seen && m !== followed) { m.moving = step > 1e-4; if (m.moving) moving++; m.x = x; m.z = z; m.activity = activity; m.load = load; m.stale = true; continue; }
+      if (!m.seen && m !== followed) {
+        if (m.adf1Obj && !v3Poses.isLive(m.id, clock)) m.adf1Obj.group.visible = false;
+        m.moving = step > 1e-4; if (m.moving) moving++; m.x = x; m.z = z; m.activity = activity; m.load = load; m.stale = true;
+        continue;
+      }
       if (m.stale) { m.x = x; m.z = z; m.yaw = yaw; m.stale = false; m.seatAt[0] = NaN; }
       const gx = x - m.x, gz = z - m.z, gap = Math.hypot(gx, gz), most = 1.6 * dt + 1e-3;
       // The ground it may cover in this frame: the plan's own step, and a hurry when it is behind (never faster than a machine could be believed to go).
@@ -1077,7 +1286,42 @@ export function createMachines({
     let soils = 0, loads = 0, lamps = 0, lit = 0, nearMoving = false, farMoving = false, dusty = false, near = 0, far = 0;
     const tint = new THREE.Color();
     for (const m of list) {
-      if (!m.set || !m.shown || !m.seen && m !== followed) { if (m.set && m.shown && m.near) { m.near = false; m.dirty = true; } continue; }
+      if (!m.set || !m.shown || !m.seen && m !== followed) {
+        if (m.adf1Obj && !m.shown) m.adf1Obj.group.visible = false;
+        if (m.set && m.shown && m.near) { m.near = false; m.dirty = true; }
+        continue;
+      }
+      if (m.adf1Obj) {
+        m.adf1Obj.group.visible = true;
+        if (v3Poses.isLive(m.id, clock)) {
+          const rp = v3Poses.getRootPos(m.id);
+          if (rp) { m.x = rp[0]; m.y = rp[1]; m.z = rp[2]; m.at.set(rp[0], rp[1], rp[2]); }
+          nearMoving = true;
+        } else if (v3Poses.hasPose(m.id)) {
+          const rp = v3Poses.getRootPos(m.id);
+          if (rp && Math.hypot(m.x - rp[0], m.z - rp[2]) > 0.75) {
+            v3Poses.clearPose(m.id);
+            seat(m, true);
+            const lift = Number.isFinite(m.set.box?.min?.y) ? -m.set.box.min.y : 0;
+            m.adf1Obj.group.position.set(m.at.x, m.at.y + lift, m.at.z);
+            m.adf1Obj.group.quaternion.copy(m.turn);
+            m.adf1Obj.group.scale.set(1, 1, 1);
+          } else if (rp) {
+            m.x = rp[0]; m.y = rp[1]; m.z = rp[2]; m.at.set(rp[0], rp[1], rp[2]);
+          }
+        } else {
+          seat(m, true);
+          const lift = Number.isFinite(m.set.box?.min?.y) ? -m.set.box.min.y : 0;
+          m.adf1Obj.group.position.set(m.at.x, m.at.y + lift, m.at.z);
+          m.adf1Obj.group.quaternion.copy(m.turn);
+          m.adf1Obj.group.scale.set(1, 1, 1);
+          if (m.moving) nearMoving = true;
+        }
+        near++;
+        m.near = true;
+        m.dirty = false;
+        continue;
+      }
       const wasNear = m.near;
       m.near = !!m.wantNear;
       seat(m, m.near);
@@ -1166,10 +1410,8 @@ export function createMachines({
     workLights.length = 0;
     if (lit) { lightPool.length = lit; lightPool.sort((a, b) => a.d - b.d); for (let i = 0; i < Math.min(4, lit); i++) workLights.push(lightPool[i]); }
     stepDust(dt, dusty);
-    // Apply lightweight V3 streamed link poses (zero browser physics; no-op unless V3 machines attached).
-    v3Poses.apply(clock);
-    // Shadows follow what moves: a few times a second for machines seen close, now and then for the rest.
-    if (rig && (nearMoving && frame - lastCast >= 4)) { rig.invalidate(); lastCast = frame; }
+    // Shadows follow what moves: a few times a second for machines seen close (or V3 live poses), now and then for the rest.
+    if (rig && ((nearMoving || v3Moving) && frame - lastCast >= 4)) { rig.invalidate(); lastCast = frame; }
     else if (rig && farMoving && frame - lastCast >= 90) { rig.invalidate(true); lastCast = frame; }
     Object.assign(stats, { state: link.state, known, near, far, moving, bites: ground.pending.length, regions: ground.regions.length, ...asked, ...groundAsked });
   }
@@ -1206,7 +1448,7 @@ export function createMachines({
     /** Attach an articulated `adf/1` object (`{ group, links }` from `buildDesignObject`) to `/ws/v3/poses/:site`. */
     attachV3Machine(id, obj, linkOrder = null) {
       if (obj?.group && !obj.group.parent) group.add(obj.group);
-      v3Poses.attach(id, obj, linkOrder);
+      v3Poses.attach(id, obj, linkOrder ?? obj?.linkOrder ?? null);
       if (running) v3Poses.start();
     },
     /** Detach a V3 pose-streamed machine. */
@@ -1272,6 +1514,10 @@ export function createMachines({
       link.reading++; closeStream();
       ground.token++;
       dropPaint();
+      for (const m of list) {
+        if (m.adf1Lit) { m.adf1Lit.ink?.dispose(); m.adf1Lit.undo(true); m.adf1Lit = null; }
+        if (m.adf1Obj) { m.adf1Obj.group.removeFromParent(); disposeDesignObject(m.adf1Obj.group); m.adf1Obj = null; }
+      }
       for (const drop of drops) drop();
       drops.length = 0;
       for (const d of designs.values()) for (const mesh of [d.body, d.wheel, d.tool]) mesh?.dispose();

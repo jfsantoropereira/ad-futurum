@@ -14,6 +14,7 @@ const loaders = {
   starbase: () => import('./scenes/starbase/index.js'),
   factory: () => import('./scenes/factory/index.js'),
   mars: () => import('./scenes/mars/index.js'),
+  proving: () => import('./scenes/proving/index.js'),
 };
 const DEFAULT_ROUTE = '#/space';
 
@@ -27,7 +28,7 @@ renderer.setClearColor('#0b0d14');
 
 const session = createSession();
 const layers = document.createElement('div'); layers.className = 'layer'; uiRoot.append(layers);
-const hud = createHud(uiRoot, { onAccount: () => showLogin(true), onBack: back });
+const hud = createHud(uiRoot, { onAccount: () => showLogin(true), onBack: back, onProving: () => nav('#/proving') });
 const veil = document.createElement('div'); veil.id = 'veil'; document.body.append(veil);
 
 // Presence: tell the server this tab is watching, and keep the latest world
@@ -277,6 +278,7 @@ async function go(opening) {
   restoreStallHud?.();
   loadingRecord = null;
   state.ready = false; state.route = route;
+  hud.provingActive?.(route.name === 'proving');
   if (crossing && route.hash === activeRoute?.hash && crossing.reverseDive()) {
     const returning = crossing;
     dropIncoming();
@@ -367,6 +369,7 @@ async function go(opening) {
     }
     activeRoute = parseRoute(location.hash);
     state.route = activeRoute;
+    hud.provingActive?.(activeRoute.name === 'proving');
     loadingRecord = null;
     releaseScenes();
     veil.style.setProperty('--p', '100%');
@@ -390,6 +393,7 @@ async function go(opening) {
           return;
         }
         replaceRoute(activeRoute.hash);
+        hud.provingActive?.(activeRoute.name === 'proving');
         await active.enter(activeRoute, { same: true });
         ready(token);
         return;
@@ -397,6 +401,7 @@ async function go(opening) {
     }
     console.error(err);
     veil.classList.remove('on');
+    hud.provingActive?.(false);
     hud.set({ crumb: ['OFFLINE'], back: () => location.reload() });
   }
 }

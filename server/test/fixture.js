@@ -5,11 +5,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../index.js';
 import { makeReadBudget } from '../read-budget.js';
+import { openStore } from '../storage.js';
 import { resolveRateScale } from '../world-rates.js';
+import { makeSixLinkRoverAdf1 } from '../../shared/cad/rover-fixture.js';
+import { PROVING_COURSE_VERSION } from '../../shared/terrain/proving-ground.js';
 
 export const PASSWORD = 'correct horse battery';
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const sample = JSON.parse(await readFile(new URL('../../content/season0/pathfinder-rover.json', import.meta.url), 'utf8'));
+export const sampleAdf1 = makeSixLinkRoverAdf1();
 
 // Host scheduling can make a read look expensive. Tests that exercise the
 // budget supply their own limits and clock.
@@ -59,6 +63,23 @@ export async function fixture(t, options = {}) {
     const { ticket } = await json('/api/events/ticket', { method: 'POST', token });
     return fetch(url() + '/api/events?ticket=' + ticket, { signal: AbortSignal.timeout(5000) });
   }
+  // Records a passing proving-ground proof for tests that run without a live MuJoCo worker.
+  function proveDesign(designId, courseVersion = PROVING_COURSE_VERSION) {
+    const st = openStore(path.join(dir, 'data'), 14);
+    try {
+      st.saveDesignProof({
+        design_id: designId,
+        content_hash: designId.padEnd(64, '0'),
+        course_version: courseVersion,
+        passed: true,
+        metrics: { passed: true, summary: {}, checks: {}, failures: [] },
+        replay: null,
+        wall_ms: 1,
+      });
+    } finally {
+      st.close();
+    }
+  }
 
   t.after(async () => {
     await close();
@@ -66,5 +87,5 @@ export async function fixture(t, options = {}) {
   });
   server = null;
   if (!options.manual) await start();
-  return { close, start, url, request, json, signup, eventStream, dir };
+  return { close, start, url, request, json, signup, eventStream, proveDesign, dir };
 }

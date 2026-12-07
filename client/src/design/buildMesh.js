@@ -542,6 +542,75 @@ function buildTessellatedSolidMesh(solidMesh, fallbackColor, withEdges) {
   return mesh(geo, color, withEdges && triCount <= 1500);
 }
 
+function inferWheelDims(comp, link) {
+  let r = Number.isFinite(comp.radius) && comp.radius > 0 ? comp.radius : null;
+  let w = Number.isFinite(comp.width) && comp.width > 0 ? comp.width : null;
+  if (r === null || w === null) {
+    for (const s of link.solids ?? []) {
+      const cad = s?.cad;
+      if (cad?.op === 'cylinder') {
+        if (r === null && Number.isFinite(cad.radius) && cad.radius > 0) r = cad.radius;
+        if (w === null && Number.isFinite(cad.height) && cad.height > 0) w = cad.height;
+      }
+    }
+  }
+  return { r: r ?? 0.28, w: w ?? 0.18 };
+}
+
+function buildWheelDriveDetail(comp, link, resolved, opt) {
+  const { r, w } = inferWheelDims(comp, link);
+  const g = new THREE.Group();
+  g.name = `${link.id}_wheel_detail`;
+  const proud = Math.min(0.01, Math.max(0.003, w * 0.03));
+
+  // Central pale hub cap and dark axle nut, proud of both side faces so wheel spin reads cleanly.
+  const hubGeo = new THREE.CylinderGeometry(r * 0.34, r * 0.34, w + proud * 2, seg(14, opt.detail, 8));
+  hubGeo.rotateX(Math.PI / 2);
+  g.add(mesh(hubGeo, PALETTE.paper, false));
+
+  const nutGeo = new THREE.CylinderGeometry(r * 0.13, r * 0.13, w + proud * 3, 8);
+  nutGeo.rotateX(Math.PI / 2);
+  g.add(mesh(nutGeo, PALETTE.ink, false));
+
+  // Three radial spokes plus an asymmetric index bar stay strictly inside wheel radius `r`
+  // so ground contact and bounding-box height remain exact while rotation is unmistakable.
+  const spokeLen = r * 0.54;
+  const spokeThick = Math.max(0.014, r * 0.11);
+  const spokeMid = r * 0.52;
+  const spokeGeo = new THREE.BoxGeometry(spokeLen, spokeThick, w + proud * 1.4);
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const spoke = mesh(spokeGeo, PALETTE.paper, false);
+    spoke.position.set(Math.cos(a) * spokeMid, Math.sin(a) * spokeMid, 0);
+    spoke.rotation.z = a;
+    g.add(spoke);
+  }
+
+  const indexGeo = new THREE.BoxGeometry(r * 0.26, Math.max(0.016, r * 0.12), w + proud * 2.2);
+  const indexBar = mesh(indexGeo, PALETTE.ink, false);
+  indexBar.position.set(r * 0.66, 0, 0);
+  g.add(indexBar);
+
+  // Align local +Z with the driving joint axis (default +Z).
+  const joint = (resolved.joints ?? []).find((j) => j.id === comp.joint);
+  const axis = Array.isArray(joint?.axis) && joint.axis.length === 3
+    ? new THREE.Vector3(joint.axis[0], joint.axis[1], joint.axis[2])
+    : new THREE.Vector3(0, 0, 1);
+  if (axis.lengthSq() > 1e-8) {
+    axis.normalize();
+    if (Array.isArray(joint?.child_rot) && joint.child_rot.length === 3) {
+      axis.applyEuler(new THREE.Euler(joint.child_rot[0] * D2R, joint.child_rot[1] * D2R, joint.child_rot[2] * D2R, 'XYZ'));
+    }
+    if (axis.z < -0.9999) g.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+    else g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), axis);
+  }
+
+  if (Array.isArray(comp.pos) && comp.pos.length === 3) {
+    g.position.set(comp.pos[0], comp.pos[1], comp.pos[2]);
+  }
+  return g;
+}
+
 function buildAdf1DesignObject(design, opt = {}) {
   const state = opt.state === 'stowed' ? 'stowed' : 'deployed';
   const paramRes = resolveAdf1Params(design);
@@ -552,6 +621,8 @@ function buildAdf1DesignObject(design, opt = {}) {
   const out = {
     group: new THREE.Group(),
     links: {},
+    linkOrder: (resolved.links ?? []).map((l) => l.id),
+    isAdf1: true,
     wheels: [],
     rotors: [],
     scoops: [],
@@ -579,6 +650,9 @@ function buildAdf1DesignObject(design, opt = {}) {
       linkGroup.position.set(pose.pos[0], pose.pos[1], pose.pos[2]);
       linkGroup.quaternion.set(pose.quat[1], pose.quat[2], pose.quat[3], pose.quat[0]);
     }
+    // Store deployed/stowed FK rest pose so live MuJoCo world-pose mode can hand back cleanly.
+    linkGroup.userData.restPos = linkGroup.position.clone();
+    linkGroup.userData.restQuat = linkGroup.quaternion.clone();
 
     const prebuilt = linkMeshes?.[link.id];
     if (Array.isArray(prebuilt) && prebuilt.length > 0) {
@@ -598,7 +672,9 @@ function buildAdf1DesignObject(design, opt = {}) {
     for (const comp of compsByLink.get(link.id) ?? []) {
       const cPos = comp.pos ?? [0, 0, 0];
       const cRot = comp.rot ?? [0, 0, 0];
-      if (
+      if (comp.type === 'wheel_drive') {
+        linkGroup.add(buildWheelDriveDetail(comp, link, resolved, o));
+      } else if (
         comp.type === 'battery' || comp.type === 'computer' || comp.type === 'starlink' ||
         comp.type === 'solar_panel' || comp.type === 'tank' || comp.type === 'light' ||
         comp.type === 'antenna' || comp.type === 'reactor' || comp.type === 'fabricator' ||
@@ -618,12 +694,20 @@ function buildAdf1DesignObject(design, opt = {}) {
       }
     }
 
+    linkGroup.traverse((child) => {
+      if (child.isMesh) {
+        child.castShadow = true;
+        child.receiveShadow = true;
+      }
+    });
+
     out.group.add(linkGroup);
     out.links[link.id] = linkGroup;
     out.nodes.push(linkGroup);
   }
 
   out.group.name = resolved.name || 'adf1_design';
+  out.group.updateMatrixWorld(true);
   out.box.setFromObject(out.group);
   return out;
 }

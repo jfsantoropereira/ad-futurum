@@ -12,6 +12,9 @@
 //     or SI per metre (N/m, N·s/m) for prismatic. `actuator.damping` is ALWAYS the actuator servo
 //     velocity gain `kv`, never passive joint damping (`joint.joint_damping`).
 //   * `actuator.max_effort`: N·m (rotary) or N (prismatic). `actuator.power_w`: W.
+//   * `joint_stiffness`: N·m/rad (rotary) or N/m (prismatic); `springref`: degrees (rotary) or
+//     metres (prismatic); `armature`, `joint_damping`: SI. `equality[].polycoef`: runtime SI.
+//   * `wheel_drive.tire_stiffness` / `tire_damping`: emitted as MuJoCo direct solref `[-k, -b]`.
 // - Runtime (MJCF `<compiler angle="radian">`, 88B ctrl frame, receipts, pose stream):
 //   * Radians, rad/s, N·m (rotary) and m, m/s, N (prismatic).
 //   * USD exporter emits joint limits in degrees and USD DriveAPI gains = SI * (PI / 180) for rotary.
@@ -46,7 +49,59 @@ export const ADF1_LIMITS = Object.freeze({
   max_effort_nm: 5e5,
   max_effort_n: 5e6,
   max_gear_ratio: 1000,
+  max_equalities: 32,
 });
+
+// Stage 2 suspension & linkage schema (V35_CONTRACT 2.1).
+// `equality` entries close kinematic loops or couple joints; they map 1:1 onto MuJoCo `<equality>`.
+// `polycoef` is passed through in runtime SI units (rad for rotary, m for prismatic), so a
+// rocker-bogie differential `[0, -1, 0, 0, 0]` reads the same in authoring JSON and in MJCF.
+export const EQUALITY_TYPES = Object.freeze(['connect', 'joint', 'weld']);
+// Mars regolith tyre contact `[sliding, torsional, rolling]` (MuJoCo geom friction order).
+export const DEFAULT_WHEEL_FRICTION = Object.freeze([0.85, 0.02, 0.015]);
+// Tyre contact impedance used whenever `tire_stiffness` / `tire_damping` make a wheel compliant.
+export const TIRE_SOLIMP = Object.freeze([0.9, 0.95, 0.001, 0.5, 2]);
+
+/**
+ * Expand a `wheel_drive.friction` value (number or `[s, t, r]`) to `[sliding, torsional, rolling]`.
+ * A bare number replaces only the sliding coefficient.
+ */
+export function normalizeWheelFriction(friction) {
+  if (typeof friction === 'number' && Number.isFinite(friction)) {
+    return [friction, DEFAULT_WHEEL_FRICTION[1], DEFAULT_WHEEL_FRICTION[2]];
+  }
+  if (Array.isArray(friction) && friction.length === 3 && friction.every((v) => Number.isFinite(v))) {
+    return [...friction];
+  }
+  return [...DEFAULT_WHEEL_FRICTION];
+}
+
+// MuJoCo reads a direct-form solref per unit of effective constraint mass (1/s^2, 1/s), and its
+// reference acceleration is explicit in the step: at the 4 ms bubble timestep a tyre stiffer than
+// ~2e4 or damped above ~1/dt diverges (measured on MuJoCo 4.1). These caps equal MuJoCo's own
+// `refsafe` floor for the standard form (timeconst >= 2 dt, dmax 0.95, critical damping).
+export const TIRE_SOLREF_LIMITS = Object.freeze({ max_stiffness: 17000, max_damping: 260 });
+
+/**
+ * MuJoCo direct-form contact `solref` `[-stiffness, -damping]` for a compliant tyre, or null when
+ * neither field is set. MuJoCo takes the element-wise minimum of two direct solrefs and prefers a
+ * direct solref over the terrain's default time-constant form, so the tyre value always applies.
+ * A missing half of the pair defaults to critical damping (b = 2 sqrt(k), k = (b / 2)^2).
+ * `clamp` (default) caps the pair at `TIRE_SOLREF_LIMITS` so a bubble can never blow up;
+ * metadata exporters pass `clamp: false` to keep the authored values.
+ */
+export function tireSolref(tireStiffness, tireDamping, { clamp = true } = {}) {
+  const hasK = typeof tireStiffness === 'number' && Number.isFinite(tireStiffness) && tireStiffness > 0;
+  const hasB = typeof tireDamping === 'number' && Number.isFinite(tireDamping) && tireDamping > 0;
+  if (!hasK && !hasB) return null;
+  let k = hasK ? tireStiffness : (tireDamping / 2) ** 2;
+  let b = hasB ? tireDamping : 2 * Math.sqrt(tireStiffness);
+  if (clamp) {
+    k = Math.min(k, TIRE_SOLREF_LIMITS.max_stiffness);
+    b = Math.min(b, TIRE_SOLREF_LIMITS.max_damping);
+  }
+  return [-k, -b];
+}
 
 // Proper right-handed rotation (+90° around +X) mapping ADF Y-up (+X east, +Y up, +Z south)
 // to MuJoCo / OpenUSD Z-up (+X east, +Y north = -Z_adf, +Z up = +Y_adf).
@@ -177,13 +232,13 @@ const SET_DESIGN_KINDS = new Set(DESIGN_KINDS);
 const SET_ISRU = new Set(Object.keys(ISRU_APPARATUS));
 
 // Strict key allowlists (M2) — explicitly excludes `mirror`, `array`, `stowed`, and unknown fields.
-const ALLOWED_DESIGN_KEYS = new Set(['format', 'name', 'kind', 'params', 'links', 'joints', 'components']);
+const ALLOWED_DESIGN_KEYS = new Set(['format', 'name', 'kind', 'params', 'links', 'joints', 'components', 'equality']);
 const ALLOWED_LINK_KEYS = new Set(['id', 'root', 'pos', 'rot', 'collision', 'solids']);
 const ALLOWED_COLLISION_KEYS = new Set(['mode', 'max_hulls', 'max_verts']);
 const ALLOWED_SOLID_KEYS = new Set(['id', 'material', 'color', 'cad']);
 const ALLOWED_JOINT_KEYS = new Set([
   'id', 'type', 'parent', 'child', 'parent_pos', 'parent_rot', 'child_pos', 'child_rot',
-  'axis', 'limits', 'stowed_q', 'joint_damping', 'actuator',
+  'axis', 'limits', 'stowed_q', 'joint_damping', 'joint_stiffness', 'springref', 'armature', 'actuator',
 ]);
 const ALLOWED_ACTUATOR_KEYS = new Set(['mode', 'power_w', 'max_effort', 'stiffness', 'damping', 'gear_ratio']);
 const ALLOWED_COMPONENT_KEYS = new Set([
@@ -193,7 +248,15 @@ const ALLOWED_COMPONENT_KEYS = new Set([
   'thrust_n', 'isp_s', 'prop_mass_kg', 'capacity_kg',
   'area_m2', 'emissivity', 'absorptivity', 'max_temp_k', 'min_temp_k',
   'range_m', 'fov_deg', 'rays',
+  'friction', 'tire_stiffness', 'tire_damping',
 ]);
+const ALLOWED_EQUALITY_KEYS = {
+  connect: new Set(['type', 'body1', 'body2', 'anchor', 'solref', 'solimp']),
+  joint: new Set(['type', 'joint1', 'joint2', 'polycoef', 'solref', 'solimp']),
+  weld: new Set(['type', 'body1', 'body2', 'relpose', 'solref', 'solimp']),
+};
+const SET_EQUALITY_TYPES = new Set(EQUALITY_TYPES);
+const WHEEL_ONLY_COMPONENT_KEYS = ['friction', 'tire_stiffness', 'tire_damping'];
 const ALLOWED_CAD_KEYS = {
   box: new Set(['op', 'pos', 'rot', 'size']),
   wedge: new Set(['op', 'pos', 'rot', 'size']),
@@ -373,6 +436,11 @@ export function jointToSI(joint) {
     limits_si,
     stowed_q_si,
     joint_damping: joint.joint_damping ?? 0,
+    // Passive suspension spring (SI N·m/rad or N/m), its neutral position (rad or m) and
+    // reflected rotor inertia. Exporters emit each only when the authoring joint sets it.
+    joint_stiffness: joint.joint_stiffness ?? 0,
+    springref_si: isFixed ? 0 : (joint.springref ?? 0) * angleScale,
+    armature: joint.armature ?? 0,
     actuator_si,
     usd_drive,
   };
@@ -539,6 +607,92 @@ function validateCadNode(node, path, depth, counter, errors) {
   }
 }
 
+function isSolimp(v) {
+  return Array.isArray(v) && v.length >= 3 && v.length <= 5 && v.every(isFiniteNum);
+}
+
+function validateEqualities(equality, linkIds, jointTypeById, errors) {
+  if (equality === undefined) return;
+  if (!Array.isArray(equality)) {
+    errors.push('equality: must be an array');
+    return;
+  }
+  if (equality.length > ADF1_LIMITS.max_equalities) {
+    errors.push(`equality: ${equality.length} entries exceed max ${ADF1_LIMITS.max_equalities}`);
+  }
+  const checkLink = (id, path) => {
+    if (typeof id !== 'string' || !linkIds.has(id)) errors.push(`${path}: unknown link "${id}"`);
+  };
+  const checkJoint = (id, path) => {
+    if (typeof id !== 'string' || !jointTypeById.has(id)) {
+      errors.push(`${path}: unknown joint "${id}"`);
+    } else if (jointTypeById.get(id) === 'fixed') {
+      errors.push(`${path}: joint "${id}" is fixed and cannot be coupled`);
+    }
+  };
+  equality.forEach((eq, i) => {
+    const p = `equality[${i}]`;
+    if (!eq || typeof eq !== 'object' || Array.isArray(eq)) {
+      errors.push(`${p}: object required`);
+      return;
+    }
+    if (!SET_EQUALITY_TYPES.has(eq.type)) {
+      errors.push(`${p}.type: unknown equality type "${eq.type}" (expected ${EQUALITY_TYPES.join(', ')})`);
+      return;
+    }
+    checkAllowedKeys(eq, ALLOWED_EQUALITY_KEYS[eq.type], p, errors);
+    if (eq.solref !== undefined && !isVec2(eq.solref)) errors.push(`${p}.solref: must be [a, b] finite numbers`);
+    if (eq.solimp !== undefined && !isSolimp(eq.solimp)) errors.push(`${p}.solimp: must be 3..5 finite numbers`);
+    if (eq.type === 'joint') {
+      checkJoint(eq.joint1, `${p}.joint1`);
+      checkJoint(eq.joint2, `${p}.joint2`);
+      if (eq.joint1 === eq.joint2) errors.push(`${p}: joint1 and joint2 must differ`);
+      if (!Array.isArray(eq.polycoef) || eq.polycoef.length !== 5 || !eq.polycoef.every(isFiniteNum)) {
+        errors.push(`${p}.polycoef: must be [c0, c1, c2, c3, c4] finite numbers`);
+      }
+      return;
+    }
+    checkLink(eq.body1, `${p}.body1`);
+    checkLink(eq.body2, `${p}.body2`);
+    if (eq.body1 === eq.body2) errors.push(`${p}: body1 and body2 must differ`);
+    if (eq.type === 'connect') {
+      if (!isVec3(eq.anchor)) errors.push(`${p}.anchor: required [x, y, z] in body1 frame`);
+    } else if (eq.relpose !== undefined) {
+      if (!Array.isArray(eq.relpose) || eq.relpose.length !== 7 || !eq.relpose.every(isFiniteNum)) {
+        errors.push(`${p}.relpose: must be [px, py, pz, qw, qx, qy, qz] finite numbers`);
+      } else if (Math.hypot(eq.relpose[3], eq.relpose[4], eq.relpose[5], eq.relpose[6]) < 1e-9) {
+        errors.push(`${p}.relpose: quaternion must have non-zero norm`);
+      }
+    }
+  });
+}
+
+function validateWheelContact(comp, p, errors, warnings) {
+  const f = comp.friction;
+  if (f !== undefined) {
+    if (typeof f === 'number') {
+      if (!isFiniteNum(f) || f <= 0) errors.push(`${p}.friction: must be > 0`);
+    } else if (Array.isArray(f)) {
+      if (f.length !== 3 || !f.every((v) => isFiniteNum(v) && v >= 0) || !(f[0] > 0)) {
+        errors.push(`${p}.friction: must be [sliding > 0, torsional >= 0, rolling >= 0]`);
+      }
+    } else {
+      errors.push(`${p}.friction: must be a number or [sliding, torsional, rolling]`);
+    }
+  }
+  if (comp.tire_stiffness !== undefined && (!isFiniteNum(comp.tire_stiffness) || comp.tire_stiffness <= 0)) {
+    errors.push(`${p}.tire_stiffness: must be a finite number > 0 (N/m)`);
+  }
+  if (comp.tire_damping !== undefined && (!isFiniteNum(comp.tire_damping) || comp.tire_damping <= 0)) {
+    errors.push(`${p}.tire_damping: must be a finite number > 0 (N·s/m)`);
+  }
+  const raw = tireSolref(comp.tire_stiffness, comp.tire_damping, { clamp: false });
+  const used = tireSolref(comp.tire_stiffness, comp.tire_damping);
+  if (raw && used && (raw[0] !== used[0] || raw[1] !== used[1])) {
+    warnings.push(`${p}: tyre solref [${raw[0]}, ${raw[1]}] capped to [${used[0]}, ${used[1]}] for MuJoCo stability`);
+  }
+}
+
 /**
  * Pure structural & schema validator for `adf/1` designs (no B-Rep kernel required).
  * Resolves `"$param"` references first, enforces strict field allowlists, joint rules,
@@ -684,6 +838,19 @@ export function validateAdf1Structure(rawDesign) {
     if (joint.joint_damping !== undefined && (!isFiniteNum(joint.joint_damping) || joint.joint_damping < 0)) {
       errors.push(`${p}.joint_damping: must be >= 0`);
     }
+    if (joint.joint_stiffness !== undefined) {
+      if (!isFiniteNum(joint.joint_stiffness) || joint.joint_stiffness < 0) {
+        errors.push(`${p}.joint_stiffness: must be a finite number >= 0 (N·m/rad rotary, N/m prismatic)`);
+      } else if (joint.type === 'fixed') {
+        errors.push(`${p}.joint_stiffness: forbidden on fixed joint`);
+      }
+    }
+    if (joint.springref !== undefined && !isFiniteNum(joint.springref)) {
+      errors.push(`${p}.springref: must be a finite number (deg rotary, m prismatic)`);
+    }
+    if (joint.armature !== undefined && (!isFiniteNum(joint.armature) || joint.armature < 0)) {
+      errors.push(`${p}.armature: must be a finite number >= 0`);
+    }
 
     if (joint.type === 'fixed') {
       if (joint.axis !== undefined && joint.axis !== null) errors.push(`${p}.axis: forbidden on fixed joint`);
@@ -747,6 +914,12 @@ export function validateAdf1Structure(rawDesign) {
     errors.push(`joints: ${actuatorCount} actuators exceed max_actuators (${ADF1_LIMITS.max_actuators})`);
   }
 
+  const jointTypeById = new Map();
+  for (const j of joints) {
+    if (j && typeof j === 'object' && typeof j.id === 'string') jointTypeById.set(j.id, j.type);
+  }
+  validateEqualities(design.equality, linkIds, jointTypeById, errors);
+
   // Connectivity & cycle check from root
   if (rootIds.length === 1) {
     const root = rootIds[0];
@@ -796,10 +969,20 @@ export function validateAdf1Structure(rawDesign) {
     if (SET_ISRU.has(comp.type) && comp.power_w !== undefined) {
       errors.push(`${p}.power_w: ISRU apparatus power is derived from size, not author-supplied`);
     }
+    if (comp.type === 'wheel_drive') {
+      validateWheelContact(comp, p, errors, warnings);
+    } else {
+      for (const k of WHEEL_ONLY_COMPONENT_KEYS) {
+        if (comp[k] !== undefined) errors.push(`${p}.${k}: only allowed on wheel_drive components`);
+      }
+    }
   });
 
   return { ok: errors.length === 0, errors, warnings, resolved: design };
 }
+
+/** Stage 2 name for the `adf/1` validator (same function). */
+export const validateAdf1Design = validateAdf1Structure;
 
 /**
  * Standard empty V3 extension slots attached onto `design.stats.v3` by Orch 1-4.

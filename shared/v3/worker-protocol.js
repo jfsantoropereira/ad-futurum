@@ -64,7 +64,7 @@ export const CONTROL_MODES = Object.freeze([
 ]);
 
 export const MACHINE_CHECKPOINT_STATUSES = Object.freeze([
-  'ok', 'tipped', 'stuck', 'deadman', 'browned_out',
+  'ok', 'tipped', 'stuck', 'stalled', 'high_centered', 'deadman', 'browned_out',
 ]);
 const SET_CHECKPOINT_STATUSES = new Set(MACHINE_CHECKPOINT_STATUSES);
 

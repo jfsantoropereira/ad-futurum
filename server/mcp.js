@@ -18,26 +18,42 @@ import { registerV3McpTools, v3McpWriteNames } from './v3/mount.js';
 const id = z.string().regex(/^[a-f0-9]{12}$/).describe('12-character design id returned by design_save or design_list');
 const slot = z.union([z.literal('any'), z.number().int().min(0).max(PALLET.count - 1)]).optional()
   .describe('Pallet slot number, or "any" for the whole ship (default). In bay mode omit this or use "any".');
+// What a call is held to here, where tools/list shows more than that (shown()): the handler
+// judges the rest and answers with its own codes.
+const CHECKS = new WeakMap();
+const shown = (schema, check) => (CHECKS.set(schema, check), schema);
+
 const adf0Design = z.looseObject({
-  format: z.literal('adf/0').optional().describe('Format tag, adf/0'),
+  format: z.literal('adf/0').optional().describe('Format tag, adf/0 (structures and non-vehicle machines only; new vehicles require format "adf/1")'),
   name: z.string().min(1).max(LIMITS.max_name).describe(`Design name: ${DESIGN_NAME.rule}. Saving the same name replaces your earlier version.`),
-  kind: z.enum(['vehicle', 'structure', 'machine']).optional().describe('vehicle, structure (a placement on a plot) or machine'),
+  kind: z.enum(['structure', 'machine']).optional().describe('structure (a placement on a plot) or machine; new vehicles require format "adf/1"'),
   parts: z.array(z.looseObject({
     type: z.enum(PART_TYPES).describe('Part type'),
   })).min(1).max(LIMITS.max_parts).describe('Geometry and part-specific fields from guide, including optional pos, rot, array and mirror.'),
 });
 const adf1Design = z.looseObject({
-  format: z.literal('adf/1').describe('Format tag, adf/1 (parametric B-Rep articulated CAD, thermal, MuJoCo physics, and methalox propulsion)'),
+  format: z.literal('adf/1').describe('Format tag, adf/1 (required for all new vehicles; parametric B-Rep articulated CAD, suspension joints, equality linkages, thermal, MuJoCo physics, and methalox propulsion)'),
   name: z.string().min(1).max(LIMITS.max_name).describe(`Design name: ${DESIGN_NAME.rule}. Saving the same name replaces your earlier version.`),
   kind: z.enum(['vehicle', 'structure', 'machine', 'flyer']).optional().describe('vehicle, structure, machine, or flyer'),
   links: z.array(z.looseObject({
     id: z.string().min(1).describe('Link slug id'),
     solids: z.array(z.looseObject({ material: z.string(), cad: z.looseObject({ op: z.string() }) })).min(1),
   })).min(1).describe('Articulated rigid body links with parametric B-Rep CAD solids'),
-  joints: z.array(z.looseObject({ id: z.string(), type: z.string() })).optional().describe('Kinematics joints (fixed, revolute, continuous, prismatic) with optional actuators and stowed_q'),
-  components: z.array(z.looseObject({ id: z.string(), type: z.string(), link: z.string() })).optional().describe('Functional V3 components (battery, solar_panel, reactor, fabricator, ISRU, wheel_drive, hopper_bay, scoop_edge, radiator, heater, heat_exchanger, thruster, tank, landing_leg, cargo_bay, lidar, imu, computer, starlink, ...)'),
+  joints: z.array(z.looseObject({ id: z.string(), type: z.string() })).optional().describe('Kinematics joints (fixed, revolute, continuous, prismatic) with optional actuators, stowed_q, and suspension fields (joint_stiffness, springref, joint_damping, armature)'),
+  equality: z.array(z.looseObject({ type: z.string() })).optional().describe('Optional kinematic equality constraints (connect, joint, weld), max 32'),
+  components: z.array(z.looseObject({ id: z.string().optional(), type: z.string(), link: z.string() })).optional().describe('Functional V3 components (battery, solar_panel, reactor, fabricator, ISRU, wheel_drive with friction/tire_stiffness/tire_damping, hopper_bay, scoop_edge, radiator, heater, heat_exchanger, thruster, tank, landing_leg, cargo_bay, lidar, imu, computer, starlink, ...)'),
 });
-const design = z.union([adf0Design, adf1Design]).describe(`An adf/0 or adf/1 design. Use guide({topic:"design"}) for exact fields and examples. Only documented fields are accepted. At most ${DESIGN_BYTES / 1024} KiB of JSON.`);
+const designDescription = `An adf/1 design (required for all new vehicles, with articulated links and suspension joints) or an adf/0 structure/machine design. Use guide({topic:"design"}) for exact fields and examples. Only documented fields are accepted. At most ${DESIGN_BYTES / 1024} KiB of JSON.`;
+// Runtime check still lets non-adf/1 kind:"vehicle" drafts reach validateIncomingDesignAsync
+// so callers get the explicit retirement error rather than a generic Zod union mismatch.
+const adf0RetiredVehicle = z.looseObject({
+  format: z.string().refine((value) => value !== 'adf/1').optional(),
+  kind: z.literal('vehicle'),
+});
+const designShown = z.union([adf0Design, adf1Design]).describe(designDescription);
+const designCheck = z.union([adf0Design, adf1Design, adf0RetiredVehicle]);
+const design = shown(designShown, designCheck);
+const optionalDesign = shown(designShown.optional().describe(designDescription), designCheck.optional());
 const ship = z.number().int().min(1).max(3).optional().describe('Ship number, 1 (default), 2 or 3. See ships_list.');
 const text = (text) => ({ type: 'text', text });
 const image = (png) => ({ type: 'image', mimeType: 'image/png', data: png.toString('base64') });
@@ -61,6 +77,9 @@ const HINTS = {
   preview_unavailable: 'Pictures cannot be drawn just now; the design itself is unaffected. Call design_preview later.',
   design_not_found: 'Find your designs with design_list({owner:"me"}).',
   invalid_design: 'design_validate lists every error with its part.',
+  unproved_vehicle: 'Run design_prove with this design id (or the draft) until passed is true; checks and failures say which zone failed and why. Every edit is a new id and needs its own run.',
+  proving_busy: 'One proving run at a time per account. Wait and call design_prove again.',
+  physics_unavailable: 'The physics workers that run the proving ground are offline. Wait and call again; nothing about the design is wrong.',
   rate_limit: 'Too many calls a minute. Wait and call again.',
   read_budget: 'Your read budget is spent. Wait and call again.',
   overloaded: 'The server is busy. Wait and call again.',
@@ -138,10 +157,6 @@ function failure(error, args = {}, name) {
 }
 const retryLater = (code, retryAfter) => Object.assign(new ApiError(429, code), { retryAfter });
 
-// What a call is held to here, where tools/list shows more than that (shown()): the handler
-// judges the rest and answers with its own codes.
-const CHECKS = new WeakMap();
-const shown = (schema, check) => (CHECKS.set(schema, check), schema);
 // A zod message as a short phrase: "Too small: expected ..." reads "too small: expected ...".
 const plainIssue = (message) => message.replace(/^Invalid input: /, '').replace('expected record', 'expected object')
   .replace(/^[A-Z]/, (letter) => letter.toLowerCase());
@@ -316,13 +331,13 @@ export async function handleMcp(req, res, context) {
   if (player) {
     tool('catalog', 'List all materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, ISRU apparatus, raw ores, feedstocks and refined fluids, material and part fabrication rules (which feedstocks each is made of, which must come from Earth), refining recipes, and world constants.', {},
       () => result(catalog));
-    tool('design_validate', 'Check a draft or saved design (adf/0 or adf/1) for geometry, structural, thermal, and propulsion errors and warnings. Returns mass, make-energy, deployed and packed dimensions, drive and cutting estimates for an empty machine on level loose soil, V3 physics/thermal/propulsion stats for adf/1, and can_ship: whether one copy can ever be loaded and landed (cannot_ship says why not). Applies the same field, name and size limits as design_save.',
-      { design: design.optional(), id: id.optional() }, async ({ design, id }) => {
+    tool('design_validate', 'Check a draft or saved design (adf/1 required for all new vehicles with articulated links and suspension joints; adf/0 for structures/machines or grandfathered saved ids) for geometry, structural, thermal, and propulsion errors and warnings. Returns mass, make-energy, deployed and packed dimensions, drive and cutting estimates for an empty machine on level loose soil, V3 physics/thermal/propulsion stats for adf/1, and can_ship: whether one copy can ever be loaded and landed (cannot_ship says why not). Applies the same field, name and size limits as design_save.',
+      { design: optionalDesign, id: id.optional() }, async ({ design, id }) => {
         if ((design === undefined) === (id === undefined)) throw refusal(400, 'bad_input', { field: 'design', reason: 'give either design or id' });
         if (id) return game.get(id, player, read('design'), ({ stats }) => result(stats));
         return result(await read('validate')(() => game.validateAsync(design)));
       });
-    tool('design_save', `Validate and save an adf/0 or adf/1 design under your player. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it. The response includes computed stats, a viewer URL, picture URLs (preview_urls) and the iso and side PNGs when ready. For a picture still being drawn, use design_preview. A design accepts only the fields the guide names and is at most ${DESIGN_BYTES / 1024} KiB. An account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB (${YOUNG_QUOTA.count} and ${YOUNG_QUOTA.bytes / 1024} KiB in its first day).`,
+    tool('design_save', `Validate and save an adf/1 design (required for all new vehicles, with articulated links and suspension joints) or an adf/0 structure/machine design under your player. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it. The response includes computed stats, a viewer URL, picture URLs (preview_urls) and the iso and side PNGs when ready. For a picture still being drawn, use design_preview. A design accepts only the fields the guide names (unknown fields answer unknown_design_field) and is at most ${DESIGN_BYTES / 1024} KiB. An account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB (${YOUNG_QUOTA.count} and ${YOUNG_QUOTA.bytes / 1024} KiB in its first day).`,
       { design }, write(async ({ design }) => {
         const saved = await game.saveAsync(player, design, req);
         const { id, stats } = saved;
@@ -517,7 +532,7 @@ export async function handleMcp(req, res, context) {
       { id: thingArg('Machine ID from machines_list') }, ({ id }) => result(stage.stop(player, id)), 'worldWrite');
   }
   registerEconTools({ tool, arg, stage, reads, rate, req, player });
-  registerV3McpTools({ tool, arg, stage, game, store, reads, rate, req, player });
+  registerV3McpTools({ tool, arg, stage, game, store, reads, rate, req, player, previewUrl, publicUrl });
 
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try {

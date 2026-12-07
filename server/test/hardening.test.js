@@ -14,7 +14,7 @@ import { makePreviewCache } from '../previews.js';
 import { openStore } from '../storage.js';
 import { FOUNDER_STREAM, makeStream } from '../world-stream.js';
 import { slowSchedulerSteps } from '../world-timing.js';
-import { fixture, makeTestReadBudget, PASSWORD, sample } from './fixture.js';
+import { fixture, makeTestReadBudget, PASSWORD, sample, sampleAdf1 } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -140,7 +140,7 @@ test('drafts are private across HTTP, MCP, cached previews and packing', { timeo
   const owner = await f.signup('Private Owner');
   const other = await f.signup('Other Reader');
   const key = await f.json('/api/auth/keys', post({}, owner.token), 201);
-  const draft = { ...sample, name: 'A Secret Rover' };
+  const draft = { ...sampleAdf1, name: 'A Secret Rover' };
   const { id } = await f.json('/api/designs', post({ design: draft }, owner.token));
   const route = '/api/designs/' + id;
   assert.deepEqual((await f.json('/api/designs?owner=' + owner.player.id)).designs, []);
@@ -164,6 +164,7 @@ test('drafts are private across HTTP, MCP, cached previews and packing', { timeo
   assert.ok(charged.some(({ kind }) => kind === 'design'));
   await f.json(route + '/preview.png?w=390&h=260', {}, 404);
   await f.json('/api/manifest/items', post({ design_id: id, qty: 1 }, other.token), 404);
+  f.proveDesign(id);
   assert.equal((await f.json('/api/manifest/items', post({ design_id: id, qty: 1 }, owner.token))).fits, true);
 
   const mcp = new Client({ name: 'private-test', version: '1' });

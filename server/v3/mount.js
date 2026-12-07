@@ -8,8 +8,10 @@ import * as orch1Export from './orch1-export.js';
 import * as orch2Physics from './orch2-physics.js';
 import * as orch3Thermal from './orch3-thermal.js';
 import * as orch4Flights from './orch4-flights.js';
+import * as proving from './proving.js';
 
-const MODULES = [orch1Export, orch2Physics, orch3Thermal, orch4Flights];
+// `proving` comes after orch2: it drives the physics bridge orch2 creates for the stage.
+const MODULES = [orch1Export, orch2Physics, orch3Thermal, orch4Flights, proving];
 const wiredBridgeThermal = new WeakMap();
 const wiredFlightsBridge = new WeakMap();
 const wiredFlightsThermal = new WeakMap();

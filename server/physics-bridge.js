@@ -9,6 +9,7 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { CHUNK_WORLD_M } from '../shared/voxels.js';
 import {
   CONTROL_MODES,
   CTRL_FRAME_BYTES,
@@ -29,7 +30,20 @@ const DEFAULT_REPLAY_RING_SIZE = 30;
 const MAX_PENDING_SETTLES = 30;
 const SETTLE_RETRY_MS = 1000;
 const CTRL_CONNECT_TIMEOUT_MS = 8000;
+// After the last program step of a bubble's machines ends, how long the bubble stays up for
+// the next step to begin before it is hibernated.
+const DEFAULT_PROGRAM_IDLE_GRACE_MS = 1500;
+// Ways a bubble can end a program step early (world-program.js PHYSICAL_FAILURES).
+const PHYSICAL_FAILURES = new Set(['stalled', 'high_centered', 'tipped', 'browned_out']);
+// A receipt's goal is the dispatched leg's when its waypoint is within this of the leg's.
+const GOAL_MATCH_M = 0.02;
 const RAD_TO_DEG = 180 / Math.PI;
+// Proving-ground bubbles (server/v3/proving.js): their id is also their pose "site" and their one
+// machine's id. They never touch the world: no settlement, no meter, no voxels or things.
+export const PROVING_ID_RE = /^proving_[a-zA-Z0-9_-]{4,48}$/;
+export const isProvingId = (id) => typeof id === 'string' && PROVING_ID_RE.test(id);
+const PROVING_OPEN_TIMEOUT_MS = 20_000;
+const PROVING_CTRL_TIMEOUT_MS = 2000;
 
 /** Extract yaw heading in degrees around +Y (ADF Y-up) from quaternion [w, x, y, z]. */
 export function headingDegFromAdfQuat(q) {
@@ -80,12 +94,61 @@ export function parseWorkerEnv(raw) {
     .map((url) => ({ url }));
 }
 
+// What one bubble's terrain may carry to the worker, whatever a patch says: a bad
+// or oversized patch must not build a model the worker chokes on.
+const MAX_WORKER_ROCKS = 1024;
+const MAX_WORKER_ROCK_RADIUS_M = 20;          // the largest stone (stones.js) is 9 m
+const MAX_WORKER_SDF_MESHES = 64;
+const MAX_WORKER_SDF_VERTICES = 16384;        // a 4 m chunk's surface is a few thousand
+const MAX_WORKER_SDF_FACES = 32768;           // triangles in one chunk mesh
+const MAX_WORKER_SDF_TOTAL_FACES = 262144;    // triangles in one bubble's meshes together
+const MAX_WORKER_SDF_LOCAL_M = 64;            // a vertex this far from its chunk corner is not of that chunk
+const finite3 = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.from(v).every(Number.isFinite);
+
+// A rock collider as the worker reads it, or null: centre, positive half extents, angles in radians.
+function workerRock(r) {
+  if (!r || typeof r !== 'object' || !finite3(r.pos) || !finite3(r.radii)) return null;
+  if (!Array.from(r.radii).every((v) => v > 0 && v <= MAX_WORKER_ROCK_RADIUS_M)) return null;
+  const angle = (v) => (v === undefined || v === null ? 0 : Number.isFinite(v) ? v : NaN);
+  const rot = angle(r.rot_rad), tilt = angle(r.tilt_rad);
+  if (!Number.isFinite(rot) || !Number.isFinite(tilt)) return null;
+  const kind = r.kind === undefined ? 0 : r.kind;
+  if (![0, 1, 2].includes(kind)) return null;
+  return {
+    pos: Array.from(r.pos, Number), radii: Array.from(r.radii, Number), rot_rad: rot, tilt_rad: tilt,
+    ...(finite3(r.euler_xyz) && { euler_xyz: Array.from(r.euler_xyz, Number) }),
+    kind, material: typeof r.material === 'string' && r.material ? r.material : 'rock',
+  };
+}
+
+// An SDF chunk mesh as the worker reads it, or null: whole triangles over existing vertices.
+function workerSdfMesh(m) {
+  if (!m || typeof m !== 'object' || !finite3(m.origin)) return null;
+  const isList = (v) => Array.isArray(v) || ArrayBuffer.isView(v);
+  if (!isList(m.vertices) || !isList(m.faces)) return null;
+  const vertices = Array.from(m.vertices, Number), faces = Array.from(m.faces, Number);
+  const count = vertices.length / 3;
+  if (!count || !Number.isInteger(count) || count > MAX_WORKER_SDF_VERTICES) return null;
+  if (!vertices.every((v) => Number.isFinite(v) && Math.abs(v) <= MAX_WORKER_SDF_LOCAL_M)) return null;
+  if (!faces.length || faces.length % 3 || faces.length / 3 > MAX_WORKER_SDF_FACES) return null;
+  if (!faces.every((i) => Number.isInteger(i) && i >= 0 && i < count)) return null;
+  for (let f = 0; f < faces.length; f += 3) {
+    if (faces[f] === faces[f + 1] || faces[f + 1] === faces[f + 2] || faces[f] === faces[f + 2]) return null;
+  }
+  return {
+    key: typeof m.key === 'string' ? m.key : null, origin: Array.from(m.origin, Number), vertices, faces,
+    material_hint: typeof m.material_hint === 'string' && m.material_hint ? m.material_hint : 'regolith',
+  };
+}
+
 /**
- * Convert `stage.v3.getTerrainPatch()` output (`{ origin, half_extent_m, grid, heights,
- * voxel_boxes }`, heights row-major with rows along +Z and columns along +X, as in
- * shared/export/terrain.js) into the worker's `bubble_open.terrain` config. The worker's
- * heightfield rows run along +Y Z-up, which is -Z in ADF, so the rows are reversed.
- * Returns null when the patch is missing or malformed.
+ * Convert `stage.v3.getTerrainPatch()` output (shared/terrain/patch.js: `{ origin, half_extent_m,
+ * grid, step_m, heights, rocks, sdf_meshes, sdf_masked_columns, voxel_boxes }`, heights row-major
+ * with rows along +Z and columns along +X, as in shared/export/terrain.js) into the worker's
+ * `bubble_open.terrain` config. The worker's heightfield rows run along +Y Z-up, which is -Z in
+ * ADF, so the rows are reversed; rocks and meshes stay in ADF Y-up metres (the worker turns them
+ * with protocol.adf_vec_to_zup). Malformed rocks, meshes and columns are dropped, never thrown on.
+ * Returns null when the heights are missing or malformed.
  */
 export function terrainPatchToWorkerCfg(patch) {
   if (!patch || typeof patch !== 'object') return null;
@@ -105,23 +168,59 @@ export function terrainPatchToWorkerCfg(patch) {
     return null;
   }
   rows.reverse();
-  // The heights already include digs, but a 1 m lattice can step over a placed 0.5 m block, so
-  // the solid placed voxels go to the worker as box colliders: `{ pos, size }` in ADF Y-up
-  // metres (centre and full edge lengths, as getTerrainPatch and mjcf_builder.py use them).
-  // Chunk descriptors (`{ cx, cy, cz, min, max }`) say where edits are, not that a whole chunk
-  // is solid, so anything without a valid pos/size is dropped.
+  // Legacy solid boxes (`{ pos, size }`, ADF Y-up centre and full edge lengths, as mjcf_builder.py
+  // reads them). Chunk descriptors (`{ cx, cy, cz, min, max }`) say where edits are, not that a
+  // whole chunk is solid, so anything without a valid pos/size is dropped.
   const voxels = (Array.isArray(patch.voxel_boxes) ? patch.voxel_boxes : []).filter((b) => b
     && Array.isArray(b.pos) && b.pos.length === 3 && b.pos.every(Number.isFinite)
     && Array.isArray(b.size) && b.size.length === 3 && b.size.every((v) => Number.isFinite(v) && v > 0))
     .map((b) => ({ pos: [Number(b.pos[0]), Number(b.pos[1]), Number(b.pos[2])], size: [Number(b.size[0]), Number(b.size[1]), Number(b.size[2])] }));
+  const step = Number(patch.step_m);
+  const rocks = (Array.isArray(patch.rocks) ? patch.rocks : []).map(workerRock).filter(Boolean).slice(0, MAX_WORKER_ROCKS);
+  // A masked column's heightfield is pushed under its meshes, so a column goes to the worker
+  // masked only with every one of its meshes whole: one bad mesh unmasks it and drops the rest
+  // of its meshes (the heightfield there is the surface's top, which is better than a hole).
+  const chunkM = Number(patch.chunk_world_m) > 0 ? Number(patch.chunk_world_m) : CHUNK_WORLD_M;
+  const columnOf = (m) => {
+    const parts = typeof m?.key === 'string' ? m.key.split(',').map(Number) : null;
+    if (parts?.length === 3 && parts.every(Number.isSafeInteger)) return `${parts[0]},${parts[2]}`;
+    return finite3(m?.origin) ? `${Math.floor(m.origin[0] / chunkM + 1e-9)},${Math.floor(m.origin[2] / chunkM + 1e-9)}` : null;
+  };
+  const meshes = new Map(), broken = new Set();
+  for (const m of Array.isArray(patch.sdf_meshes) ? patch.sdf_meshes : []) {
+    const col = columnOf(m);
+    if (col === null) continue;
+    const ok = workerSdfMesh(m);
+    if (!ok) { broken.add(col); continue; }
+    if (!meshes.has(col)) meshes.set(col, []);
+    meshes.get(col).push(ok);
+  }
+  const sdf_masked_columns = [], sdf_meshes = [], seen = new Set();
+  let totalFaces = 0;
+  for (const c of Array.isArray(patch.sdf_masked_columns) ? patch.sdf_masked_columns : []) {
+    if (!Array.isArray(c) || c.length !== 2 || !c.every(Number.isSafeInteger)) continue;
+    const col = `${c[0]},${c[1]}`;
+    if (seen.has(col) || broken.has(col) || !meshes.has(col)) continue;
+    const faces = meshes.get(col).reduce((n, m) => n + m.faces.length / 3, 0);
+    if (sdf_meshes.length + meshes.get(col).length > MAX_WORKER_SDF_MESHES || totalFaces + faces > MAX_WORKER_SDF_TOTAL_FACES) continue;
+    totalFaces += faces;
+    seen.add(col);
+    sdf_masked_columns.push([c[0], c[1]]);
+    sdf_meshes.push(...meshes.get(col));
+  }
   return {
     kind: 'site',
     size_m: 2 * half,
     grid: rows.length,
+    step_m: step > 0 ? step : (2 * half) / (rows.length - 1),
     heights: rows,
     // The worker reads `voxels`; `voxel_boxes` carries the same boxes under the patch's name.
     voxels,
     voxel_boxes: voxels,
+    rocks,
+    sdf_meshes,
+    sdf_masked_columns,
+    chunk_world_m: chunkM,
   };
 }
 
@@ -136,6 +235,7 @@ export function terrainPatchToWorkerCfg(patch) {
  * @param {number} [opts.idleTimeoutMs] - Idle bubble hibernation timeout (0 disables auto-timer)
  * @param {number} [opts.heartbeatTimeoutMs] - Worker heartbeat staleness threshold
  * @param {Function} [opts.now] - Clock function (ms)
+ * @param {number} [opts.programIdleGraceMs] - How long a bubble whose program steps all ended waits before hibernating
  */
 export function createPhysicsBridge({
   stage,
@@ -145,6 +245,7 @@ export function createPhysicsBridge({
   idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   heartbeatTimeoutMs = DEFAULT_HEARTBEAT_TIMEOUT_MS,
   now = () => Date.now(),
+  programIdleGraceMs = DEFAULT_PROGRAM_IDLE_GRACE_MS,
 } = {}) {
   const events = new EventEmitter();
   const token = env?.ADF_PHYSICS_TOKEN || '';
@@ -159,6 +260,8 @@ export function createPhysicsBridge({
   const machineModes = new Map();
   // machine_id -> latest replay envelope ring buffer
   const machineReplays = new Map();
+  // proving bubble_id -> proving entry (strictly apart from `bubbles`: never settled to the world)
+  const provingBubbles = new Map();
   // chain_id -> last validated checkpoint receipt (for H3 idempotency chaining)
   const lastCheckpoints = new Map();
   // site -> Set<Function(poseFrame)>
@@ -186,6 +289,13 @@ export function createPhysicsBridge({
   const generationOf = (machineId) => machineGenerations.get(machineId) ?? 0;
   const bumpGeneration = (machineId) => machineGenerations.set(machineId, generationOf(machineId) + 1);
   const detachedError = () => Object.assign(new Error('detached'), { status: 409, code: 'detached' });
+
+  // machine_id -> the `adf/1` program step its bubble is driving (world.v3.registerPhysicsDriver):
+  // { machineId, key, siteId, action, legs, leg, status: 'waking' | 'active' | 'pending', dispatches, dispatchedAt }
+  const programGoals = new Map();
+  // bubble_id -> timer that hibernates it once none of its machines runs a program step
+  const parkTimers = new Map();
+  let detachProgramDriver = null;
 
   let closed = false;
   let sweepTimer = null;
@@ -296,6 +406,7 @@ export function createPhysicsBridge({
         workerEntry.status = 'online';
         connectWorkerPoseSocket(workerEntry);
         events.emit('worker_online', workerEntry);
+        for (const goal of programGoals.values()) if (goal.status === 'pending') dispatchProgramGoal(goal);
         break;
       }
       case 'worker_heartbeat': {
@@ -592,6 +703,7 @@ export function createPhysicsBridge({
     }
     const tStartMs = resync ? now() : (existing?.last_t_ms ?? now());
 
+    const resolvedPace = paceRealtime !== undefined ? paceRealtime : existing?.pace_realtime;
     const openMsg = {
       type: 'bubble_open',
       bubble_id: bid,
@@ -603,7 +715,7 @@ export function createPhysicsBridge({
       t_start_ms: tStartMs,
       machines: machineSpecs,
       ...(!resync && existing?.snapshot ? { snapshot: existing.snapshot } : {}),
-      ...(paceRealtime !== undefined ? { pace_realtime: paceRealtime } : {}),
+      ...(resolvedPace !== undefined ? { pace_realtime: resolvedPace } : {}),
     };
 
     // Capture each machine's generation before awaiting the worker RPC: if a machine launches
@@ -668,8 +780,10 @@ export function createPhysicsBridge({
       terrain_patch_hash: reply.terrain_patch_hash || null,
       terrain: openMsg.terrain,
       seed: openMsg.seed,
+      pace_realtime: resolvedPace,
       status: 'active',
       resync: staleIds.size > 0,
+      recentering: false,
       machines: liveSpecs.map((m) => m.id),
       machine_specs: liveSpecs,
       machine_states: existing?.machine_states || new Map(),
@@ -724,6 +838,65 @@ export function createPhysicsBridge({
     return { ok: true, bubble_id: bubbleId, arch: entry.arch, status: entry.status };
   }
 
+  const RECENTER_MARGIN_M = 4.0;
+
+  function posNearPatchEdge(bubble, x, z) {
+    if (!bubble || bubble.terrain?.kind !== 'site' || typeof stage?.v3?.getTerrainPatch !== 'function') return false;
+    const halfM = Number(bubble.terrain?.size_m) * 0.5;
+    if (!(halfM > 4) || !Array.isArray(bubble.center) || bubble.center.length < 2) return false;
+    const [cx, cz] = bubble.center;
+    if (!Number.isFinite(cx) || !Number.isFinite(cz) || !Number.isFinite(x) || !Number.isFinite(z)) return false;
+    const margin = Math.min(RECENTER_MARGIN_M, halfM * 0.25);
+    return Math.max(Math.abs(x - cx), Math.abs(z - cz)) >= halfM - margin;
+  }
+
+  /**
+   * When an active machine approaches the edge of its site terrain heightfield patch, cleanly
+   * hibernate (settling the final checkpoint), rebuild the bubble on a fresh terrain patch
+   * centered on the machine's authoritative position, and resume any active program goals.
+   */
+  async function recenterBubble(bubbleId) {
+    const entry = bubbles.get(bubbleId);
+    if (closed || !entry || entry.status !== 'active' || entry.recentering) return null;
+    if (entry.terrain?.kind !== 'site' || typeof stage?.v3?.getTerrainPatch !== 'function') return null;
+    const prevCenter = Array.isArray(entry.center) ? [...entry.center] : [0, 0];
+    entry.recentering = true;
+    entry.resync = true;
+    try {
+      await hibernateBubble(bubbleId);
+      if (closed || bubbles.get(bubbleId) !== entry || entry.machines.length === 0) return null;
+      const shouldResume = entry.machines.some((mid) => programGoals.has(mid)
+        || (activeCtrlHandles.get(mid)?.size ?? 0) > 0
+        || machineModes.get(mid) === 'external_ws'
+        || machineModes.get(mid) === 'manual_drive');
+      if (!shouldResume) return null;
+      const reopened = await openBubble({
+        bubbleId,
+        site: entry.site,
+        arch: entry.arch,
+        paceRealtime: entry.pace_realtime,
+      });
+      events.emit('bubble_recentered', {
+        bubble_id: bubbleId,
+        site: reopened.site,
+        prev_center: prevCenter,
+        center: reopened.center,
+      });
+      for (const mid of reopened.machines) {
+        const goal = programGoals.get(mid);
+        if (goal) dispatchProgramGoal(goal);
+      }
+      return reopened;
+    } catch (err) {
+      events.emit('bubble_error', { bubble_id: bubbleId, error: `recenter_failed: ${String(err?.message ?? err)}` });
+      return null;
+    } finally {
+      entry.recentering = false;
+      const cur = bubbles.get(bubbleId);
+      if (cur) cur.recentering = false;
+    }
+  }
+
   /**
    * End every control session bound to `machineId`: the upstream worker socket is closed and
    * each client is told through its `onClose(reason, { code })`, so it reconnects wherever the
@@ -746,6 +919,7 @@ export function createPhysicsBridge({
 
   async function detachMachine(machineId) {
     bumpGeneration(machineId);
+    programGoals.delete(machineId);
     // Control sockets go first, even with no bubble bound: none may survive a launch.
     const handlesClosed = closeControlHandles(machineId, 'machine_detached');
     const bid = machineToBubble.get(machineId);
@@ -834,6 +1008,10 @@ export function createPhysicsBridge({
         return b;
       }
       if (b && b.status === 'hibernated') {
+        const st = b.machine_states?.get(machineId);
+        if (st?.root_pos && posNearPatchEdge(b, st.root_pos[0], st.root_pos[2])) {
+          b.resync = true;
+        }
         return openBubble({ bubbleId: b.bubble_id, site: b.site, arch: b.arch });
       }
     }
@@ -865,7 +1043,8 @@ export function createPhysicsBridge({
     for (const b of bubbles.values()) {
       if (b.status !== 'active') continue;
       const hasCtrlClient = b.machines.some((mid) => (activeCtrlHandles.get(mid)?.size ?? 0) > 0);
-      if (hasCtrlClient) {
+      // A machine driving a program step is busy however long since anyone touched it.
+      if (hasCtrlClient || b.machines.some((mid) => programGoals.has(mid))) {
         b.last_activity_ms = t;
         continue;
       }
@@ -897,6 +1076,9 @@ export function createPhysicsBridge({
    * unknown bubble, or naming machines that are not members of the bubble are rejected.
    */
   function handleCheckpoint(msg, { worker = null, bubble: explicitBubble = null } = {}) {
+    // ACCOUNTING GUARDRAIL: a proving bubble's receipt never reaches the world (no econ_meter,
+    // world_voxels or world_things write); its edits go to its proving session alone.
+    if (isProvingId(msg?.bubble_id)) return routeProvingCheckpoint(msg, worker);
     const valid = validateCheckpointReceipt(msg);
     if (!valid.ok) {
       return refuseReceipt('invalid_receipt', valid.errors);
@@ -1199,6 +1381,21 @@ export function createPhysicsBridge({
       lastCheckpoints.delete(bubble.chain_id);
     }
     events.emit('checkpoint', { receipt: msg, settlements, thermalSamples, envelope: envelopeRecord });
+    // Only now, with the pose, energy and soil of this second written, may a program step end.
+    if (programGoals.size && !item.energyOnly) {
+      for (const m of msg.machines) reviewProgramGoal(m, msg);
+    }
+
+    // Recenter site terrain patch before any active machine can roll off the heightfield edge.
+    if (!item.energyOnly && bubble.status === 'active' && !bubble.recentering && bubbles.get(msg.bubble_id) === bubble) {
+      const stillDriving = bubble.machines.some((mid) => programGoals.has(mid)
+        || (activeCtrlHandles.get(mid)?.size ?? 0) > 0
+        || machineModes.get(mid) === 'external_ws'
+        || machineModes.get(mid) === 'manual_drive');
+      if (stillDriving && msg.machines.some((m) => Array.isArray(m.root_pos) && posNearPatchEdge(bubble, m.root_pos[0], m.root_pos[2]))) {
+        recenterBubble(bubble.bubble_id).catch(() => {});
+      }
+    }
 
     return { ok: true, settlements, thermalSamples, envelope: envelopeRecord };
   }
@@ -1247,6 +1444,177 @@ export function createPhysicsBridge({
       ws_control_path: `/ws/v3/control/${encodeURIComponent(machineId)}`,
       ws_pose_path: `/ws/v3/poses/${encodeURIComponent(bubble.site)}`,
     };
+  }
+
+  // ------------------------------------------------------------------
+  // adf/1 programs: the world's physical steps, driven in live bubbles
+  // ------------------------------------------------------------------
+
+  /** Take the world's `adf/1` physical steps (go_to, dig, dump, grade). Returns a detach function. */
+  function attachProgramDriver() {
+    if (detachProgramDriver) return detachProgramDriver;
+    if (typeof stage?.v3?.registerPhysicsDriver !== 'function') return null;
+    const off = stage.v3.registerPhysicsDriver(handleProgramNote);
+    detachProgramDriver = () => {
+      try { off?.(); } catch { /* the world may already be closed */ }
+      detachProgramDriver = null;
+    };
+    return detachProgramDriver;
+  }
+
+  function handleProgramNote(note) {
+    if (closed || !note || typeof note.machineId !== 'string') return;
+    const id = note.machineId;
+    if (note.type === 'start') {
+      const known = programGoals.get(id);
+      if (known && known.key === note.key) {
+        // The world asks again when its hold runs out: wake a bubble that is gone or never came up.
+        const bubble = bubbles.get(machineToBubble.get(id));
+        if (known.status === 'pending' || (known.status === 'active' && bubble?.status !== 'active')) dispatchProgramGoal(known);
+        return;
+      }
+      const legs = Array.isArray(note.legs) && note.legs.length ? note.legs
+        : [{ pos: note.targetPos, dig: note.action === 'dig' || note.action === 'grade' }];
+      const goal = {
+        machineId: id, key: note.key, siteId: note.siteId, action: note.action, legs, leg: 0,
+        status: 'waking', dispatches: 0, dispatchedAt: null, since: now(),
+      };
+      programGoals.set(id, goal);
+      events.emit('program_step', { machine_id: id, key: note.key, action: note.action, phase: 'started', legs });
+      dispatchProgramGoal(goal);
+      return;
+    }
+    if (note.type === 'stop') {
+      const goal = programGoals.get(id);
+      if (goal && goal.key !== note.key) return;
+      if (goal) {
+        programGoals.delete(id);
+        events.emit('program_step', { machine_id: id, key: note.key, action: note.action, phase: 'dropped', reason: note.reason });
+      }
+      clearWorkerGoal(id);
+      parkSoon(id);
+    }
+  }
+
+  // A machine a player drives through a live controller keeps that mode: the step's goal is set
+  // under it, and the step ends when the machine gets there.
+  function programMode(machineId) {
+    const mode = machineModes.get(machineId);
+    const steered = (mode === 'external_ws' || mode === 'manual_drive') && (activeCtrlHandles.get(machineId)?.size ?? 0) > 0;
+    return steered ? mode : 'stock_firmware';
+  }
+
+  async function dispatchProgramGoal(goal) {
+    const id = goal.machineId, leg = goal.legs[goal.leg], token = ++goal.dispatches;
+    goal.status = 'waking';
+    try {
+      const reply = await setControlMode(id, programMode(id), {
+        ...(goal.siteId ? { site: goal.siteId } : {}),
+        waypoint: [leg.pos[0], leg.pos[1]],
+        dig: Boolean(leg.dig),
+      });
+      if (programGoals.get(id) !== goal || goal.dispatches !== token) return;
+      goal.status = 'active';
+      goal.dispatchedAt = now();
+      const timer = parkTimers.get(reply.bubble_id);
+      if (timer) {
+        clearTimeout(timer);
+        parkTimers.delete(reply.bubble_id);
+      }
+    } catch (err) {
+      // No worker, or the wake was refused: the machine waits where it is. The world asks
+      // again when its hold runs out, and a worker coming online picks it up at once.
+      if (programGoals.get(id) === goal && goal.dispatches === token) goal.status = 'pending';
+      events.emit('program_error', { machine_id: id, key: goal.key, error: String(err?.message ?? err) });
+    }
+  }
+
+  function clearWorkerGoal(machineId) {
+    const bubble = bubbles.get(machineToBubble.get(machineId));
+    if (!bubble || bubble.status !== 'active') return;
+    const worker = workers.get(bubble.worker_id);
+    if (!worker) return;
+    sendRpc(worker, {
+      type: 'machine_control_mode',
+      bubble_id: bubble.bubble_id,
+      machine_id: machineId,
+      mode: machineModes.get(machineId) ?? 'stock_firmware',
+      waypoint: null,
+      dig: false,
+    }).catch(() => {});
+  }
+
+  /** Hibernate the machine's bubble once none of its machines runs a program step or a live controller. */
+  function parkSoon(machineId) {
+    const bid = machineToBubble.get(machineId);
+    if (!bid || closed) return;
+    const prior = parkTimers.get(bid);
+    if (prior) clearTimeout(prior);
+    const timer = setTimeout(() => {
+      if (parkTimers.get(bid) === timer) parkTimers.delete(bid);
+      parkIfIdle(bid);
+    }, Math.max(0, programIdleGraceMs));
+    timer.unref?.();
+    parkTimers.set(bid, timer);
+  }
+
+  function parkIfIdle(bubbleId) {
+    const b = bubbles.get(bubbleId);
+    if (closed || !b || b.status !== 'active') return;
+    const busy = b.machines.some((mid) => programGoals.has(mid)
+      || (activeCtrlHandles.get(mid)?.size ?? 0) > 0
+      || machineModes.get(mid) === 'external_ws' || machineModes.get(mid) === 'manual_drive');
+    if (busy) return;
+    hibernateBubble(bubbleId).catch(() => {});
+  }
+
+  /** The failure a receipt reports for a machine, or null. */
+  function failureOf(m) {
+    if (Object.hasOwn(m, 'failure_reason')) return PHYSICAL_FAILURES.has(m.failure_reason) ? m.failure_reason : null;
+    // A worker that predates failure_reason only has its status to go by.
+    if (m.status === 'tipped' || m.status === 'browned_out') return m.status;
+    return m.status === 'stuck' ? 'stalled' : null;
+  }
+
+  /** After a receipt settled: end the machine's program step if the bubble says it is done or cannot be. */
+  function reviewProgramGoal(m, msg) {
+    const goal = programGoals.get(m.id);
+    if (!goal || goal.status !== 'active') return;
+    const leg = goal.legs[goal.leg];
+    if (Array.isArray(m.waypoint)) {
+      if (m.waypoint.length < 2 || Math.hypot(m.waypoint[0] - leg.pos[0], m.waypoint[1] - leg.pos[1]) > GOAL_MATCH_M) return;
+    } else if (!(msg.t_start_ms >= goal.dispatchedAt)) return;
+    const failure = failureOf(m);
+    if (failure) {
+      endProgramGoal(goal, 'failed', () => stage.v3.failPhysicsStep(goal.machineId, failure,
+        m.failure_detail && typeof m.failure_detail === 'object' ? m.failure_detail : {}, { key: goal.key }), failure);
+      return;
+    }
+    if (m.goal_reached !== true) return;
+    if (goal.leg < goal.legs.length - 1) {
+      goal.leg += 1;
+      events.emit('program_step', { machine_id: goal.machineId, key: goal.key, action: goal.action, phase: 'leg', leg: goal.leg });
+      dispatchProgramGoal(goal);
+      return;
+    }
+    endProgramGoal(goal, 'completed', () => stage.v3.completePhysicsStep(goal.machineId, { key: goal.key }));
+  }
+
+  function endProgramGoal(goal, phase, write, reason) {
+    if (typeof stage?.v3?.completePhysicsStep !== 'function') return;
+    try {
+      write();
+    } catch (err) {
+      // Busy (503): the worker still reports the same next second, so it is tried again then.
+      if (err?.status === 503) return;
+      events.emit('program_error', { machine_id: goal.machineId, key: goal.key, error: String(err?.message ?? err) });
+      if (err?.status !== 409) return;
+      // The world has moved the machine on (stale_step, no_physics_step): this goal is over.
+    }
+    if (programGoals.get(goal.machineId) === goal) programGoals.delete(goal.machineId);
+    events.emit('program_step', { machine_id: goal.machineId, key: goal.key, action: goal.action, phase, ...(reason && { reason }) });
+    clearWorkerGoal(goal.machineId);
+    parkSoon(goal.machineId);
   }
 
   function addCtrlHandle(machineId, handle) {
@@ -1441,8 +1809,17 @@ export function createPhysicsBridge({
   function subscribeSitePoses(site, listener) {
     if (!poseSubscribers.has(site)) poseSubscribers.set(site, new Set());
     poseSubscribers.get(site).add(listener);
+    const pEntry = provingBubbles.get(site);
+    if (pEntry) {
+      const t = now();
+      pEntry.ever_connected = true;
+      pEntry.last_client_ms = t;
+      pEntry.last_activity_ms = t;
+    }
     return () => {
       poseSubscribers.get(site)?.delete(listener);
+      const cur = provingBubbles.get(site);
+      if (cur) cur.last_client_ms = now();
     };
   }
 
@@ -1452,6 +1829,228 @@ export function createPhysicsBridge({
     const worker = workers.get(bubble.worker_id);
     if (!worker) return { ok: false, reason: 'worker_offline' };
     return sendRpc(worker, { type: 'bubble_voxel_edit', bubble_id: bubbleId, edit });
+  }
+
+  // ------------------------------------------------------------------
+  // Proving-ground bubbles (interactive sessions; server/v3/proving.js)
+  // ------------------------------------------------------------------
+
+  /**
+   * Run one headless proving-ground course on an online worker (`proving_run`, answered by
+   * `proving_result`). Nothing here touches the world or a bubble.
+   */
+  async function runProving(payload, { timeoutMs = 30_000 } = {}) {
+    if (closed) throw new Error('bridge_closed');
+    const worker = selectWorker();
+    if (!worker) throw new Error('no_online_physics_worker');
+    const reply = await sendRpc(worker, { ...payload, type: 'proving_run' }, timeoutMs);
+    if (reply?.type !== 'proving_result') throw new Error(String(reply?.error || 'bad_proving_reply'));
+    return { ...reply, worker_id: worker.worker_id, arch: worker.arch };
+  }
+
+  /**
+   * Hand a proving bubble's receipt to its session (`onCheckpoint`) and nothing else. A receipt
+   * for a closed or unknown proving bubble, or from a worker other than its own, is dropped.
+   */
+  function routeProvingCheckpoint(msg, worker = null) {
+    const entry = provingBubbles.get(msg.bubble_id);
+    if (!entry || entry.status !== 'active') return refuseReceipt('proving_bubble_closed', [`no proving bubble ${msg.bubble_id}`]);
+    if (worker && worker.worker_id !== entry.worker_id) return refuseReceipt('stale_worker', [`proving bubble ${msg.bubble_id} runs on ${entry.worker_id}`]);
+    const edits = Array.isArray(msg.voxel_edits) ? msg.voxel_edits.filter((ed) => ed && (ed.op === 'dig' || ed.op === 'place') && ed.spec && typeof ed.spec === 'object') : [];
+    const machines = Array.isArray(msg.machines) ? msg.machines.filter((m) => m?.id === entry.machine_id) : [];
+    for (const m of machines) entry.state = m;
+    try {
+      entry.onCheckpoint?.({ bubble_id: entry.bubble_id, t_start_ms: msg.t_start_ms, t_end_ms: msg.t_end_ms, machines, voxel_edits: edits });
+    } catch (err) {
+      events.emit('proving_error', { bubble_id: entry.bubble_id, error: String(err?.message ?? err) });
+    }
+    return { ok: true, proving: true, voxel_edits: edits.length };
+  }
+
+  /**
+   * Open an interactive proving bubble: one machine (`design`), id = pose site = bubble id, in
+   * manual_drive, paced in real time on the given proving terrain. `onCheckpoint(receipt)` gets
+   * its 1 Hz receipts (voxel edits included); nothing of it is ever settled to the world.
+   */
+  async function openProvingBubble({ bubbleId, design, links_physics, terrain, center = [0, 0], pos = null, heading = 0,
+    seed = 0, battery_mJ, onCheckpoint = null, paceRealtime = true, arch = null } = {}) {
+    if (closed) throw new Error('bridge_closed');
+    if (!isProvingId(bubbleId)) throw new Error('bad_proving_bubble_id');
+    if (provingBubbles.has(bubbleId)) throw new Error('proving_bubble_exists');
+    if (!design || design.format !== 'adf/1') throw new Error('proving_needs_adf1');
+    const worker = selectWorker({ pinnedArch: arch });
+    if (!worker) throw new Error('no_online_physics_worker');
+    const tOpen = now();
+    const entry = {
+      bubble_id: bubbleId, site: bubbleId, machine_id: bubbleId, worker_id: worker.worker_id, arch: worker.arch,
+      status: 'opening', onCheckpoint, state: null, opened_at_ms: tOpen, last_activity_ms: tOpen,
+      ever_connected: false, last_client_ms: tOpen, model_hash: null,
+      ctrlBusy: false, ctrlNext: null,
+    };
+    provingBubbles.set(bubbleId, entry);
+    const machine = {
+      id: bubbleId, pos: Array.isArray(pos) ? pos : [center[0], center[1]], heading, design,
+      ...(links_physics !== undefined && { links_physics }),
+      battery_mJ: Number.isFinite(battery_mJ) ? battery_mJ : 500 * 3_600_000,
+      control_mode: 'manual_drive',
+    };
+    let reply;
+    try {
+      reply = await sendRpc(worker, {
+        type: 'bubble_open', bubble_id: bubbleId, site: bubbleId, arch: worker.arch, center, terrain: terrain || {},
+        seed, t_start_ms: now(), machines: [machine], pace_realtime: paceRealtime,
+      }, PROVING_OPEN_TIMEOUT_MS);
+    } catch (err) {
+      if (provingBubbles.get(bubbleId) === entry) provingBubbles.delete(bubbleId);
+      throw err;
+    }
+    worker.active_bubbles += 1;
+    if (provingBubbles.get(bubbleId) !== entry || closed) {
+      // Closed while bubble_open was in flight: shut the worker's bubble straight away.
+      worker.active_bubbles = Math.max(0, worker.active_bubbles - 1);
+      await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bubbleId }).catch(() => {});
+      throw new Error('proving_bubble_closed');
+    }
+    entry.status = 'active';
+    entry.model_hash = reply?.model_hash ?? null;
+    entry.terrain_patch_hash = reply?.terrain_patch_hash ?? null;
+    events.emit('proving_opened', { bubble_id: bubbleId, worker_id: worker.worker_id });
+    return provingInfo(entry);
+  }
+
+  function provingClientCount(bubbleId) {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry) return 0;
+    return (poseSubscribers.get(entry.site)?.size ?? 0) + (activeCtrlHandles.get(entry.machine_id)?.size ?? 0);
+  }
+
+  function provingInfo(entry) {
+    return {
+      bubble_id: entry.bubble_id, site: entry.site, machine_id: entry.machine_id, worker_id: entry.worker_id, arch: entry.arch,
+      status: entry.status, model_hash: entry.model_hash, opened_at_ms: entry.opened_at_ms, last_activity_ms: entry.last_activity_ms,
+      clients: provingClientCount(entry.bubble_id), ever_connected: Boolean(entry.ever_connected), last_client_ms: entry.last_client_ms,
+    };
+  }
+
+  /** End a proving bubble: its control and pose clients are told, its worker bubble is dropped unsettled. */
+  async function closeProvingBubble(bubbleId, reason = 'proving_closed') {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry) return { ok: false, reason: 'not_found' };
+    provingBubbles.delete(bubbleId);
+    const wasActive = entry.status === 'active';
+    entry.status = 'closed';
+    closeControlHandles(entry.machine_id, reason);
+    const subs = poseSubscribers.get(entry.site);
+    if (subs) {
+      for (const fn of [...subs]) {
+        try { fn({ type: 'proving_closed', bubble_id: bubbleId, reason }); } catch { /* listener error isolated */ }
+      }
+    }
+    const worker = workers.get(entry.worker_id);
+    if (worker && wasActive) {
+      worker.active_bubbles = Math.max(0, worker.active_bubbles - 1);
+      // The reply carries a final receipt: it is dropped, as every proving receipt is for the world.
+      await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bubbleId }).catch(() => {});
+    }
+    events.emit('proving_closed', { bubble_id: bubbleId, reason });
+    return { ok: true, bubble_id: bubbleId };
+  }
+
+  /** Push a server-side SDF edit (`{ op, spec }`) into a proving bubble's physics. */
+  async function applyProvingVoxelEdit(bubbleId, edit) {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry || entry.status !== 'active') return { ok: false, reason: 'proving_bubble_closed' };
+    const worker = workers.get(entry.worker_id);
+    if (!worker) return { ok: false, reason: 'worker_offline' };
+    entry.last_activity_ms = now();
+    return sendRpc(worker, { type: 'bubble_voxel_edit', bubble_id: bubbleId, edit });
+  }
+
+  /** Send an event (`proving_sdf_edit`, ...) to every pose client of a proving bubble. */
+  function broadcastProvingEvent(bubbleId, event) {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry) return 0;
+    const subs = poseSubscribers.get(entry.site);
+    if (!subs) return 0;
+    const frame = { ...event, bubble_id: bubbleId, site: entry.site };
+    let sent = 0;
+    for (const fn of [...subs]) {
+      try { fn(frame); sent += 1; } catch { /* listener error isolated */ }
+    }
+    return sent;
+  }
+
+  /**
+   * Drive a proving bubble's machine with sanitized control JSON (`{ manual }` or `{ waypoint, dig? }`,
+   * orch2-physics.js sanitizeControlJson). Commands are coalesced: while one is with the worker
+   * only the newest waiting one is kept.
+   */
+  function sendProvingControl(bubbleId, safe) {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry || entry.status !== 'active') return false;
+    entry.last_activity_ms = now();
+    entry.ctrlNext = safe;
+    if (entry.ctrlBusy) return true;
+    const worker = workers.get(entry.worker_id);
+    if (!worker) return false;
+    entry.ctrlBusy = true;
+    (async () => {
+      try {
+        while (entry.ctrlNext && entry.status === 'active') {
+          const cmd = entry.ctrlNext;
+          entry.ctrlNext = null;
+          const msg = { type: 'machine_control_mode', machine_id: entry.machine_id, bubble_id: bubbleId };
+          if (cmd.manual) Object.assign(msg, { mode: 'manual_drive', manual: cmd.manual });
+          else if (cmd.waypoint) Object.assign(msg, { mode: 'stock_firmware', waypoint: cmd.waypoint, ...(cmd.dig !== undefined && { dig: cmd.dig }) });
+          else continue;
+          await sendRpc(worker, msg, PROVING_CTRL_TIMEOUT_MS).catch((err) => {
+            events.emit('proving_error', { bubble_id: bubbleId, error: String(err?.message ?? err) });
+          });
+        }
+      } finally {
+        entry.ctrlBusy = false;
+      }
+    })();
+    return true;
+  }
+
+  /**
+   * A control session for a proving bubble's machine, shaped as attachControlClient's handle:
+   * JSON commands only (the 88 B binary frames are for Mars machines' external ML clients).
+   * Closed with the bubble (closeProvingBubble) through `onClose`.
+   */
+  function attachProvingControl(bubbleId, { onClose = null } = {}) {
+    const entry = provingBubbles.get(bubbleId);
+    if (!entry || entry.status !== 'active') throw new Error('proving_bubble_closed');
+    const tAttach = now();
+    entry.ever_connected = true;
+    entry.last_client_ms = tAttach;
+    entry.last_activity_ms = tAttach;
+    let finished = false;
+    const handle = {
+      bubble_id: bubbleId, arch: entry.arch, closed: false, proving: true,
+      sendControlFrame() { throw new Error('proving_json_only'); },
+      sendJson(obj) { if (!finished) sendProvingControl(bubbleId, obj); },
+      close() {
+        if (finished) return;
+        finished = true;
+        handle.closed = true;
+        dropCtrlHandle(entry.machine_id, handle);
+        entry.last_client_ms = now();
+      },
+      terminate(reason = 'proving_closed') {
+        if (finished) return;
+        finished = true;
+        handle.closed = true;
+        dropCtrlHandle(entry.machine_id, handle);
+        entry.last_client_ms = now();
+        if (typeof onClose === 'function') {
+          try { onClose(reason, { code: 4409 }); } catch { /* caller error isolated */ }
+        }
+      },
+    };
+    addCtrlHandle(entry.machine_id, handle);
+    return handle;
   }
 
   function getLatestReplay(machineId) {
@@ -1492,11 +2091,15 @@ export function createPhysicsBridge({
         worker_id: b.worker_id,
         model_hash: b.model_hash,
         status: b.status,
-        machines: b.machines.map((mid) => ({
-          id: mid,
-          control_mode: machineModes.get(mid) ?? 'stock_firmware',
-          state: b.machine_states.get(mid) ?? null,
-        })),
+        machines: b.machines.map((mid) => {
+          const goal = programGoals.get(mid);
+          return {
+            id: mid,
+            control_mode: machineModes.get(mid) ?? 'stock_firmware',
+            state: b.machine_states.get(mid) ?? null,
+            ...(goal && { program_step: { key: goal.key, action: goal.action, leg: goal.leg, legs: goal.legs, status: goal.status } }),
+          };
+        }),
         last_activity_ms: b.last_activity_ms,
       });
     }
@@ -1510,6 +2113,16 @@ export function createPhysicsBridge({
   async function close() {
     if (closed) return;
     closed = true;
+    // Proving bubbles first, while their workers can still be told.
+    await Promise.all([...provingBubbles.keys()].map((bid) => Promise.race([
+      closeProvingBubble(bid, 'server_closing').catch(() => {}),
+      new Promise((resolve) => { const t = setTimeout(resolve, 3000); t.unref?.(); }),
+    ])));
+    provingBubbles.clear();
+    detachProgramDriver?.();
+    for (const timer of parkTimers.values()) clearTimeout(timer);
+    parkTimers.clear();
+    programGoals.clear();
     if (sweepTimer) {
       clearInterval(sweepTimer);
       sweepTimer = null;
@@ -1579,7 +2192,26 @@ export function createPhysicsBridge({
     pushVoxelEdit,
     getLatestReplay,
     getControlMode: (machineId) => machineModes.get(machineId) ?? 'stock_firmware',
+    attachProgramDriver,
+    handleProgramNote,
+    programStep: (machineId) => {
+      const goal = programGoals.get(machineId);
+      return goal ? { key: goal.key, action: goal.action, leg: goal.leg, legs: goal.legs, status: goal.status } : null;
+    },
     getBubbleForMachine: (machineId) => bubbles.get(machineToBubble.get(machineId)) ?? null,
+    runProving,
+    provingBubbles,
+    openProvingBubble,
+    closeProvingBubble,
+    applyProvingVoxelEdit,
+    broadcastProvingEvent,
+    sendProvingControl,
+    attachProvingControl,
+    provingClientCount,
+    getProvingBubble: (bubbleId) => {
+      const entry = provingBubbles.get(bubbleId);
+      return entry ? provingInfo(entry) : null;
+    },
     status,
     close,
   };

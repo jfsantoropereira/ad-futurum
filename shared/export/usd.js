@@ -13,6 +13,8 @@ import {
   adfVecToZUp,
   adfQuatToZUp,
   jointToSI,
+  normalizeWheelFriction,
+  tireSolref,
 } from '../v3/contract.js';
 import { jacobiEigen3x3, mat3ToQuatWxyz, rotateInertia3x3 } from '../cad/inertia.js';
 import { computeForwardKinematics, mat3Vec } from '../cad/kinematics.js';
@@ -183,6 +185,11 @@ export function exportAdf1ToUsda(resolved, stats, options = {}) {
     lines.push('    }', '');
   }
 
+  const wheelByLink = new Map();
+  for (const c of resolved.components ?? []) {
+    if (c && c.type === 'wheel_drive' && typeof c.link === 'string' && !wheelByLink.has(c.link)) wheelByLink.set(c.link, c);
+  }
+
   // Link rigid bodies (siblings under articulation root — never nested rigid bodies!)
   for (const link of resolved.links) {
     const linkPrim = usdIdent(link.id, 'Link');
@@ -207,6 +214,18 @@ export function exportAdf1ToUsda(resolved, stats, options = {}) {
       `        float3 physics:diagonalInertia = ${fmtTuple(diaginertia)}`,
       `        quatf physics:principalAxes = ${fmtTuple(pQuat)}`,
     );
+    const wheel = wheelByLink.get(link.id);
+    if (wheel) {
+      // Tyre contact: [sliding, torsional, rolling] and SI contact stiffness/damping.
+      lines.push(`        custom float3 adf:friction = ${fmtTuple(normalizeWheelFriction(wheel.friction))}`);
+      const sr = tireSolref(wheel.tire_stiffness, wheel.tire_damping, { clamp: false });
+      if (sr) {
+        lines.push(
+          `        custom float adf:tireStiffness = ${fmt(-sr[0])}`,
+          `        custom float adf:tireDamping = ${fmt(-sr[1])}`,
+        );
+      }
+    }
 
     // Visual meshes
     const meshes = linkMeshes[link.id] ?? [];
@@ -407,6 +426,12 @@ export function exportAdf1ToUsda(resolved, stats, options = {}) {
         );
       }
 
+      // Passive suspension: SI stiffness, springref in deg (rotary) or m, damping and armature.
+      if (joint.joint_stiffness !== undefined) lines.push(`            custom float adf:jointStiffness = ${fmt(jsi.joint_stiffness)}`);
+      if (joint.springref !== undefined) lines.push(`            custom float adf:springref = ${fmt(joint.springref)}`);
+      if (joint.joint_damping !== undefined) lines.push(`            custom float adf:jointDamping = ${fmt(jsi.joint_damping)}`);
+      if (joint.armature !== undefined) lines.push(`            custom float adf:armature = ${fmt(jsi.armature)}`);
+
       if (hasDrive) {
         const d = jsi.usd_drive;
         lines.push(
@@ -419,6 +444,40 @@ export function exportAdf1ToUsda(resolved, stats, options = {}) {
 
       lines.push('        }');
     }
+    lines.push('    }');
+  }
+
+  // Equality constraints (loop closures, joint couplings). UsdPhysics has no equality schema,
+  // so each is a Scope with typed adf: attributes; anchors and poses are Z-up like the rest.
+  const equalities = Array.isArray(resolved.equality) ? resolved.equality : [];
+  if (equalities.length > 0) {
+    lines.push('', '    def Scope "Equalities"', '    {');
+    lines.push(`        custom token[] adf:equalities = [${equalities.map((eq) => `"${eq.type}"`).join(', ')}]`);
+    equalities.forEach((eq, i) => {
+      lines.push(`        def Scope "Eq_${i}"`, '        {', `            custom token adf:type = "${eq.type}"`);
+      if (eq.type === 'joint') {
+        lines.push(
+          `            custom rel adf:joint1 = </${rootName}/Joints/${usdIdent(eq.joint1, 'Joint')}>`,
+          `            custom rel adf:joint2 = </${rootName}/Joints/${usdIdent(eq.joint2, 'Joint')}>`,
+          `            custom float[] adf:polycoef = [${eq.polycoef.map((v) => fmt(v)).join(', ')}]`,
+        );
+      } else {
+        lines.push(
+          `            custom rel adf:body1 = </${rootName}/${usdIdent(eq.body1, 'Link')}>`,
+          `            custom rel adf:body2 = </${rootName}/${usdIdent(eq.body2, 'Link')}>`,
+        );
+        if (eq.type === 'connect') lines.push(`            custom point3f adf:anchor = ${fmtTuple(adfVecToZUp(eq.anchor))}`);
+        if (eq.type === 'weld' && Array.isArray(eq.relpose)) {
+          lines.push(
+            `            custom point3f adf:relposePos = ${fmtTuple(adfVecToZUp(eq.relpose.slice(0, 3)))}`,
+            `            custom quatf adf:relposeRot = ${fmtTuple(adfQuatToZUp(eq.relpose.slice(3, 7)))}`,
+          );
+        }
+      }
+      if (Array.isArray(eq.solref)) lines.push(`            custom float[] adf:solref = [${eq.solref.map((v) => fmt(v)).join(', ')}]`);
+      if (Array.isArray(eq.solimp)) lines.push(`            custom float[] adf:solimp = [${eq.solimp.map((v) => fmt(v)).join(', ')}]`);
+      lines.push('        }');
+    });
     lines.push('    }');
   }
 

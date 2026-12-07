@@ -19,7 +19,9 @@ const now = () => new Date().toISOString();
  * lands. Pure, so a draft can be judged the same way without storing it (game.js).
  */
 export function summaryOf(design, stats) {
-  const summary = { name: design.name, kind: design.kind || 'machine', mass_kg: null, cost_J: null, size: null };
+  // `format` decides whether a vehicle needs a proving-ground proof to ship (game.js). Summaries stored
+  // before it was kept lack it: readers fall back to the design's own bytes.
+  const summary = { name: design.name, kind: design.kind || 'machine', format: design.format || 'adf/0', mass_kg: null, cost_J: null, size: null };
   if (stats.ok) {
     const { name, kind, mass_kg, cost_J, parts_count, bbox } = stats;
     const stowed = stats.states?.stowed ?? stats;
@@ -103,6 +105,18 @@ export function openStore(dataDir, windowDays) {
     CREATE TABLE IF NOT EXISTS seed_designs (
       file TEXT PRIMARY KEY, design_id TEXT NOT NULL REFERENCES designs(id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS design_proofs (
+      content_hash TEXT NOT NULL,
+      course_version TEXT NOT NULL,
+      design_id TEXT NOT NULL,
+      passed INTEGER NOT NULL,
+      metrics_json TEXT NOT NULL,
+      replay_json TEXT NOT NULL,
+      proved_at TEXT NOT NULL,
+      wall_ms REAL NOT NULL,
+      PRIMARY KEY (content_hash, course_version)
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS design_proofs_by_id ON design_proofs(design_id, course_version, proved_at DESC);
   `);
   const statements = new Map();
   const sql = (query) => {
@@ -568,6 +582,38 @@ export function openStore(dataDir, windowDays) {
     },
     seededDesign(file) {
       return sql('SELECT d.id, d.json FROM seed_designs s JOIN designs d ON s.design_id = d.id WHERE s.file = ?').get(file);
+    },
+    /**
+     * Proving-ground runs (server/v3/proving.js), one row per design content and course version.
+     * Keyed by the full sha256 of the canonical JSON; `design_id` is its 12-hex prefix, the design id.
+     * Not tied to the designs table: a draft can be proved before it is saved.
+     */
+    saveDesignProof({ design_id, content_hash, course_version, passed, metrics, replay, proved_at = now(), wall_ms = 0 }) {
+      sql(`INSERT INTO design_proofs (content_hash, course_version, design_id, passed, metrics_json, replay_json, proved_at, wall_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (content_hash, course_version) DO UPDATE SET
+          design_id = excluded.design_id, passed = excluded.passed, metrics_json = excluded.metrics_json,
+          replay_json = excluded.replay_json, proved_at = excluded.proved_at, wall_ms = excluded.wall_ms`)
+        .run(content_hash, course_version, design_id, passed ? 1 : 0, JSON.stringify(metrics ?? {}),
+          JSON.stringify(replay ?? null), proved_at, Number.isFinite(wall_ms) ? wall_ms : 0);
+    },
+    /** The latest proof of a design (by 12-hex id or 64-hex content hash), on one course version or any; or null. */
+    getDesignProof(designIdOrHash, courseVersion = null) {
+      const row = courseVersion === null
+        ? sql(`SELECT * FROM design_proofs WHERE design_id = ? OR content_hash = ? ORDER BY proved_at DESC LIMIT 1`)
+          .get(designIdOrHash, designIdOrHash)
+        : sql(`SELECT * FROM design_proofs WHERE (design_id = ? OR content_hash = ?) AND course_version = ?
+          ORDER BY proved_at DESC LIMIT 1`).get(designIdOrHash, designIdOrHash, courseVersion);
+      if (!row) return null;
+      const { metrics_json, replay_json, ...rest } = row;
+      return { ...rest, passed: Boolean(row.passed), metrics: JSON.parse(metrics_json), replay: JSON.parse(replay_json) };
+    },
+    hasPassingDesignProof(designIdOrHash, courseVersion) {
+      return Boolean(sql(`SELECT 1 FROM design_proofs WHERE (design_id = ? OR content_hash = ?) AND course_version = ?
+        AND passed = 1 LIMIT 1`).get(designIdOrHash, designIdOrHash, courseVersion));
+    },
+    listProvedDesignIds(courseVersion) {
+      return new Set(sql('SELECT DISTINCT design_id FROM design_proofs WHERE course_version = ? AND passed = 1')
+        .all(courseVersion).map(({ design_id }) => design_id));
     },
     pruneDesigns(id) {
       sql(`DELETE FROM design_owners WHERE active = 0 AND design_id IN (

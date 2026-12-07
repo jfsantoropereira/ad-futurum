@@ -35,6 +35,8 @@
 // under its corners.
 import * as THREE from 'three';
 import { stateAt } from '@shared/sim/index.js';
+import { isAdf1 } from '@shared/v3/contract.js';
+import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
 import { kitFor, soupGeometry } from './baseKits.js';
 import { shipKits } from './baseShip.js';
 import { reactorQueries } from './reactorReads.js';
@@ -44,6 +46,7 @@ const UP = new THREE.Vector3(0, 1, 0);
 const noRaycast = () => {};
 const QUALITY = { full: 1, phone: 0.75 };
 const NEAR_M = 420, NEAR_MOST = 24, FAR_M = 3200, FAR_MOST = 200;
+const ARTICULATED_M = 800, ARTICULATED_MOST = 32;
 const LOAD_M = 2200, READ_GAP_MS = 1500, BURST_GAP_MS = 150, REREAD_MS = 300000, CHECK_S = 0.25;
 const MAX_LEAN = { machine: Math.tan(22 * D2R), building: Math.tan(5 * D2R) };
 const SLICE_INITIAL_MS = 24, SLICE_IDLE_MS = 4;
@@ -136,11 +139,15 @@ function slicer(budgetMs) {
   };
 }
 
-export function createLanded({ site, terrain, base, time = () => null, light = () => null }) {
+export function createLanded({ site, terrain, base, time = () => null, light = () => null, v3 = () => null }) {
   const Q = QUALITY[terrain.quality] ?? 1;
   const things = new Map();          // id -> thing
-  const designs = new Map();         // design_id -> { state: 'loading'|'ready'|'none', kit, far, box, near, farMesh, cap, members: Set, hasSolar, machine, ship }
+  const designs = new Map();         // design_id -> { state: 'loading'|'ready'|'none', kit, far, box, near, farMesh, cap, members: Set, hasSolar, machine, ship, isAdf1, design }
   const plotRead = new Map();        // plot id -> { at, busy }
+  const articulatedGroup = new THREE.Group();
+  articulatedGroup.name = 'landed-adf1';
+  base?.group?.add(articulatedGroup);
+  let currentRig = light?.() ?? null;
   let plots = [], disposed = false, offset = null, reactorQueue = null, reactorBusy = false, nextRead = 0, checkIn = 0, version = 0, shadowAt = 0, frame = 0;
   let hiddenId = null;
   let landedState = 'loading', landedLoadedAt = 0; // 'loading' | 'done' | 'fallback'
@@ -155,6 +162,66 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
 
   const serverNow = () => time() ?? (offset === null ? Date.now() : Date.now() + offset);
   const mine = (row) => row && row.owner?.name !== 'FOUNDER' && row.site === site && row.deployed !== false;
+
+  function dressArticulated(art) {
+    if (!art?.obj) return;
+    const nextRig = currentRig ?? light?.() ?? null;
+    if ((art.lit?.rig ?? null) === nextRig) return;
+    if (art.lit) {
+      art.lit.ink?.dispose();
+      art.lit.undo(true);
+      art.lit = null;
+    }
+    if (!nextRig) return;
+    const undo = nextRig.adopt(art.obj.group, { cast: true });
+    const movers = Object.values(art.obj.links || {}).filter(Boolean);
+    const ink = nextRig.outlineObject(art.obj.group, { movers });
+    art.lit = { rig: nextRig, undo, ink };
+  }
+
+  function ensureArticulated(t, d) {
+    if (t.adf1) return t.adf1;
+    if (!d?.design || disposed) return null;
+    let obj;
+    try {
+      obj = buildDesignObject(d.design);
+    } catch {
+      return null;
+    }
+    obj.group.name = `adf1-${t.id}`;
+    obj.group.traverse((o) => { o.raycast = noRaycast; });
+    articulatedGroup.add(obj.group);
+    const art = { obj, lit: null, attached: false };
+    t.adf1 = art;
+    dressArticulated(art);
+    const m = v3();
+    if (m?.attachV3Machine) {
+      m.attachV3Machine(t.id, obj, obj.linkOrder);
+      art.attached = true;
+    }
+    (currentRig ?? light?.())?.invalidate(true);
+    return art;
+  }
+
+  function detachArticulated(t) {
+    const art = t?.adf1;
+    if (!art) return;
+    t.adf1 = null;
+    v3()?.detachV3Machine?.(t.id, art.obj);
+    if (art.lit) {
+      art.lit.ink?.dispose();
+      art.lit.undo(true);
+      art.lit = null;
+    }
+    art.obj.group.removeFromParent();
+    disposeDesignObject(art.obj.group);
+    (currentRig ?? light?.())?.invalidate(true);
+  }
+
+  function setLighting(nextRig) {
+    currentRig = nextRig ?? null;
+    for (const t of things.values()) if (t.adf1) dressArticulated(t.adf1);
+  }
 
   function checkSettled() {
     if (!initialSettled && landedState !== 'loading' && pendingFetch.size === 0 && inFlightBatches === 0 && buildQueue.length === 0 && !building) {
@@ -175,12 +242,19 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     if (!row?.id) return;
     if (!mine(row)) { if (things.has(row.id)) drop(row.id); return; }
     let t = things.get(row.id);
+    const isNew = !t;
     if (!t) {
-      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity };
+      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, turn: new THREE.Quaternion(), matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity, adf1: null };
       things.set(row.id, t);
       version++;
     }
-    if (t.design_id !== row.design_id) { designOf(t.design_id)?.members.delete(t); t.design_id = row.design_id; t.as = null; }
+    const designChanged = t.design_id !== row.design_id;
+    if (designChanged) {
+      detachArticulated(t);
+      designOf(t.design_id)?.members.delete(t);
+      t.design_id = row.design_id;
+      t.as = null;
+    }
     t.row = row; t.owner = row.owner; t.kind = row.kind; t.name = row.name;
     // (The state a /things read gives is now's; a row from the stream or a page has its own, and the old reading is dropped.)
     t.now = now?.pos ? now : null;
@@ -188,10 +262,15 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     tagPlot(t);
     const d = designOf(row.design_id);
     d.members.add(t);
+    if ((isNew || designChanged) && d.state === 'ready') {
+      lastCam.x = Infinity;
+      checkIn = 0;
+    }
   }
   function drop(id) {
     const t = things.get(id);
     if (!t) return;
+    detachArticulated(t);
     designs.get(t.design_id)?.members.delete(t);
     things.delete(id);
     version++;
@@ -232,7 +311,11 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         }
         const { d, design } = buildQueue.splice(bestIdx, 1)[0];
         try {
-          d.machine = design?.kind === 'vehicle';
+          const adf1 = isAdf1(design);
+          const hasMultiLinks = Array.isArray(design?.links) && design.links.length > 1;
+          d.isAdf1 = adf1 && (design?.kind === 'vehicle' || design?.kind === 'machine' || hasMultiLinks);
+          d.design = d.isAdf1 ? design : null;
+          d.machine = design?.kind === 'vehicle' || (d.isAdf1 && design?.kind === 'machine');
           // Only ground-mounted solar arrays (not tall beacons/towers with a small panel on top) get solar clearance and stanchions.
           const solarParts = (design?.parts ?? []).filter((p) => p.type === 'solar_panel');
           const solarArea = solarParts.reduce((s, p) => s + (Array.isArray(p.size) ? p.size[0] * p.size[1] : 0), 0);
@@ -248,8 +331,17 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
             const kit = await kitFor(design, pause, { lines: false, solarStanchions }, solarStanchions ? 'landed-solar' : 'landed');
             if (kit) { d.kit = kit.lit; d.far = kit.far?.count ? kit.far : kit.lit; d.box = kit.box; }
           }
+          if (d.isAdf1 && !d.box && !disposed) {
+            try {
+              const probe = buildDesignObject(design);
+              d.box = probe.box.isEmpty()
+                ? new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5))
+                : probe.box.clone();
+              disposeDesignObject(probe.group);
+            } catch { /* fall through */ }
+          }
           if (disposed) return;
-          d.state = d.kit ? 'ready' : 'none';
+          d.state = (d.kit || (d.isAdf1 && d.box)) ? 'ready' : 'none';
           for (const t of d.members) t.seated = null;
           lastCam.x = Infinity;
           checkIn = 0;
@@ -365,24 +457,29 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     if (!id) return null;
     let d = designs.get(id);
     if (d) return d;
-    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false };
+    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false, isAdf1: false, design: null };
     designs.set(id, d);
     pendingFetch.add(id);
     scheduleDesignBatch();
     return d;
   }
   function meshes(d) {
+    const needNear = !d.isAdf1 && Boolean(d.kit);
+    const needFar = Boolean(d.far);
+    if (!needNear && !needFar) return;
     const want = Math.max(4, d.members.size);
     if (d.cap >= want) return;
     for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
+    d.near = null;
+    d.farMesh = null;
     const make = (src, cast) => {
       const im = new THREE.InstancedMesh(soupGeometry(src), undefined, want);
       im.count = 0; im.matrixAutoUpdate = false; im.raycast = noRaycast; im.frustumCulled = false;
       im.release = base.adopt(im, 'object', cast);
       return im;
     };
-    d.near = make(d.kit, true);
-    d.farMesh = make(d.far, false);
+    if (needNear) d.near = make(d.kit, true);
+    if (needFar) d.farMesh = make(d.far, false);
     d.cap = want;
   }
 
@@ -393,24 +490,93 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     const h = cheap ? terrain.heightApprox : d.machine ? terrain.heightAt : read;
     const { y } = computeSeat(d, x, z, yaw, h, turn);
     t.y = y;
+    t.turn.copy(turn);
     t.matrix.compose(at.set(x, t.y, z), turn, one);
+  }
+  function planCoords(t, now) {
+    const row = t.row;
+    if (row.kind === 'machine' && row.plan?.length) {
+      try { const s = stateAt(row, now); return { x: s.pos[0], z: s.pos[1], yaw: s.heading * D2R }; }
+      catch {
+        if (!row.state?.pos) return null;
+        return { x: row.state.pos[0], z: row.state.pos[1], yaw: (row.state.heading ?? 0) * D2R };
+      }
+    }
+    const p = t.now?.pos ?? row.state?.pos;
+    if (!p) return null;
+    return { x: p[0], z: p[1], yaw: (t.now?.heading ?? row.state?.heading ?? 0) * D2R };
   }
   /** Where a thing is now: its plan's word for a machine, its standing for a placement. True when it moved. */
   function place(t, d, now, cheap) {
-    const row = t.row;
-    let x, z, yaw;
-    if (row.kind === 'machine' && row.plan?.length) {
-      try { const s = stateAt(row, now); x = s.pos[0]; z = s.pos[1]; yaw = s.heading * D2R; } catch { x = row.state.pos[0]; z = row.state.pos[1]; yaw = row.state.heading * D2R; }
-    } else {
-      const p = t.now?.pos ?? row.state?.pos;
-      if (!p) return false;
-      x = p[0]; z = p[1]; yaw = (t.now?.heading ?? row.state.heading ?? 0) * D2R;
-    }
+    const c = planCoords(t, now);
+    if (!c) return false;
+    const { x, z, yaw } = c;
     if (t.seated && Math.abs(t.x - x) < 0.01 && Math.abs(t.z - z) < 0.01 && Math.abs(t.yaw - yaw) < 1e-3 && (cheap || t.seated === 'fine')) return false;
     t.x = x; t.z = z; t.yaw = yaw;
     seat(t, d, x, z, yaw, cheap);
     t.seated = cheap ? 'cheap' : 'fine';
     return true;
+  }
+
+  function syncArticulated(t, d, now, nowMs, vp) {
+    const art = t.adf1;
+    if (!art) return false;
+    const grp = art.obj.group;
+    if (t.id === hiddenId) {
+      if (grp.visible) grp.visible = false;
+      return false;
+    }
+    if (!grp.visible) grp.visible = true;
+    if (!art.attached) {
+      const m = v3();
+      if (m?.attachV3Machine) {
+        m.attachV3Machine(t.id, art.obj, art.obj.linkOrder);
+        art.attached = true;
+      }
+    }
+    if (vp?.isLive?.(t.id, nowMs)) {
+      // Live MuJoCo poses drive every link in site world-space with grp at identity.
+      const rp = vp.getRootPos?.(t.id);
+      if (rp) { t.x = rp[0]; t.y = rp[1]; t.z = rp[2]; }
+      return false;
+    }
+    if (vp?.hasPose?.(t.id)) {
+      // Hibernated after live physics: preserve the final MuJoCo pose unless relocated > 0.75 m.
+      const rp = vp.getRootPos?.(t.id);
+      const coords = planCoords(t, now);
+      if (rp) {
+        const drift = coords ? Math.hypot(coords.x - rp[0], coords.z - rp[2]) : 0;
+        if (drift <= 0.75) {
+          t.x = rp[0]; t.y = rp[1]; t.z = rp[2];
+          return false;
+        }
+      }
+      vp.clearPose?.(t.id);
+      place(t, d, now, false);
+      if (Number.isFinite(t.x) && Number.isFinite(t.z)) {
+        grp.position.set(t.x, t.y, t.z);
+        grp.quaternion.copy(t.turn);
+        grp.scale.set(1, 1, 1);
+        return true;
+      }
+      return false;
+    }
+    // Parked / plan-driven mode: links stay in FK rest pose; group carries seated world transform.
+    const moved = place(t, d, now, false);
+    if (Number.isFinite(t.x) && Number.isFinite(t.z)) {
+      const needApply = moved
+        || Math.abs(grp.position.x - t.x) > 1e-4
+        || Math.abs(grp.position.y - t.y) > 1e-4
+        || Math.abs(grp.position.z - t.z) > 1e-4
+        || grp.quaternion.angleTo(t.turn) > 1e-4;
+      if (needApply) {
+        grp.position.set(t.x, t.y, t.z);
+        grp.quaternion.copy(t.turn);
+        grp.scale.set(1, 1, 1);
+        return true;
+      }
+    }
+    return false;
   }
 
   // ---- reads: fast single-request initial colony load, falling back to plot/reactor reads
@@ -564,26 +730,33 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     camHint.copy(cam);
     readNext(cam);
     const now = serverNow();
-    // Machines move by their plans: those drawn are put where they are every frame.
+    const nowMs = performance.now();
+    const vp = v3()?.v3Poses ?? null;
+    // Machines move by their plans (or live V3 MuJoCo poses): those drawn are put where they are every frame.
     let moved = false, farMoved = false;
     frame++;
     for (const d of designs.values()) {
-      if (d.state !== 'ready' || !d.near) continue;
-      let wrote = false;
+      if (d.state !== 'ready') continue;
+      let wroteNear = false, wroteFar = false;
       for (const t of d.members) {
+        if (t.adf1) {
+          if (syncArticulated(t, d, now, nowMs, vp)) moved = true;
+          continue;
+        }
         if (t.id === hiddenId || t.kind !== 'machine' || !t.as) continue;
-        if (place(t, d, now, t.as === 'far')) {
-          (t.as === 'near' ? d.near : d.farMesh).setMatrixAt(t.slot, t.matrix);
-          wrote = true;
-          if (t.as === 'near') moved = true; else farMoved = true;
+        if (t.as === 'near' && d.near) {
+          if (place(t, d, now, false)) { d.near.setMatrixAt(t.slot, t.matrix); wroteNear = true; moved = true; }
+        } else if (t.as === 'far' && d.farMesh) {
+          if (place(t, d, now, true)) { d.farMesh.setMatrixAt(t.slot, t.matrix); wroteFar = true; farMoved = true; }
         }
       }
-      if (wrote) { d.near.instanceMatrix.needsUpdate = true; d.farMesh.instanceMatrix.needsUpdate = true; }
+      if (wroteNear && d.near) d.near.instanceMatrix.needsUpdate = true;
+      if (wroteFar && d.farMesh) d.farMesh.instanceMatrix.needsUpdate = true;
     }
     // Shadows follow what moves, as machines.js has them: a few times a second for machines seen close, now and then for the rest.
-    if (moved && frame - shadowAt >= 4) { shadowAt = frame; light()?.invalidate(); }
-    else if (farMoved && frame - shadowAt >= 90) { shadowAt = frame; light()?.invalidate(true); }
-    // Which are near and which far: when the camera has moved, and a few times a second.
+    if (moved && frame - shadowAt >= 4) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(); }
+    else if (farMoved && frame - shadowAt >= 90) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(true); }
+    // Which are near/articulated and which far: when the camera has moved, and a few times a second.
     checkIn -= dt;
     if (checkIn > 0 && lastCam.distanceToSquared(cam) < 25) return;
     checkIn = CHECK_S;
@@ -595,17 +768,58 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       const list = [];
       for (const t of d.members) {
         if (t.id === hiddenId) {
+          if (t.adf1) t.adf1.obj.group.visible = false;
           if (t.as !== null) { t.as = null; changed = true; }
           continue;
         }
-        if (!t.seated || t.kind === 'machine') place(t, d, now, t.kind === 'machine' && t.as !== 'near');
-        t.dist = Math.hypot(t.x - cam.x, t.y - cam.y, t.z - cam.z);
+        const rp = d.isAdf1 ? vp?.getRootPos?.(t.id) : null;
+        if (rp && vp?.hasPose?.(t.id)) {
+          t.x = rp[0]; t.y = rp[1]; t.z = rp[2];
+        } else if (!t.seated || t.kind === 'machine') {
+          place(t, d, now, t.kind === 'machine' && t.as !== 'near' && t.as !== 'adf1');
+        }
+        t.dist = Number.isFinite(t.x) ? Math.hypot(t.x - cam.x, t.y - cam.y, t.z - cam.z) : Infinity;
         list.push(t);
+      }
+      if (d.isAdf1) {
+        list.sort((a, b) => {
+          const aLive = vp?.isLive?.(a.id, nowMs) ? 0 : 1;
+          const bLive = vp?.isLive?.(b.id, nowMs) ? 0 : 1;
+          if (aLive !== bLive) return aLive - bLive;
+          return a.dist - b.dist;
+        });
+        let aCount = 0, f = 0;
+        for (const t of list) {
+          const isV3Live = Boolean(vp?.isLive?.(t.id, nowMs));
+          const as = (isV3Live || (t.dist < ARTICULATED_M * Q && aCount < ARTICULATED_MOST))
+            ? 'adf1'
+            : (d.farMesh && t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null);
+          if ((as === null) !== (t.as === null)) changed = true;
+          t.as = as;
+          if (as === 'adf1') {
+            aCount++;
+            ensureArticulated(t, d);
+            syncArticulated(t, d, now, nowMs, vp);
+          } else {
+            if (t.adf1) detachArticulated(t);
+            if (as === 'far' && d.farMesh) {
+              if (!t.seated) place(t, d, now, true);
+              t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix);
+            }
+          }
+        }
+        if (d.near) { d.near.count = 0; d.near.visible = false; }
+        if (d.farMesh) {
+          d.farMesh.count = f;
+          d.farMesh.visible = f > 0;
+          d.farMesh.instanceMatrix.needsUpdate = true;
+        }
+        continue;
       }
       list.sort((a, b) => a.dist - b.dist);
       let n = 0, f = 0;
       for (const t of list) {
-        const as = t.dist < NEAR_M * Q && n < NEAR_MOST ? 'near' : t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null;
+        const as = d.near && t.dist < NEAR_M * Q && n < NEAR_MOST ? 'near' : d.farMesh && t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null;
         if ((as === null) !== (t.as === null)) changed = true;
         t.as = as;
         if (as === 'near') {
@@ -614,10 +828,17 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         }
         else if (as === 'far') { t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix); }
       }
-      if (d.near.count !== n) light()?.invalidate(true);
-      d.near.count = n; d.farMesh.count = f;
-      d.near.visible = n > 0; d.farMesh.visible = f > 0;
-      d.near.instanceMatrix.needsUpdate = true; d.farMesh.instanceMatrix.needsUpdate = true;
+      if (d.near) {
+        if (d.near.count !== n) (currentRig ?? light?.())?.invalidate(true);
+        d.near.count = n;
+        d.near.visible = n > 0;
+        d.near.instanceMatrix.needsUpdate = true;
+      }
+      if (d.farMesh) {
+        d.farMesh.count = f;
+        d.farMesh.visible = f > 0;
+        d.farMesh.instanceMatrix.needsUpdate = true;
+      }
     }
     if (changed) version++;
   }
@@ -626,12 +847,13 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   const v = new THREE.Vector3();
   function pick(clientX, clientY, el, camera) {
     const r = el.getBoundingClientRect();
+    const vp = v3()?.v3Poses ?? null;
     let best = null, bestD = Infinity;
     for (const t of things.values()) {
       if (!t.as || t.id === hiddenId) continue;
       const d = designs.get(t.design_id), box = d?.box;
       if (!box) continue;
-      const mid = (box.min.y + box.max.y) / 2 + t.y - box.min.y;
+      const mid = vp?.hasPose?.(t.id) ? t.y : (box.min.y + box.max.y) / 2 + t.y - box.min.y;
       v.set(t.x, mid, t.z).project(camera);
       if (v.z > 1) continue;
       const px = (v.x + 1) / 2 * r.width + r.left, py = (1 - v.y) / 2 * r.height + r.top;
@@ -671,12 +893,16 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   };
 
   return {
-    tee, feed, readPlot, update, pick,
+    tee, feed, readPlot, update, pick, setLighting,
     /** Hide a single thing ID from rendering (or pass null/undefined to clear). */
     setHidden(id) {
       const next = id || null;
       if (hiddenId === next) return;
+      const prev = hiddenId ? things.get(hiddenId) : null;
       hiddenId = next;
+      if (prev?.adf1) prev.adf1.obj.group.visible = true;
+      const cur = hiddenId ? things.get(hiddenId) : null;
+      if (cur?.adf1) cur.adf1.obj.group.visible = false;
       lastCam.x = Infinity;
       checkIn = 0;
     },
@@ -697,9 +923,10 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     get version() { return version; },
     /** For checks: how much is drawn. */
     stats() {
-      let near = 0, far = 0, calls = 0;
+      let near = 0, far = 0, articulated = 0, calls = 0;
       for (const d of designs.values()) { if (d.near?.visible) { calls++; near += d.near.count; } if (d.farMesh?.visible) { calls++; far += d.farMesh.count; } }
-      return { things: things.size, designs: designs.size, near, far, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
+      for (const t of things.values()) { if (t.adf1?.obj?.group?.visible) articulated++; }
+      return { things: things.size, designs: designs.size, near, far, articulated, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
     },
     dispose() {
       if (disposed) return;
@@ -707,6 +934,8 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       if (batchTimer !== null) { clearTimeout(batchTimer); batchTimer = null; }
       pendingFetch.clear();
       buildQueue.length = 0;
+      for (const t of things.values()) detachArticulated(t);
+      articulatedGroup.removeFromParent();
       for (const d of designs.values()) for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
       designs.clear(); things.clear();
     },

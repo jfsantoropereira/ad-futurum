@@ -7,7 +7,7 @@ import test from 'node:test';
 import { computeDesign } from '../../shared/design.js';
 import { ECON, PALLET, STARSHIP } from '../../shared/constants.js';
 import { makeGame } from '../game.js';
-import { fixture, root, sample } from './fixture.js';
+import { fixture, root, sample, sampleAdf1 } from './fixture.js';
 
 const box = (name, size = [1, 1, 1], material = 'aluminum') => ({
   format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material }],
@@ -122,9 +122,11 @@ test('manifest constraints, retained revisions, SSE and transactional errors', a
   const save = (design) => f.json('/api/designs', { method: 'POST', token, body: { design } });
   const set = (id, qty, status = 200) => f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: id, qty } }, status);
   const get = () => f.json('/api/manifest', { token });
-  const design = { ...sample, name: 'Manifest rover' };
+  const design = { ...sampleAdf1, name: 'Manifest rover' };
   const rover = await save(design);
   assert.equal(await frame(), `event: design\ndata: ${JSON.stringify({ id: rover.id, name: design.name })}`);
+  assert.equal((await set(rover.id, 1, 409)).error, 'unproved_vehicle');
+  f.proveDesign(rover.id);
   const manifest = await set(rover.id, 2);
   assert.equal(await frame(), 'event: manifest\ndata: {"ship":1,"version":1}');
   assert.equal(manifest.version, 1);
@@ -138,7 +140,7 @@ test('manifest constraints, retained revisions, SSE and transactional errors', a
   assert.equal(manifest.balance_after_J, undefined);
   assert.equal(manifest.placements.length, 2);
   assert.ok(manifest.placements.every(({ tilt }) => tilt === 'none'));
-  const replacement = await save({ ...design, parts: design.parts.slice(0, -1) });
+  const replacement = await save({ ...design, params: { ...(design.params ?? {}), wheel_r: 0.24 } });
   assert.notEqual(replacement.id, rover.id);
   assert.equal((await get()).items[0].design_id, rover.id);
   assert.equal((await f.json(`/api/designs/${rover.id}`, { token })).id, rover.id);

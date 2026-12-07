@@ -9,6 +9,8 @@ import {
   adfVecToZUp,
   adfQuatToZUp,
   jointToSI,
+  normalizeWheelFriction,
+  tireSolref,
 } from '../v3/contract.js';
 import { mat3ToQuatWxyz, quatWxyzToMat3, rotateInertia3x3 } from '../cad/inertia.js';
 import { composeTransform, invertTransform, mat3Vec } from '../cad/kinematics.js';
@@ -125,8 +127,31 @@ function emitGeomTag(col) {
   return null;
 }
 
+// XML comments may not contain "--"; slugs and formatted numbers never do, but be safe.
+function commentSafe(s) {
+  return String(s).replace(/-{2,}/g, '-');
+}
+
+function eqComment(eq, i) {
+  const parts = [`index="${i}"`, `type="${eq.type}"`];
+  for (const k of ['body1', 'body2', 'joint1', 'joint2']) {
+    if (eq[k] !== undefined) parts.push(`${k}="${escXml(eq[k])}"`);
+  }
+  if (eq.anchor) parts.push(`anchor_zup="${fmtVec(adfVecToZUp(eq.anchor))}"`);
+  if (eq.polycoef) parts.push(`polycoef="${fmtVec(eq.polycoef)}"`);
+  if (eq.relpose) {
+    parts.push(`relpose_zup="${fmtVec([...adfVecToZUp(eq.relpose.slice(0, 3)), ...adfQuatToZUp(eq.relpose.slice(3, 7))])}"`);
+  }
+  if (eq.solref) parts.push(`solref="${fmtVec(eq.solref)}"`);
+  if (eq.solimp) parts.push(`solimp="${fmtVec(eq.solimp)}"`);
+  return `  <!-- adf:equality ${commentSafe(parts.join(' '))} -->`;
+}
+
 /**
  * Emit a complete ROS2 / Isaac Sim URDF XML string for an evaluated `adf/1` design.
+ * URDF is a tree, so `equality` loop closures are kept as `adf:equality` comments; a linear
+ * joint coupling (`polycoef` [c0, c1, 0, 0, 0]) also becomes a standard `<mimic>` on joint1.
+ * Passive springs and tyre contact go into `<gazebo>` extension blocks, which URDF parsers skip.
  */
 export function exportAdf1ToUrdf(resolved, stats) {
   const physicsByLink = new Map();
@@ -200,6 +225,14 @@ export function exportAdf1ToUrdf(resolved, stats) {
     lines.push('  </link>');
   }
 
+  // First linear coupling per joint becomes its <mimic> (URDF allows one per joint).
+  const mimicByJoint = new Map();
+  for (const eq of resolved.equality ?? []) {
+    if (eq.type !== 'joint' || mimicByJoint.has(eq.joint1)) continue;
+    const c = eq.polycoef;
+    if (c[2] === 0 && c[3] === 0 && c[4] === 0) mimicByJoint.set(eq.joint1, eq);
+  }
+
   for (const joint of resolved.joints ?? []) {
     const jsi = jointToSI(joint);
     const tParentJ = {
@@ -226,8 +259,13 @@ export function exportAdf1ToUrdf(resolved, stats) {
       const axisInChildAdf = mat3Vec(tChildJ.rotMat, jsi.axis ?? [0, 0, 1]);
       const axisZ = adfVecToZUp(axisInChildAdf);
       lines.push(`    <axis xyz="${fmtVec(axisZ)}"/>`);
-      if (jsi.joint_damping > 0) {
-        lines.push(`    <dynamics damping="${fmt(jsi.joint_damping)}" friction="0"/>`);
+      if (jsi.joint_damping > 0 || joint.joint_damping !== undefined || joint.joint_stiffness !== undefined) {
+        const stiffAttr = joint.joint_stiffness !== undefined ? ` stiffness="${fmt(jsi.joint_stiffness)}"` : '';
+        lines.push(`    <dynamics damping="${fmt(jsi.joint_damping)}" friction="0"${stiffAttr}/>`);
+      }
+      const mimic = mimicByJoint.get(joint.id);
+      if (mimic) {
+        lines.push(`    <mimic joint="${escXml(mimic.joint2)}" multiplier="${fmt(mimic.polycoef[1])}" offset="${fmt(mimic.polycoef[0])}"/>`);
       }
       if (joint.type === 'revolute' || joint.type === 'prismatic') {
         const effort = jsi.actuator_si?.max_effort ?? 100;
@@ -245,6 +283,34 @@ export function exportAdf1ToUrdf(resolved, stats) {
 
     lines.push('  </joint>');
   }
+
+  // Gazebo extensions: passive joint springs and wheel tyre contact (SI kp/kd).
+  for (const joint of resolved.joints ?? []) {
+    if (joint.type === 'fixed') continue;
+    if (joint.joint_stiffness === undefined && joint.springref === undefined && joint.armature === undefined) continue;
+    const jsi = jointToSI(joint);
+    lines.push(`  <gazebo reference="${escXml(joint.id)}">`);
+    if (joint.joint_stiffness !== undefined) lines.push(`    <springStiffness>${fmt(jsi.joint_stiffness)}</springStiffness>`);
+    if (joint.springref !== undefined) lines.push(`    <springReference>${fmt(jsi.springref_si)}</springReference>`);
+    if (joint.armature !== undefined) lines.push(`    <!-- adf:armature ${fmt(jsi.armature)} -->`);
+    lines.push('  </gazebo>');
+  }
+  const wheelLinks = new Set();
+  for (const c of resolved.components ?? []) {
+    if (!c || c.type !== 'wheel_drive' || wheelLinks.has(c.link)) continue;
+    wheelLinks.add(c.link);
+    const [mu, torsional, rolling] = normalizeWheelFriction(c.friction);
+    lines.push(
+      `  <gazebo reference="${escXml(c.link)}">`,
+      `    <mu1>${fmt(mu)}</mu1>`,
+      `    <mu2>${fmt(mu)}</mu2>`,
+      `    <!-- adf:friction ${fmtVec([mu, torsional, rolling])} -->`,
+    );
+    const sr = tireSolref(c.tire_stiffness, c.tire_damping, { clamp: false });
+    if (sr) lines.push(`    <kp>${fmt(-sr[0])}</kp>`, `    <kd>${fmt(-sr[1])}</kd>`);
+    lines.push('  </gazebo>');
+  }
+  (resolved.equality ?? []).forEach((eq, i) => lines.push(eqComment(eq, i)));
 
   lines.push('</robot>', '');
   return lines.join('\n');

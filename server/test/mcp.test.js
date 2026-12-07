@@ -6,7 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { computeDesign } from '../../shared/design.js';
 import { MCP_BATCH } from '../input.js';
-import { fixture, sample } from './fixture.js';
+import { fixture, sample, sampleAdf1 } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -20,7 +20,7 @@ const initialize = rpc('initialize', { protocolVersion: '2025-11-25', capabiliti
 test('the SDK uses the MCP link alone to act as the player until the key is revoked', async (t) => {
   const f = await fixture(t, { env: {} });
   const { player, token } = await f.signup('SDK Link Pilot');
-  const design = await f.json('/api/designs', { method: 'POST', token, body: { design: sample } });
+  const design = await f.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } });
   const { key, mcp: { link } } = await f.json('/api/auth/keys', { method: 'POST', token, body: {} }, 201);
   const client = new Client({ name: 'link-test', version: '1' });
   t.after(() => client.close());
@@ -171,7 +171,7 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     'site_energy', 'machine_energy', 'machine_recharges', 'site_balances', 'site_leaderboard', 'balance_get', 'site_ledger', 'site_gifts',
     'site_books',
     // V3 read-only tools (mutating V3 tools stay gated behind open mode).
-    'design_evaluate_v3', 'design_export', 'terrain_export',
+    'design_evaluate_v3', 'design_export', 'design_prove', 'terrain_export',
     'bubble_status', 'machine_ml_endpoint',
     'site_thermal', 'machine_thermal',
     'flights_list', 'flight_plan',
@@ -195,12 +195,14 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
   assert.match(descriptions.get('manifest_add'), /invalid_design.*design_validate.*manifest_remove.*ship_landed/);
   assert.ok(guide.includes(sample.name));
   assert.ok(data(await call('catalog')).materials.aluminum);
-  const validated = await call('design_validate', { design: sample });
-  const { can_ship, keep_out_m, ...validatedStats } = data(validated);
-  assert.equal(can_ship, true);
+  const validated = await call('design_validate', { design: sampleAdf1 });
+  const { can_ship, cannot_ship, keep_out_m, ...validatedStats } = data(validated);
+  assert.equal(can_ship, false);
+  assert.equal(cannot_ship?.code, 'unproved_vehicle');
   assert.ok(keep_out_m > 0);
-  assert.deepEqual(validatedStats, JSON.parse(JSON.stringify(computeDesign(sample))));
-  const saved = await call('design_save', { design: sample });
+  assert.equal(validatedStats.ok, true);
+  assert.equal(validatedStats.format, 'adf/1');
+  const saved = await call('design_save', { design: sampleAdf1 });
   const { id, stats, viewer_url } = data(saved);
   assert.match(id, /^[a-f0-9]{12}$/);
   assert.deepEqual(stats, validatedStats);
@@ -209,12 +211,12 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
     iso: `https://colony.example/api/designs/${id}/preview.png?view=iso`,
     side: `https://colony.example/api/designs/${id}/preview.png?view=side`,
   });
-  assert.ok(saved.content[0].text.includes(sample.name));
+  assert.ok(saved.content[0].text.includes(sampleAdf1.name));
   assert.match(saved.content[0].text, /Drive budget .* W\. Empty on level loose soil, .* km on a full battery\./);
 
   const previews = await Promise.all(['iso', 'side'].map(async (view) => {
     const index = saved.content.findIndex(({ type, text }) => type === 'text' && text === view);
-    const response = await f.request(`/api/designs/${id}/preview.png?view=${view}`);
+    const response = await f.request(`/api/designs/${id}/preview.png?view=${view}`, { token });
     if (index === -1) {
       assert.ok(saved.content.some(({ text }) => text?.startsWith(`${view} picture `)));
       if (response.status !== 200) {
@@ -243,12 +245,17 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
   const active = data(await call('design_list', { owner: 'me', limit: 1 }));
   assert.equal(active.designs[0].id, id);
   const fetched = data(await call('design_get', { id }));
-  assert.deepEqual(fetched.design, sample);
+  assert.deepEqual(fetched.design, sampleAdf1);
   assert.deepEqual(fetched.owner, player);
   assert.equal(data(await call('design_publish', { id })).published, true);
 
   const selected = data(await call('site_choose', { site: 'korolev' }));
   assert.equal(selected.site, 'korolev');
+  // Unproved adf/1 vehicles are blocked until proved on the proving ground.
+  const unproved = await client.callTool({ name: 'manifest_add', arguments: { design_id: id, qty: 1 } });
+  assert.equal(unproved.isError, true);
+  assert.equal(data(unproved).error, 'unproved_vehicle');
+  f.proveDesign(id);
   const manifest = data(await call('manifest_add', { design_id: id, qty: 1 }));
   assert.equal(manifest.fits, true);
   assert.equal(manifest.ship.site, 'korolev');

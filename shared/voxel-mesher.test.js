@@ -1,571 +1,275 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { meshChunk, VOXEL_COLORS, AO_CURVE } from '../client/src/scenes/mars/voxelMesher.js';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { meshSdfChunk, VOXEL_COLORS, AO_CURVE } from './terrain/sdf-mesher.js';
+import { createVoxelWorld, CHUNK_WORLD_M, VOXEL_M, VOXEL_MAT } from './voxels.js';
 
-const MAT = {
-  UNSET: 0,
-  AIR: 1,
-  DUST: 2,
-  LOOSE: 3,
-  REGOLITH: 4,
-  ROCK: 5,
-  ICE: 6,
-  ICE_CEMENTED: 7,
-  GRADED: 8,
-  PAVED: 9,
-  ORE_IRON: 10,
-  ORE_SILICA: 11,
-  ORE_SULFUR: 12,
-  CONCRETE: 13,
-};
+const flatAt = (h, material = 'regolith') => createVoxelWorld(() => h, { materialAt: () => material });
 
-/**
- * Lightweight in-memory mock voxelWorld (decoupled from shared/voxels.js).
- */
-function createMockWorld({ defaultFn = () => MAT.AIR, activeColumns = null } = {}) {
-  const overrides = new Map();
-  const key = (vx, vy, vz) => `${vx},${vy},${vz}`;
-
-  return {
-    set(vx, vy, vz, mat) {
-      overrides.set(key(vx, vy, vz), mat);
-    },
-    fill(x0, y0, z0, x1, y1, z1, mat) {
-      for (let z = z0; z <= z1; z++) {
-        for (let y = y0; y <= y1; y++) {
-          for (let x = x0; x <= x1; x++) {
-            overrides.set(key(x, y, z), mat);
-          }
-        }
-      }
-    },
-    getVoxel(vx, vy, vz) {
-      const v = overrides.get(key(vx, vy, vz));
-      return v !== undefined ? v : defaultFn(vx, vy, vz);
-    },
-    hasEditsInColumn(cx, cz) {
-      if (!activeColumns) return true;
-      return activeColumns.has(`${cx},${cz}`);
-    },
-  };
-}
-
-/**
- * Verifies mesh structural invariants, bounds, finite numbers, index types,
- * and strict CCW outward winding for EVERY triangle in right-handed Y-up space.
- */
-function assertMeshIntegrity(mesh, { chunkSize = 16, voxelSize = 0.5 } = {}) {
-  const maxPos = chunkSize * voxelSize;
+/** Structure, ranges, unit normals, and winding (face normal against vertex normals). */
+function assertMeshIntegrity(mesh, { minAgree = 1 } = {}) {
   assert.equal(typeof mesh.empty, 'boolean');
-  assert.equal(typeof mesh.buildMs, 'number');
   assert.ok(Number.isFinite(mesh.buildMs) && mesh.buildMs >= 0);
   assert.equal(mesh.origin.length, 3);
-  for (const c of mesh.origin) assert.ok(Number.isFinite(c));
-
-  assert.equal(mesh.vertexCount, mesh.quadCount * 4);
-  assert.equal(mesh.indexCount, mesh.quadCount * 6);
   assert.equal(mesh.positions.length, mesh.vertexCount * 3);
   assert.equal(mesh.normals.length, mesh.vertexCount * 3);
   assert.equal(mesh.colors.length, mesh.vertexCount * 3);
   assert.equal(mesh.ao.length, mesh.vertexCount);
   assert.equal(mesh.materials.length, mesh.vertexCount);
   assert.equal(mesh.indices.length, mesh.indexCount);
-
-  if (mesh.vertexCount <= 65535) {
-    assert.ok(mesh.indices instanceof Uint16Array, 'expected Uint16Array indices for <= 65535 vertices');
-  } else {
-    assert.ok(mesh.indices instanceof Uint32Array, 'expected Uint32Array indices for > 65535 vertices');
-  }
-
+  assert.ok(mesh.positions instanceof Float32Array && mesh.indices instanceof Uint32Array && mesh.materials instanceof Uint8Array);
+  assert.equal(mesh.indexCount % 3, 0);
   if (mesh.vertexCount === 0) {
     assert.equal(mesh.empty, true);
     return;
   }
   assert.equal(mesh.empty, false);
-
+  // Surface Nets vertices sit in the cells the chunk reads: one sample past each face at most.
   for (let i = 0; i < mesh.positions.length; i++) {
     const p = mesh.positions[i];
-    assert.ok(Number.isFinite(p), `position[${i}] is not finite: ${p}`);
-    assert.ok(p >= -1e-6 && p <= maxPos + 1e-6, `position[${i}]=${p} outside [0, ${maxPos}]`);
+    assert.ok(Number.isFinite(p), `position[${i}] is not finite`);
+    if (i % 3 !== 1) assert.ok(p >= -VOXEL_M - 1e-6 && p <= CHUNK_WORLD_M + 1e-6, `position[${i}]=${p}`);
   }
-
-  for (let i = 0; i < mesh.normals.length; i++) {
-    const n = mesh.normals[i];
-    assert.ok(Number.isFinite(n), `normal[${i}] is not finite`);
+  for (let v = 0; v < mesh.vertexCount; v++) {
+    const n = Math.hypot(mesh.normals[v * 3], mesh.normals[v * 3 + 1], mesh.normals[v * 3 + 2]);
+    assert.ok(Math.abs(n - 1) < 1e-4, `normal ${v} not unit: ${n}`);
+    assert.ok(mesh.ao[v] >= 0.5 && mesh.ao[v] <= 1, `ao[${v}]=${mesh.ao[v]}`);
+    assert.ok(mesh.materials[v] >= 2, `vertex ${v} has non-solid material ${mesh.materials[v]}`);
   }
-
-  for (let i = 0; i < mesh.colors.length; i++) {
-    const c = mesh.colors[i];
-    assert.ok(Number.isFinite(c) && c >= 0 && c <= 1.0001, `color[${i}]=${c} out of [0,1]`);
-  }
-
-  for (let i = 0; i < mesh.ao.length; i++) {
-    const a = mesh.ao[i];
-    assert.ok(Number.isFinite(a) && a >= 0.49 && a <= 1.0001, `ao[${i}]=${a} out of range`);
-  }
-
-  for (let i = 0; i < mesh.materials.length; i++) {
-    assert.ok(mesh.materials[i] >= 2, `vertex ${i} has non-solid material ${mesh.materials[i]}`);
-  }
-
-  // Verify EVERY triangle index bound & CCW outward winding: dot(cross(p1-p0, p2-p0), normal) > 0
+  for (const c of mesh.colors) assert.ok(c >= 0 && c <= 1.0001);
+  let agree = 0;
+  // Skirts hang vertical faces under surface normals: winding is checked on the surface part.
+  const surface = mesh.surfaceIndexCount ?? mesh.indexCount;
+  const tris = surface / 3;
   for (let t = 0; t < mesh.indexCount; t += 3) {
-    const i0 = mesh.indices[t];
-    const i1 = mesh.indices[t + 1];
-    const i2 = mesh.indices[t + 2];
-    assert.ok(i0 < mesh.vertexCount && i1 < mesh.vertexCount && i2 < mesh.vertexCount, 'index out of bounds');
-
-    const p0x = mesh.positions[i0 * 3];
-    const p0y = mesh.positions[i0 * 3 + 1];
-    const p0z = mesh.positions[i0 * 3 + 2];
-    const p1x = mesh.positions[i1 * 3];
-    const p1y = mesh.positions[i1 * 3 + 1];
-    const p1z = mesh.positions[i1 * 3 + 2];
-    const p2x = mesh.positions[i2 * 3];
-    const p2y = mesh.positions[i2 * 3 + 1];
-    const p2z = mesh.positions[i2 * 3 + 2];
-
-    const e1x = p1x - p0x;
-    const e1y = p1y - p0y;
-    const e1z = p1z - p0z;
-    const e2x = p2x - p0x;
-    const e2y = p2y - p0y;
-    const e2z = p2z - p0z;
-
-    const cx = e1y * e2z - e1z * e2y;
-    const cy = e1z * e2x - e1x * e2z;
-    const cz = e1x * e2y - e1y * e2x;
-
-    const nx = mesh.normals[i0 * 3];
-    const ny = mesh.normals[i0 * 3 + 1];
-    const nz = mesh.normals[i0 * 3 + 2];
-
-    // All 3 vertices of a flat voxel triangle share the same unit normal
-    assert.equal(mesh.normals[i1 * 3], nx);
-    assert.equal(mesh.normals[i1 * 3 + 1], ny);
-    assert.equal(mesh.normals[i1 * 3 + 2], nz);
-    assert.equal(mesh.normals[i2 * 3], nx);
-    assert.equal(mesh.normals[i2 * 3 + 1], ny);
-    assert.equal(mesh.normals[i2 * 3 + 2], nz);
-
-    const nLenSq = nx * nx + ny * ny + nz * nz;
-    assert.ok(Math.abs(nLenSq - 1) < 1e-6, `non-unit normal (${nx},${ny},${nz})`);
-
-    const dot = cx * nx + cy * ny + cz * nz;
-    assert.ok(
-      dot > 0,
-      `triangle ${t / 3} failed CCW winding: dot=${dot}, normal=(${nx},${ny},${nz}), cross=(${cx},${cy},${cz})`
-    );
+    const [a, b, c] = [mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]];
+    assert.ok(a < mesh.vertexCount && b < mesh.vertexCount && c < mesh.vertexCount, 'index out of bounds');
+    const P = (i, k) => mesh.positions[i * 3 + k];
+    const e1 = [P(b, 0) - P(a, 0), P(b, 1) - P(a, 1), P(b, 2) - P(a, 2)];
+    const e2 = [P(c, 0) - P(a, 0), P(c, 1) - P(a, 1), P(c, 2) - P(a, 2)];
+    const f = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    let dot = 0;
+    assert.ok(Math.hypot(...f) > 0, `triangle ${t / 3} has no area`);
+    if (t >= surface) continue;
+    for (const i of [a, b, c]) for (let k = 0; k < 3; k++) dot += f[k] * mesh.normals[i * 3 + k];
+    if (dot > 0) agree++;
   }
+  assert.ok(agree >= minAgree * tris, `winding agrees with normals on ${agree}/${tris} triangles`);
 }
 
-test('1. Empty air chunk returns empty: true with zero vertices and indices', () => {
-  const world = createMockWorld({ defaultFn: () => MAT.AIR });
-  const mesh = meshChunk(world, 2, -1, 3);
-
-  assertMeshIntegrity(mesh);
-  assert.equal(mesh.empty, true);
-  assert.equal(mesh.vertexCount, 0);
-  assert.equal(mesh.indexCount, 0);
-  assert.equal(mesh.quadCount, 0);
-  assert.deepEqual(mesh.origin, [16, -8, 24]);
-});
-
-test('2. Solid interior cube surrounded by solid culls all hidden interior faces', () => {
-  const world = createMockWorld({ defaultFn: () => MAT.ROCK });
-  const mesh = meshChunk(world, 0, 0, 0);
-
-  assertMeshIntegrity(mesh);
-  assert.equal(mesh.empty, true);
-  assert.equal(mesh.vertexCount, 0);
-  assert.equal(mesh.indexCount, 0);
-  assert.equal(mesh.quadCount, 0);
-});
-
-test('3. Single isolated voxel emits 6 quads, 24 verts, 36 indices with all 6 normals & CCW winding', () => {
-  const world = createMockWorld({ defaultFn: () => MAT.AIR });
-  world.set(5, 6, 7, MAT.REGOLITH);
-
-  const mesh = meshChunk(world, 0, 0, 0);
-  assertMeshIntegrity(mesh);
-
-  assert.equal(mesh.quadCount, 6);
-  assert.equal(mesh.vertexCount, 24);
-  assert.equal(mesh.indexCount, 36);
-
-  // Collect all 6 unique face normals
-  const normalsSeen = new Set();
-  for (let q = 0; q < mesh.quadCount; q++) {
-    const b = q * 4 * 3;
-    normalsSeen.add(`${mesh.normals[b]},${mesh.normals[b + 1]},${mesh.normals[b + 2]}`);
-  }
-  assert.deepEqual(
-    normalsSeen,
-    new Set(['1,0,0', '-1,0,0', '0,1,0', '0,-1,0', '0,0,1', '0,0,-1'])
-  );
-
-  // All 24 vertices are fully open (AO = 1.0) and have REGOLITH material & color
-  const expectedRgb = VOXEL_COLORS.equatorial[MAT.REGOLITH];
+/** Vertex normals point from solid into air (all of them, or all but thin slivers of rock). */
+function assertNormalsToAir(world, mesh, minShare = 1) {
+  const [ox, oy, oz] = mesh.origin;
+  let good = 0;
   for (let v = 0; v < mesh.vertexCount; v++) {
-    assert.equal(mesh.ao[v], 1.0);
-    assert.equal(mesh.materials[v], MAT.REGOLITH);
-    assert.ok(Math.abs(mesh.colors[v * 3] - expectedRgb[0]) < 1e-5);
-    assert.ok(Math.abs(mesh.colors[v * 3 + 1] - expectedRgb[1]) < 1e-5);
-    assert.ok(Math.abs(mesh.colors[v * 3 + 2] - expectedRgb[2]) < 1e-5);
+    const p = [ox + mesh.positions[v * 3], oy + mesh.positions[v * 3 + 1], oz + mesh.positions[v * 3 + 2]];
+    const n = [mesh.normals[v * 3], mesh.normals[v * 3 + 1], mesh.normals[v * 3 + 2]];
+    const out = world.sdfAt(p[0] + n[0] * 0.03, p[1] + n[1] * 0.03, p[2] + n[2] * 0.03);
+    const inn = world.sdfAt(p[0] - n[0] * 0.03, p[1] - n[1] * 0.03, p[2] - n[2] * 0.03);
+    if (out > inn) good++;
+  }
+  assert.ok(good >= minShare * mesh.vertexCount, `${good}/${mesh.vertexCount} normals point into the air`);
+}
+
+function complexWorld() {
+  const world = createVoxelWorld((x, z) => 1.6 + 0.3 * Math.sin(x * 0.7) + 0.2 * Math.cos(z * 0.5), { materialAt: (x) => (x < 2 ? 'regolith' : 'ice') });
+  world.digRegion({ shape: 'cylinder', x: 1.5, z: 1.5, radius: 1.1, y0: 0.3, y1: 3 });
+  world.digRegion({ shape: 'box', min: [0, 0.4, 2.6], max: [4, 1.0, 3.2] });
+  world.digRegion({ shape: 'sphere', center: [3, 1.2, 1], radius: 0.7 });
+  world.placeRegion({ shape: 'box', min: [2.4, 1.5, 2.2], max: [3.6, 3.2, 2.5], material: 'concrete' });
+  world.placeRegion({ shape: 'cone', x: 0.8, z: 3.4, baseY: 1.4, radius: 0.9, height: 0.8 });
+  return world;
+}
+
+test('compatibility exports: AO curve and palettes', () => {
+  assert.deepEqual([...AO_CURVE], [0.5, 0.68, 0.84, 1]);
+  for (const palette of [VOXEL_COLORS.equatorial, VOXEL_COLORS.polar]) {
+    assert.equal(palette.length, 16);
+    for (const rgb of palette) for (const c of rgb) assert.ok(c >= 0 && c <= 1);
   }
 });
 
-test('4. Greedy merging compresses a 16x16 flat slab top face into 1 quad (2 tris)', () => {
-  // Flat slab: y <= 7 solid REGOLITH everywhere across adjacent columns, y >= 8 air
-  const world = createMockWorld({
-    defaultFn: (_vx, vy, _vz) => (vy <= 7 ? MAT.REGOLITH : MAT.AIR),
-  });
-  const mesh = meshChunk(world, 0, 0, 0);
-  assertMeshIntegrity(mesh);
-
-  // Because adjacent chunks share the exact same y<=7 terrain, ONLY the top +Y face is exposed!
-  // All 256 top voxels share material + full AO (1.0) -> merges into 1 single quad (2 tris)!
-  assert.equal(mesh.quadCount, 1);
-  assert.equal(mesh.vertexCount, 4);
-  assert.equal(mesh.indexCount, 6);
-  assert.equal(mesh.normals[0], 0);
-  assert.equal(mesh.normals[1], 1);
-  assert.equal(mesh.normals[2], 0);
-
-  // Verify the single quad spans the entire 8m x 8m chunk at y = 4.0m
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (let v = 0; v < 4; v++) {
-    const x = mesh.positions[v * 3];
-    const y = mesh.positions[v * 3 + 1];
-    const z = mesh.positions[v * 3 + 2];
-    assert.equal(y, 4.0);
-    minX = Math.min(minX, x);
-    maxX = Math.max(maxX, x);
-    minZ = Math.min(minZ, z);
-    maxZ = Math.max(maxZ, z);
-  }
-  assert.equal(minX, 0);
-  assert.equal(maxX, 8);
-  assert.equal(minZ, 0);
-  assert.equal(maxZ, 8);
+test('chunks wholly in air or wholly in solid are empty, even where no chunk exists', () => {
+  const world = flatAt(1.1);
+  const air = meshSdfChunk(world, 2, 5, 3);
+  assertMeshIntegrity(air);
+  assert.equal(air.empty, true);
+  assert.deepEqual(air.origin, [8, 20, 12]);
+  const solid = meshSdfChunk(world, 0, -5, 0);
+  assert.equal(solid.empty, true);
+  assert.equal(solid.vertexCount, 0);
+  assert.equal(solid.indexCount, 0);
 });
 
-test('5. Step / L-corner AO darkens concave inner corner (< 1.0) vs exposed convex corner (1.0)', () => {
-  // Floor at y <= 4; L-shaped step wall at y = 5 for (x >= 8 || z >= 8)
-  const world = createMockWorld({
-    defaultFn: (vx, vy, vz) => {
-      if (vy <= 4) return MAT.DUST;
-      if (vy === 5 && (vx >= 8 || vz >= 8)) return MAT.ROCK;
-      return MAT.AIR;
-    },
-  });
+test('the first call in a fresh process may mesh a chunk with no vertices', () => {
+  const mesher = fileURLToPath(new URL('./terrain/sdf-mesher.js', import.meta.url));
+  const voxels = fileURLToPath(new URL('./voxels.js', import.meta.url));
+  const code = `
+    const { meshSdfChunk } = await import(${JSON.stringify(mesher)});
+    const { createVoxelWorld } = await import(${JSON.stringify(voxels)});
+    const out = [];
+    for (const [h, cy] of [[3.9, 1], [-0.1, 0]]) {
+      const m = meshSdfChunk(createVoxelWorld(() => h), 0, cy, 0);
+      out.push([m.empty, m.vertexCount, m.positions.length, m.indices.length]);
+    }
+    console.log(JSON.stringify(out));`;
+  const res = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(res.trim()), [[true, 0, 0, 0], [true, 0, 0, 0]]);
+});
 
-  const mesh = meshChunk(world, 0, 0, 0);
+test('virgin flat ground meshes as a level sheet at its exact height, facing up, unoccluded', () => {
+  const world = flatAt(1.1, 'dust');
+  assert.equal(world.getChunk(0, 0, 0), null, 'nothing stored');
+  const mesh = meshSdfChunk(world, 0, 0, 0);
   assertMeshIntegrity(mesh);
-
-  // Inspect vertices on the +Y floor face at y = 2.5m (top of vy = 4)
-  // Inner concave corner is at (x = 4.0m, y = 2.5m, z = 4.0m) -> both sides occluded -> AO_CURVE[0] = 0.50
-  // Exposed corner at (x = 3.5m, y = 2.5m, z = 3.5m) -> fully open -> AO_CURVE[3] = 1.0
-  let innerCornerAo = null;
-  let exposedFloorAo = null;
-  let wallBaseAo = null;
-
+  assert.equal(mesh.empty, false);
+  // 16 x 16 owned quads, two triangles each.
+  assert.equal(mesh.indexCount, 16 * 16 * 6);
   for (let v = 0; v < mesh.vertexCount; v++) {
-    const ny = mesh.normals[v * 3 + 1];
-    if (ny !== 1) continue;
-    const x = mesh.positions[v * 3];
-    const y = mesh.positions[v * 3 + 1];
-    const z = mesh.positions[v * 3 + 2];
-    if (Math.abs(y - 2.5) > 1e-5) continue;
-
-    if (Math.abs(x - 4.0) < 1e-5 && Math.abs(z - 4.0) < 1e-5) {
-      innerCornerAo = mesh.ao[v];
-      // Verify color is AO-modulated
-      const rgb = VOXEL_COLORS.equatorial[MAT.DUST];
-      assert.ok(Math.abs(mesh.colors[v * 3] - rgb[0] * innerCornerAo) < 1e-5);
-    } else if (Math.abs(x - 3.5) < 1e-5 && Math.abs(z - 3.5) < 1e-5) {
-      exposedFloorAo = mesh.ao[v];
-    } else if (Math.abs(x - 4.0) < 1e-5 && Math.abs(z - 0.0) < 1e-5) {
-      // Straight wall-base strip (z = 0..3.5m) merges greedily into one quad with endpoint at z = 0.0
-      wallBaseAo = mesh.ao[v];
-    }
+    assert.ok(Math.abs(mesh.positions[v * 3 + 1] - 1.1) < 0.003, 'height ' + mesh.positions[v * 3 + 1]);
+    assert.ok(mesh.normals[v * 3 + 1] > 0.999);
+    assert.ok(mesh.ao[v] > 0.99, 'open sky: ' + mesh.ao[v]);
+    assert.equal(mesh.materials[v], VOXEL_MAT.DUST);
   }
-
-  assert.equal(innerCornerAo, Math.fround(AO_CURVE[0]), 'concave L-corner should have AO_CURVE[0] (0.50)');
-  assert.equal(wallBaseAo, Math.fround(AO_CURVE[1]), 'straight wall base should have AO_CURVE[1] (0.68)');
-  assert.equal(exposedFloorAo, Math.fround(AO_CURVE[3]), 'exposed open floor vertex should have AO_CURVE[3] (1.0)');
-  assert.ok(innerCornerAo < wallBaseAo && wallBaseAo < exposedFloorAo);
-
-  // Also verify anisotropy-free diagonal flip on the concave corner quad (at x in [3.5, 4.0], z in [3.5, 4.0]):
-  // Corners: (3.5,3.5)=1.0, (3.5,4.0)=0.68, (4.0,4.0)=0.50, (4.0,3.5)=0.68 -> ao0+ao2 = 3+0=3 > ao1+ao3 = 1+1=2
-  // Wait: let's check both diagonal orientations directly on isolated single-corner occlusion quads!
-  const diagWorld = createMockWorld({ defaultFn: (_x, y, _z) => (y <= 4 ? MAT.DUST : MAT.AIR) });
-  // Single block at (6, 5, 6) occludes ONLY 1 corner of (5, 4, 5) (+Y face: u=Z, v=X -> ao2 at x=6, z=6 is 2, others 3)
-  // AND occludes ONLY 1 corner of (5, 4, 7) (ao3 at x=6, z=7 is 2, others 3) -> tests both diagonal branches!
-  diagWorld.set(6, 5, 6, MAT.ROCK);
-  const diagMesh = meshChunk(diagWorld, 0, 0, 0);
-  assertMeshIntegrity(diagMesh);
-  let sawDiag02 = false;
-  let sawDiag13 = false;
-  for (let q = 0; q < diagMesh.quadCount; q++) {
-    const v0 = q * 4;
-    const iBase = q * 6;
-    const t0 = [diagMesh.indices[iBase], diagMesh.indices[iBase + 1], diagMesh.indices[iBase + 2]];
-    const t1 = [diagMesh.indices[iBase + 3], diagMesh.indices[iBase + 4], diagMesh.indices[iBase + 5]];
-    // Diagonal 0-2 shares vertices v0 and v0+2 across both triangles; diagonal 1-3 shares v0+1 and v0+3
-    const shared = t0.filter((idx) => t1.includes(idx)).map((idx) => idx - v0).sort();
-    if (shared[0] === 0 && shared[1] === 2) sawDiag02 = true;
-    if (shared[0] === 1 && shared[1] === 3) sawDiag13 = true;
-  }
-  assert.ok(sawDiag02 && sawDiag13, 'mesher must emit both AO anisotropy-free diagonal orientations');
+  assert.deepEqual([...mesh.colors.slice(0, 3)], [...VOXEL_COLORS.equatorial[VOXEL_MAT.DUST]].map(Math.fround));
+  const polar = meshSdfChunk(world, 0, 0, 0, { polar: true });
+  assert.deepEqual([...polar.colors.slice(0, 3)], [...VOXEL_COLORS.polar[VOXEL_MAT.DUST]].map(Math.fround));
 });
 
-test('6. Overhang / tunnel mesh emits ceiling faces with normal (0, -1, 0) and verified CCW winding', () => {
-  // Solid rock mass with a carved tunnel running along X from x=2..13, y=5..7, z=6..9
-  const world = createMockWorld({ defaultFn: () => MAT.ROCK });
-  world.fill(2, 5, 6, 13, 7, 9, MAT.AIR);
-
-  const mesh = meshChunk(world, 0, 0, 0);
-  assertMeshIntegrity(mesh);
-
-  let ceilingQuads = 0;
-  let floorQuads = 0;
-  for (let q = 0; q < mesh.quadCount; q++) {
-    const b = q * 4 * 3;
-    const ny = mesh.normals[b + 1];
-    if (ny === -1) {
-      ceilingQuads++;
-      // Ceiling sits at bottom of vy=8, i.e., y = 4.0m
-      assert.equal(mesh.positions[b + 1], 4.0);
-    } else if (ny === 1) {
-      floorQuads++;
-      // Floor sits at top of vy=4, i.e., y = 2.5m
-      assert.equal(mesh.positions[b + 1], 2.5);
-    }
-  }
-
-  assert.ok(ceilingQuads > 0, 'tunnel must emit -Y ceiling quads');
-  assert.ok(floorQuads > 0, 'tunnel must emit +Y floor quads');
+test('a complex chunk: valid mesh, unit normals toward air, winding matches normals', () => {
+  const world = complexWorld();
+  const mesh = meshSdfChunk(world, 0, 0, 0);
+  assertMeshIntegrity(mesh, { minAgree: 0.98 });
+  assert.ok(mesh.vertexCount > 300, 'vertices ' + mesh.vertexCount);
+  assertNormalsToAir(world, mesh, 0.99);
+  const mats = new Set(mesh.materials);
+  for (const id of [VOXEL_MAT.REGOLITH, VOXEL_MAT.ICE, VOXEL_MAT.CONCRETE, VOXEL_MAT.LOOSE]) assert.ok(mats.has(id), 'material ' + id);
+  // Concave places (pit floor against the wall, tunnel) are darker than open ground.
+  let lo = 1;
+  for (const a of mesh.ao) lo = Math.min(lo, a);
+  assert.ok(lo < 0.85, 'some occlusion: ' + lo);
+  const baked = meshSdfChunk(world, 0, 0, 0, { bakeAo: true });
+  for (let v = 0; v < mesh.vertexCount; v++) assert.ok(Math.abs(baked.colors[v * 3] - mesh.colors[v * 3] * mesh.ao[v]) < 1e-6);
 });
 
-test('7. Column boundary skirt emits top-2-layer vertical faces against inactive heightfield columns', () => {
-  // Flat terrain: y <= 10 solid REGOLITH, y >= 11 air.
-  // Column (0, 0) is active; (-1, 0) is INACTIVE (heightfield); (+1, 0), (0, -1), (0, +1) are active.
-  const activeColumns = new Set(['0,0', '1,0', '0,-1', '0,1']);
-  const world = createMockWorld({
-    defaultFn: (_vx, vy, _vz) => (vy <= 10 ? MAT.REGOLITH : MAT.AIR),
-    activeColumns,
-  });
-
-  const meshWithSkirt = meshChunk(world, 0, 0, 0, { includeColumnBoundarySkirt: true });
-  assertMeshIntegrity(meshWithSkirt);
-
-  // Expect -X skirt faces at x = 0 covering y in [4.5m, 5.5m] (vy = 9 and vy = 10 -> top 2 solid layers!)
-  let negXMinY = Infinity;
-  let negXMaxY = -Infinity;
-  let negXQuads = 0;
-  let posXQuads = 0;
-
-  for (let q = 0; q < meshWithSkirt.quadCount; q++) {
-    const b = q * 4 * 3;
-    const nx = meshWithSkirt.normals[b];
-    if (nx === -1) {
-      negXQuads++;
-      for (let k = 0; k < 4; k++) {
-        assert.equal(meshWithSkirt.positions[b + k * 3], 0);
-        const y = meshWithSkirt.positions[b + k * 3 + 1];
-        negXMinY = Math.min(negXMinY, y);
-        negXMaxY = Math.max(negXMaxY, y);
-      }
-    } else if (nx === 1) {
-      posXQuads++;
-    }
-  }
-
-  assert.ok(negXQuads > 0, 'inactive -X column seam should emit skirt quads');
-  assert.equal(posXQuads, 0, 'active +X column seam should not emit skirt quads');
-  assert.equal(negXMinY, 4.5, 'skirt bottom should be bottom of 2nd solid layer (vy=9 -> 4.5m)');
-  assert.equal(negXMaxY, 5.5, 'skirt top should be top of 1st solid layer (vy=10 -> 5.5m)');
-
-  // Verify disabling skirt suppresses the -X seam faces completely
-  const meshNoSkirt = meshChunk(world, 0, 0, 0, { includeColumnBoundarySkirt: false });
-  assertMeshIntegrity(meshNoSkirt);
-  assert.equal(meshNoSkirt.quadCount, 1, 'without skirt, only the single flat +Y top quad should remain');
-
-  // Verify cross-chunk top-rim skirt case: surface is at vy = 16 (chunk cy=1), so vy = 15 (top voxel of cy=0)
-  // has 1 solid above (vy=16) and air 2 above (vy=17) -> must still emit skirt at vy = 15!
-  const rimWorld = createMockWorld({
-    defaultFn: (_vx, vy, _vz) => (vy <= 16 ? MAT.REGOLITH : MAT.AIR),
-    activeColumns,
-  });
-  const rimMesh = meshChunk(rimWorld, 0, 0, 0, { includeColumnBoundarySkirt: true });
-  assertMeshIntegrity(rimMesh);
-  assert.ok(rimMesh.quadCount > 0, 'top rim vy=15 with air at vy=17 must emit skirt face');
-  for (let q = 0; q < rimMesh.quadCount; q++) {
-    const b = q * 4 * 3;
-    assert.equal(rimMesh.normals[b], -1);
-    for (let k = 0; k < 4; k++) {
-      const y = rimMesh.positions[b + k * 3 + 1];
-      assert.ok(y >= 7.5 && y <= 8.0, `expected top-rim skirt in [7.5, 8.0], got ${y}`);
-    }
+test('a smooth sphere cavity: every triangle winds counter-clockwise seen from the air', () => {
+  const world = flatAt(10, 'rock');
+  world.digRegion({ shape: 'sphere', center: [2.1, 2.05, 1.9], radius: 1.3 });
+  const mesh = meshSdfChunk(world, 0, 0, 0);
+  assertMeshIntegrity(mesh, { minAgree: 1 });
+  assertNormalsToAir(world, mesh);
+  // Vertices lie on the sphere and normals point to its centre.
+  for (let v = 0; v < mesh.vertexCount; v++) {
+    const d = [mesh.positions[v * 3] - 2.1, mesh.positions[v * 3 + 1] - 2.05, mesh.positions[v * 3 + 2] - 1.9];
+    const r = Math.hypot(...d);
+    assert.ok(Math.abs(r - 1.3) < 0.04, 'radius ' + r);
+    const cos = -(d[0] * mesh.normals[v * 3] + d[1] * mesh.normals[v * 3 + 1] + d[2] * mesh.normals[v * 3 + 2]) / r;
+    assert.ok(cos > 0.97, 'normal toward the centre: ' + cos);
   }
 });
 
-test('8. Palette contract, AO_CURVE, negative chunk coords, and all solid materials', () => {
-  assert.deepEqual([...AO_CURVE], [0.50, 0.68, 0.84, 1.0]);
-
-  for (const mode of ['equatorial', 'polar']) {
-    const table = VOXEL_COLORS[mode];
-    assert.equal(table.length, 16);
-    for (let i = 0; i < 16; i++) {
-      assert.equal(table[i].length, 3);
-      for (let c = 0; c < 3; c++) {
-        assert.ok(table[i][c] >= 0 && table[i][c] <= 1);
-      }
-    }
-    // Crisp visual distinction between DUST, LOOSE, REGOLITH, ROCK, ICE, ICE_CEMENTED, GRADED, PAVED
-    const keyMats = [MAT.DUST, MAT.LOOSE, MAT.REGOLITH, MAT.ROCK, MAT.ICE, MAT.ICE_CEMENTED, MAT.GRADED, MAT.PAVED];
-    for (let i = 0; i < keyMats.length; i++) {
-      for (let j = i + 1; j < keyMats.length; j++) {
-        const a = table[keyMats[i]];
-        const b = table[keyMats[j]];
-        const dist = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-        assert.ok(dist > 0.05, `${mode} materials ${keyMats[i]} and ${keyMats[j]} too close: dist=${dist}`);
-      }
-    }
-  }
-
-  // Place all 12 solid materials in a negative-coord chunk and mesh in both equatorial & polar modes
-  const world = createMockWorld({ defaultFn: () => MAT.AIR });
-  const bx = -2 * 16;
-  const by = -1 * 16;
-  const bz = -3 * 16;
-  for (let m = MAT.DUST; m <= MAT.CONCRETE; m++) {
-    world.set(bx + (m - 2), by + 4, bz + 4, m);
-    // Add asymmetric neighbor voxel to force both AO diagonal flip orientations across faces
-    if (m % 2 === 0) world.set(bx + (m - 2), by + 5, bz + 5, MAT.ROCK);
-  }
-
-  const eq = meshChunk(world, -2, -1, -3, { polar: false });
-  const po = meshChunk(world, -2, -1, -3, { polar: true });
-  assertMeshIntegrity(eq);
-  assertMeshIntegrity(po);
-  assert.deepEqual(eq.origin, [-16, -8, -24]);
-  assert.equal(eq.vertexCount, po.vertexCount);
-  assert.equal(eq.indexCount, po.indexCount);
-});
-
-test('9. Performance microbenchmark: complex carved pit + overhang + terraced steps < 3.0 ms mean', () => {
-  // Pre-bake a realistic, complex 18x18x18 Mars excavation chunk into a flat Uint8Array
-  // (fast O(1) getVoxel mimicking chunk array lookup in shared/voxels.js)
-  const P = 18;
-  const grid = new Uint8Array(P * P * P);
-  const idx = (x, y, z) => (x + 1) + (y + 1) * P + (z + 1) * P * P;
-
-  for (let z = -1; z <= 16; z++) {
-    for (let y = -1; y <= 16; y++) {
-      for (let x = -1; x <= 16; x++) {
-        // Sloped Mars terrain with terraced excavation pit, overhang cave, spoil heap & ore veins
-        const dx = x - 8;
-        const dz = z - 8;
-        const r = Math.hypot(dx, dz);
-        let surfY = 11 + Math.floor(Math.sin(x * 0.35) + Math.cos(z * 0.35));
-
-        // Terraced pit in the center
-        if (r < 6.5) surfY -= 2;
-        if (r < 4.5) surfY -= 2;
-        if (r < 2.5) surfY -= 2;
-
-        // Fresh loose spoil pile on one rim
-        const spoilR = Math.hypot(x - 13, z - 3);
-        const spoilH = spoilR < 3.5 ? Math.floor(3.5 - spoilR) : 0;
-
-        let mat = MAT.AIR;
-        if (y <= surfY) {
-          if (y === surfY) mat = MAT.DUST;
-          else if (y >= surfY - 2) mat = MAT.REGOLITH;
-          else if ((x + y + z) % 7 === 0) mat = MAT.ORE_IRON;
-          else mat = MAT.ROCK;
-        } else if (spoilH > 0 && y <= surfY + spoilH) {
-          mat = MAT.LOOSE;
-        }
-
-        // Carve an undercut overhang / horizontal adit into the pit wall
-        if (x >= 1 && x <= 6 && y >= 5 && y <= 7 && z >= 6 && z <= 10) {
-          mat = MAT.AIR;
-        }
-
-        grid[idx(x, y, z)] = mat;
-      }
-    }
-  }
-
-  const benchWorld = {
-    getVoxel(vx, vy, vz) {
-      if (vx < -1 || vx > 16 || vy < -1 || vy > 16 || vz < -1 || vz > 16) return MAT.AIR;
-      return grid[(vx + 1) + (vy + 1) * P + (vz + 1) * P * P];
-    },
-    hasEditsInColumn(cx, cz) {
-      // Leave (-1, 0) inactive to benchmark boundary skirt cost too
-      return !(cx === -1 && cz === 0);
-    },
+/** Union of chunk meshes keyed by world position: edge use counts. */
+function edgeUse(meshes) {
+  const ids = new Map(), pts = [], use = new Map();
+  const id = (m, i) => {
+    const p = [m.origin[0] + m.positions[i * 3], m.origin[1] + m.positions[i * 3 + 1], m.origin[2] + m.positions[i * 3 + 2]];
+    const key = p.map((c) => Math.round(c * 1e4)).join(',');
+    let k = ids.get(key);
+    if (k === undefined) { ids.set(key, k = pts.length); pts.push(p); }
+    return k;
   };
-
-  // Validate geometry once before timing
-  const sample = meshChunk(benchWorld, 0, 0, 0);
-  assertMeshIntegrity(sample);
-  assert.ok(sample.quadCount > 50, `expected complex geometry, got ${sample.quadCount} quads`);
-
-  // Warmup V8 JIT
-  for (let i = 0; i < 20; i++) {
-    meshChunk(benchWorld, 0, 0, 0);
-  }
-
-  // Timed runs (50 iterations)
-  const RUNS = 50;
-  const times = new Float64Array(RUNS);
-  for (let i = 0; i < RUNS; i++) {
-    const t0 = performance.now();
-    meshChunk(benchWorld, 0, 0, 0);
-    times[i] = performance.now() - t0;
-  }
-
-  const sorted = Array.from(times).sort((a, b) => a - b);
-  const meanMs = sorted.reduce((acc, v) => acc + v, 0) / RUNS;
-  const p95Ms = sorted[Math.min(RUNS - 1, Math.floor(RUNS * 0.95))];
-
-  console.log(
-    `[voxelMesher bench] quads=${sample.quadCount} verts=${sample.vertexCount} tris=${sample.indexCount / 3} ` +
-    `mean=${meanMs.toFixed(3)}ms p95=${p95Ms.toFixed(3)}ms (50 runs)`
-  );
-
-  assert.ok(meanMs < 3.0, `mean chunk mesh time ${meanMs.toFixed(3)}ms exceeded 3.0ms budget`);
-});
-
-test('10. Pit carved flush to chunk boundary emits inward-facing pit wall from inactive neighbor', () => {
-  // Chunk (0, 0, 0) is completely hollowed out to AIR (pit carved flush to x=0, z=0),
-  // while inactive neighbor column (-1, 0) is still solid ROCK up to vy=11.
-  const world = createMockWorld({
-    defaultFn: (vx, vy, vz) => {
-      if (vx >= 0 && vx < 16 && vz >= 0 && vz < 16) return MAT.AIR;
-      return vy <= 11 ? MAT.ROCK : MAT.AIR;
-    },
-    activeColumns: new Set(['0,0']),
-  });
-
-  const mesh = meshChunk(world, 0, 0, 0);
-  assertMeshIntegrity(mesh);
-  assert.equal(mesh.empty, false, 'pit wall facing into empty carved chunk must be emitted');
-
-  // Verify there is an inward +X face at x = 0.0 (from neighbor x = -1)
-  let foundInwardWall = false;
-  for (let q = 0; q < mesh.quadCount; q++) {
-    const b = q * 4 * 3;
-    if (mesh.normals[b] === 1 && mesh.normals[b + 1] === 0 && mesh.normals[b + 2] === 0 && mesh.positions[b] === 0) {
-      foundInwardWall = true;
-      break;
+  for (const m of meshes) {
+    for (let t = 0; t < m.surfaceIndexCount; t += 3) {
+      const tri = [id(m, m.indices[t]), id(m, m.indices[t + 1]), id(m, m.indices[t + 2])];
+      for (let e = 0; e < 3; e++) {
+        const a = tri[e], b = tri[(e + 1) % 3], key = a < b ? `${a}:${b}` : `${b}:${a}`;
+        use.set(key, (use.get(key) ?? 0) + 1);
+      }
     }
   }
-  assert.equal(foundInwardWall, true, 'expected inward-facing +X pit wall at x = 0');
+  return { pts, use };
+}
+
+test('neighbouring chunks stitch with no cracks: the seam is closed, only the outer rim is open', () => {
+  const world = flatAt(1.5);
+  world.digRegion({ shape: 'sphere', center: [4.05, 1.4, 1.9], radius: 1.2 });
+  world.digRegion({ shape: 'box', min: [3, 0.5, 2.6], max: [5.2, 1.0, 3.1] });
+  const a = meshSdfChunk(world, 0, 0, 0), b = meshSdfChunk(world, 1, 0, 0);
+  assert.ok(!a.empty && !b.empty);
+  const { pts, use } = edgeUse([a, b]);
+  // The union covers cells -1..31 in x and -1..15 in z; its open rim lies in those outer layers.
+  const rim = (p) => p[0] <= 0.001 || p[0] >= 8 - VOXEL_M - 0.001 || p[2] <= 0.001 || p[2] >= 4 - VOXEL_M - 0.001;
+  let open = 0;
+  for (const [key, n] of use) {
+    assert.ok(n <= 2, 'edge used ' + n + ' times');
+    if (n === 1) {
+      const [i, j] = key.split(':').map(Number);
+      assert.ok(rim(pts[i]) && rim(pts[j]), `open edge inside the union at ${pts[i]} - ${pts[j]}`);
+      open++;
+    }
+  }
+  assert.ok(open > 0);
+  // Seam vertices are shared: chunk a's last layer is chunk b's first.
+  const seamA = new Set(), seamB = new Set();
+  const collect = (m, set) => {
+    for (let v = 0; v < m.vertexCount; v++) {
+      const x = m.origin[0] + m.positions[v * 3];
+      if (x > 4 - VOXEL_M + 1e-6 && x < 4 - 1e-6) set.add([x, m.origin[1] + m.positions[v * 3 + 1], m.origin[2] + m.positions[v * 3 + 2]].map((c) => c.toFixed(4)).join(','));
+    }
+  };
+  collect(a, seamA);
+  collect(b, seamB);
+  assert.ok(seamB.size > 10);
+  for (const p of seamB) assert.ok(seamA.has(p), 'seam vertex of b missing in a: ' + p);
+
+  // Vertically too: a tall wall across the chunk boundary at y = 4.
+  const tall = flatAt(1.5);
+  tall.placeRegion({ shape: 'box', min: [1, 1, 1], max: [2.3, 6.2, 2.6], material: 'concrete' });
+  const lo = meshSdfChunk(tall, 0, 0, 0), hi = meshSdfChunk(tall, 0, 1, 0);
+  const up = edgeUse([lo, hi]);
+  for (const [key, n] of up.use) {
+    assert.ok(n <= 2);
+    if (n !== 1) continue;
+    const [i, j] = key.split(':').map(Number);
+    const rimY = (p) => p[0] <= 0.001 || p[0] >= 4 - VOXEL_M - 0.001 || p[2] <= 0.001 || p[2] >= 4 - VOXEL_M - 0.001;
+    assert.ok(rimY(up.pts[i]) && rimY(up.pts[j]), `open edge at ${up.pts[i]}`);
+  }
 });
 
+test('skirts hang from open sides into the ground', () => {
+  const world = flatAt(1.5);
+  world.digRegion({ shape: 'sphere', center: [2, 1.5, 2], radius: 1 });
+  const bare = meshSdfChunk(world, 0, 0, 0);
+  const skirted = meshSdfChunk(world, 0, 0, 0, { skirts: { negX: true, posX: true, negZ: true, posZ: true }, skirtDepth: 0.8 });
+  assert.equal(skirted.surfaceIndexCount, bare.indexCount);
+  assert.ok(skirted.indexCount > bare.indexCount);
+  // 16 open edges a side, two triangles each.
+  assert.equal(skirted.indexCount - bare.indexCount, 4 * 16 * 6);
+  assertMeshIntegrity(skirted);
+  for (let v = bare.vertexCount; v < skirted.vertexCount; v++) assert.ok(Math.abs(skirted.positions[v * 3 + 1] - (1.5 - 0.8)) < 0.01);
+  // Skirt triangles face outward.
+  for (let t = bare.indexCount; t < skirted.indexCount; t += 3) {
+    const P = (k, c) => skirted.positions[skirted.indices[t + k] * 3 + c];
+    const e1 = [P(1, 0) - P(0, 0), P(1, 1) - P(0, 1), P(1, 2) - P(0, 2)], e2 = [P(2, 0) - P(0, 0), P(2, 1) - P(0, 1), P(2, 2) - P(0, 2)];
+    const f = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    const cx = (P(0, 0) + P(1, 0) + P(2, 0)) / 3 - 2, cz = (P(0, 2) + P(1, 2) + P(2, 2)) / 3 - 2;
+    assert.ok(f[0] * cx + f[2] * cz > 0, 'skirt faces out');
+  }
+  // skirt: true asks the world which neighbours are heightfield.
+  const auto = meshSdfChunk(world, 0, 0, 0, { skirt: true });
+  const sides = ['negX', 'posX', 'negZ', 'posZ'].filter((s, i) => !world.hasEditsInColumn([-1, 1, 0, 0][i], [0, 0, -1, 1][i]));
+  assert.equal(auto.indexCount - bare.indexCount, sides.length * 16 * 6);
+});
+
+test('performance: a complex chunk meshes in under 2.5 ms on average', () => {
+  const world = complexWorld();
+  for (let i = 0; i < 20; i++) meshSdfChunk(world, 0, 0, 0);
+  const runs = 300;
+  const t0 = performance.now();
+  let verts = 0;
+  for (let i = 0; i < runs; i++) verts += meshSdfChunk(world, 0, 0, 0, { skirt: true }).vertexCount;
+  const mean = (performance.now() - t0) / runs;
+  console.log(`# sdf-mesher: complex chunk ${verts / runs} vertices, mean ${mean.toFixed(3)} ms over ${runs} builds`);
+  assert.ok(mean < 2.5, `mean ${mean.toFixed(3)} ms`);
+});

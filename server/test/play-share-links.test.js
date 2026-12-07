@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fixture, sample } from './fixture.js';
+import { fixture, sample, sampleAdf1 } from './fixture.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
 const ADMIN_KEY = 'a'.repeat(32);
@@ -16,7 +16,7 @@ test('GET /d/<id> serves Open Graph and Twitter tags, redirect, and public previ
     preview: { draw: async () => PNG },
   });
   const alice = await api.signup('Alice');
-  const design = { ...sample, name: "Alice & Bob's Rover" };
+  const design = { ...sampleAdf1, name: "Alice & Bob's Rover" };
   const saved = await api.json('/api/designs', { method: 'POST', token: alice.token, body: { design } });
 
   // Draft design is not public: 404 with no detail, even when the owner sends credentials.
@@ -89,7 +89,7 @@ test('GET /d/<id> answers 404 with no detail for unknown, malformed, hidden, or 
     preview: { draw: async () => PNG },
   });
   const bob = await api.signup('Bob');
-  const saved = await api.json('/api/designs', { method: 'POST', token: bob.token, body: { design: { ...sample, name: 'Bob Rover' } } });
+  const saved = await api.json('/api/designs', { method: 'POST', token: bob.token, body: { design: { ...sampleAdf1, name: 'Bob Rover' } } });
   await api.json(`/api/designs/${saved.id}/publish`, { method: 'POST', token: bob.token });
 
   // Unknown and malformed ids return plain 404 without echoing input.

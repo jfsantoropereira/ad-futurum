@@ -25,13 +25,14 @@ import {
   WORKER_PROTOCOL_VERSION,
   decodeControlFrame,
 } from '../../shared/v3/worker-protocol.js';
-import { createPhysicsBridge } from '../physics-bridge.js';
+import { createPhysicsBridge, isProvingId } from '../physics-bridge.js';
 
 export const MCP_WRITES = ['machine_control_mode'];
 
 const OBS_FRAME_BYTES = 380;
 const POSE_BACKPRESSURE_BYTES = 65_536;
-const CONTROL_PATH_RE = /^\/ws\/v3\/control\/([^/?#]+)\/?$/;
+// `/ws/v3/ctrl/:id` is the proving ground's alias of `/ws/v3/control/:id`; Mars machines use `control`.
+const CONTROL_PATH_RE = /^\/ws\/v3\/(control|ctrl)\/([^/?#]+)\/?$/;
 const POSE_PATH_RE = /^\/ws\/v3\/poses\/([^/?#]+)\/?$/;
 const TOKEN_RE = /^(adf[skt]_[A-Za-z0-9_-]{43}|[a-f0-9]{64})$/;
 
@@ -43,11 +44,20 @@ export function getPhysicsBridge(stage) {
   return stage ? bridgesByStage.get(stage) ?? null : null;
 }
 
+// The bridge drives the world's `adf/1` program steps (go_to, dig, dump, grade) in live
+// bubbles: the world never moves those machines kinematically.
+function driveWorldPrograms(stage, bridge) {
+  if (stage?.v3 && typeof stage.v3.registerPhysicsDriver === 'function' && typeof bridge?.attachProgramDriver === 'function') {
+    bridge.attachProgramDriver();
+  }
+  return bridge;
+}
+
 export function attachPhysicsBridge(stage, bridge) {
   if (!stage || !bridge) return bridge;
   bridgesByStage.set(stage, bridge);
   activeBridges.add(bridge);
-  return bridge;
+  return driveWorldPrograms(stage, bridge);
 }
 
 function ensureBridge({ stage, store, env, bridge }) {
@@ -56,7 +66,7 @@ function ensureBridge({ stage, store, env, bridge }) {
   const created = createPhysicsBridge({ stage, store, env });
   if (stage) bridgesByStage.set(stage, created);
   activeBridges.add(created);
-  return created;
+  return driveWorldPrograms(stage, created);
 }
 
 // Driving machines live is an open-world action; in founder mode the world belongs to the founder's plan.
@@ -415,7 +425,23 @@ export function attachUpgrade(server, ctx) {
     ws.on('close', cleanup);
     ws.on('error', cleanup);
 
-    try {
+    if (meta.proving) {
+      // A proving bubble's machine: JSON drive commands only, and the session ends with the bubble.
+      try {
+        workerHandle = bridge.attachProvingControl(machineId, {
+          onClose: (reason, opts = {}) => {
+            workerHandle = null;
+            if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) {
+              ws.close(Number.isInteger(opts?.code) ? opts.code : 1000, String(reason || 'proving_closed').slice(0, 120));
+            }
+          },
+        });
+      } catch (err) {
+        cleanup();
+        if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(1013, String(err?.message ?? 'proving_closed').slice(0, 120));
+        return;
+      }
+    } else try {
       const handle = await bridge.attachControlClient(machineId, (obsBytes) => {
         if (ws.readyState === ws.OPEN && ws.bufferedAmount < POSE_BACKPRESSURE_BYTES) {
           ws.send(obsBytes, { binary: true });
@@ -477,6 +503,7 @@ export function attachUpgrade(server, ctx) {
       // Drop stale pose frames for slow browser clients instead of building latency
       if (ws.bufferedAmount > POSE_BACKPRESSURE_BYTES) return;
       ws.send(JSON.stringify(poseFrame));
+      if (poseFrame?.type === 'proving_closed') ws.close(1000, 'proving_closed');
     });
     const cleanup = () => {
       trackDel(poseBySite, site, ws);
@@ -498,15 +525,37 @@ export function attachUpgrade(server, ctx) {
 
       const ctrlMatch = CONTROL_PATH_RE.exec(urlObj.pathname);
       if (ctrlMatch) {
-        if (stage?.mode !== 'open') {
-          rejectUpgrade(socket, 409, 'Founder Mode');
-          return;
-        }
         let machineId;
         try {
-          machineId = decodeURIComponent(ctrlMatch[1]);
+          machineId = decodeURIComponent(ctrlMatch[2]);
         } catch {
           rejectUpgrade(socket, 400, 'Bad Request');
+          return;
+        }
+        // A live proving-ground session (server/v3/proving.js): its unguessable bubble id is the
+        // capability, so a browser or spectator may drive it in any world mode. It is never a
+        // Mars machine, and nothing it does is settled to the world.
+        if (isProvingId(machineId)) {
+          if (!bridge.provingBubbles?.has(machineId)) {
+            rejectUpgrade(socket, 404, 'Not Found');
+            return;
+          }
+          if ((ctrlByMachine.get(machineId)?.size ?? 0) >= MAX_CTRL_SOCKETS_PER_MACHINE) {
+            rejectUpgrade(socket, 429, 'Too Many Connections');
+            return;
+          }
+          controlWss.handleUpgrade(req, socket, head, (ws) => {
+            controlWss.emit('connection', ws, req, { machineId, proving: true });
+          });
+          return;
+        }
+        // Mars machines keep `/ws/v3/control/` and every check below.
+        if (ctrlMatch[1] !== 'control') {
+          rejectUpgrade(socket, 404, 'Not Found');
+          return;
+        }
+        if (stage?.mode !== 'open') {
+          rejectUpgrade(socket, 409, 'Founder Mode');
           return;
         }
         const auth = authenticateUpgradeRequest(store, req, urlObj);
@@ -541,7 +590,8 @@ export function attachUpgrade(server, ctx) {
           return;
         }
         const validSites = stage?.v3?.siteIds?.() ?? SITES;
-        if (!validSites.includes(site)) {
+        const proving = isProvingId(site);
+        if (proving ? !bridge.provingBubbles?.has(site) : !validSites.includes(site)) {
           rejectUpgrade(socket, 404, 'Unknown Site');
           return;
         }

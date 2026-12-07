@@ -11,6 +11,9 @@ import {
   adfQuatToZUp,
   jointToSI,
   actuatedJoints,
+  normalizeWheelFriction,
+  tireSolref,
+  TIRE_SOLIMP,
 } from '../v3/contract.js';
 import { jacobiEigen3x3, mat3ToQuatWxyz, rotateInertia3x3 } from '../cad/inertia.js';
 import { composeTransform, invertTransform, mat3Vec } from '../cad/kinematics.js';
@@ -92,6 +95,67 @@ function computeRelativeJointBodyPose(joint) {
   };
 }
 
+/** Passive joint attributes: damping, spring stiffness, spring neutral (rad or m) and armature. */
+function passiveJointAttrs(joint, jsi) {
+  let out = '';
+  if (joint.joint_damping !== undefined) out += ` damping="${fmt(jsi.joint_damping)}"`;
+  if (joint.joint_stiffness !== undefined) out += ` stiffness="${fmt(jsi.joint_stiffness)}"`;
+  if (joint.springref !== undefined) out += ` springref="${fmt(jsi.springref_si)}"`;
+  if (joint.armature !== undefined) out += ` armature="${fmt(jsi.armature)}"`;
+  return out;
+}
+
+/**
+ * Contact attributes for the collision geoms of every link driven by a `wheel_drive` component:
+ * tyre friction always, plus a compliant direct-form solref/solimp when the tyre sets stiffness
+ * or damping. Keyed by link id; the first wheel_drive on a link wins.
+ */
+export function wheelContactAttrsByLink(design) {
+  const out = new Map();
+  for (const c of design?.components ?? []) {
+    if (!c || c.type !== 'wheel_drive' || typeof c.link !== 'string' || out.has(c.link)) continue;
+    let attrs = ` friction="${fmtVec(normalizeWheelFriction(c.friction))}"`;
+    const solref = tireSolref(c.tire_stiffness, c.tire_damping);
+    if (solref) attrs += ` solref="${fmtVec(solref)}" solimp="${fmtVec(TIRE_SOLIMP)}"`;
+    out.set(c.link, attrs);
+  }
+  return out;
+}
+
+function solAttrs(eq) {
+  let out = '';
+  if (Array.isArray(eq.solref)) out += ` solref="${fmtVec(eq.solref)}"`;
+  if (Array.isArray(eq.solimp)) out += ` solimp="${fmtVec(eq.solimp)}"`;
+  return out;
+}
+
+/**
+ * MJCF `<equality>` children for `design.equality` (ADF Y-up anchors/poses converted to Z-up).
+ * `prefix` namespaces body and joint names, as the multi-machine physics bubble does.
+ */
+export function equalityLinesMjcf(design, { prefix = '', indent = '    ' } = {}) {
+  const lines = [];
+  (design?.equality ?? []).forEach((eq, i) => {
+    const name = escXml(`${prefix}eq_${i}_${eq.type}`);
+    if (eq.type === 'connect') {
+      lines.push(`${indent}<connect name="${name}" body1="${escXml(prefix + eq.body1)}" body2="${escXml(prefix + eq.body2)}" anchor="${fmtVec(adfVecToZUp(eq.anchor))}"${solAttrs(eq)}/>`);
+    } else if (eq.type === 'joint') {
+      lines.push(`${indent}<joint name="${name}" joint1="${escXml(prefix + eq.joint1)}" joint2="${escXml(prefix + eq.joint2)}" polycoef="${fmtVec(eq.polycoef)}"${solAttrs(eq)}/>`);
+    } else if (eq.type === 'weld') {
+      let rel = '';
+      if (Array.isArray(eq.relpose) && eq.relpose.length === 7) {
+        const pz = adfVecToZUp(eq.relpose.slice(0, 3));
+        const q = eq.relpose.slice(3, 7);
+        const n = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+        const qz = adfQuatToZUp(q.map((v) => v / n));
+        rel = ` relpose="${fmtVec([...pz, ...qz])}"`;
+      }
+      lines.push(`${indent}<weld name="${name}" body1="${escXml(prefix + eq.body1)}" body2="${escXml(prefix + eq.body2)}"${rel}${solAttrs(eq)}/>`);
+    }
+  });
+  return lines;
+}
+
 /**
  * Emit a complete MuJoCo 4.1 MJCF XML string for an evaluated `adf/1` design.
  *
@@ -128,6 +192,8 @@ export function exportAdf1ToMjcf(resolved, stats, options = {}) {
     }
     return name;
   };
+
+  const wheelContact = wheelContactAttrsByLink(resolved);
 
   // Pre-collect visual and convex-hull mesh assets
   const visualGeomsByLink = new Map();
@@ -201,7 +267,11 @@ export function exportAdf1ToMjcf(resolved, stats, options = {}) {
       ];
       cGeoms.push(`<geom class="collision" name="${escXml(link.id)}_col_0" type="box" pos="${fmtVec(center)}" size="${fmtVec(hs)}"/>`);
     }
-    collisionGeomsByLink.set(link.id, cGeoms);
+    const contactAttrs = wheelContact.get(link.id);
+    collisionGeomsByLink.set(
+      link.id,
+      contactAttrs ? cGeoms.map((g) => g.replace(/\/>$/, `${contactAttrs}/>`)) : cGeoms,
+    );
   }
 
   // Recursive body tree emission
@@ -224,7 +294,7 @@ export function exportAdf1ToMjcf(resolved, stats, options = {}) {
         const jType = incomingJoint.type === 'prismatic' ? 'slide' : 'hinge';
         const limited = rel.jsi.limits_si !== null;
         const rangeAttr = limited ? ` limited="true" range="${fmt(rel.jsi.limits_si[0])} ${fmt(rel.jsi.limits_si[1])}"` : ' limited="false"';
-        const dampAttr = rel.jsi.joint_damping > 0 ? ` damping="${fmt(rel.jsi.joint_damping)}"` : '';
+        const dampAttr = passiveJointAttrs(incomingJoint, rel.jsi);
         const axisAttr = rel.jointAxisInChildZUp ? ` axis="${fmtVec(rel.jointAxisInChildZUp)}"` : ' axis="0 0 1"';
         jointLine = `${indent}  <joint name="${escXml(incomingJoint.id)}" type="${jType}" pos="${fmtVec(rel.jointPosInChildZUp)}"${axisAttr}${rangeAttr}${dampAttr}/>`;
       }
@@ -315,6 +385,11 @@ export function exportAdf1ToMjcf(resolved, stats, options = {}) {
     parts.push(emitBody(rootLink.id, null, '    '));
   }
   parts.push('  </worldbody>');
+
+  const eqLines = equalityLinesMjcf(resolved);
+  if (eqLines.length > 0) {
+    parts.push('  <equality>', ...eqLines, '  </equality>');
+  }
 
   if (actuatorLines.length > 0) {
     parts.push('  <actuator>');

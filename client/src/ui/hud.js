@@ -19,12 +19,17 @@
 
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
-export function createHud(root, { onAccount, onBack }) {
+export function createHud(root, { onAccount, onBack, onProving }) {
   const hud = el('div', 'hud');
   const tl = el('div', 'tl'), tr = el('div', 'tr'), bl = el('div', 'bl'), br = el('div', 'br'), hint = el('div', 'hint');
   const up = el('div', 'br up');
   hud.append(tl, tr, bl, up, br, hint);
   root.append(hud);
+  const proving = onProving ? el('button', 'btn quiet', 'PROVING') : null;
+  if (proving) {
+    proving.onclick = () => onProving();
+    tr.append(proving);
+  }
   const account = el('button', 'btn quiet');
   account.onclick = () => onAccount();
   tr.append(account);
@@ -67,6 +72,7 @@ export function createHud(root, { onAccount, onBack }) {
   return {
     el: hud,
     account(text) { account.textContent = text; },
+    provingActive(active) { if (proving) proving.hidden = !!active; },
     set(cfg = {}) {
       document.body.classList.toggle('theme-light', cfg.theme === 'light');
       tl.replaceChildren(); bl.replaceChildren(); br.replaceChildren(); statEls.clear(); subEl = null;

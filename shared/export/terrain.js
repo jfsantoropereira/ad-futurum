@@ -6,6 +6,8 @@ import {
   VOXEL_M,
   CHUNK_SIZE,
   CHUNK_WORLD_M,
+  LEGACY_VOXEL_M,
+  LEGACY_CHUNK_WORLD_M,
   isSolidVoxel,
   voxelIdToMaterialName,
   decodeChunkRLE,
@@ -47,8 +49,12 @@ function usdIdent(s, fallback = 'MarsTerrain') {
 }
 
 /**
- * Decode RLE voxel chunks (as returned by `stage.voxelsText` / `shared/voxels.js`)
- * into world-space ADF Y-up solid voxel boxes clipped to `(center, radius_m)`.
+ * Decode voxel chunks (as returned by `stage.voxelsText` / `shared/voxels.js`)
+ * into world-space ADF Y-up solid boxes clipped to `(center, radius_m)`.
+ * v2 chunks (smooth 0.25 m SDF, 4 m): every solid sample that carries its own
+ * material (placed blocks, fill, marks) becomes a 0.25 m box centred on the
+ * sample; virgin ground is left to the heightfield. Legacy v1 chunks (0.5 m
+ * material bytes, 8 m) give a 0.5 m box per solid byte, as before.
  * Merges contiguous X-runs within each (y, z) row to keep box counts compact.
  */
 export function extractVoxelBoxesFromChunks(chunks, center = [0, 0], radius_m = 16, maxBoxes = 512) {
@@ -59,32 +65,46 @@ export function extractVoxelBoxesFromChunks(chunks, center = [0, 0], radius_m = 
 
   for (const ch of chunks) {
     if (boxes.length >= maxBoxes) break;
-    const raw = ch.data instanceof Uint8Array
-      ? ch.data
-      : typeof ch.rle === 'string'
-        ? decodeChunkRLE(base64ToRle(ch.rle))
-        : null;
-    if (!raw || raw.length !== CHUNK_SIZE ** 3) continue;
+    let decoded = null;
+    try {
+      if (ch.sdf && ch.data) decoded = { version: 2, sdf: ch.sdf, data: ch.data };
+      else if (ch.data instanceof Uint8Array) decoded = { version: 1, data: ch.data };
+      else if (typeof ch.rle === 'string') decoded = decodeChunkRLE(base64ToRle(ch.rle));
+      else if (ch.rle instanceof Uint8Array) decoded = decodeChunkRLE(ch.rle);
+      else if (typeof ch.b64 === 'string') decoded = decodeChunkRLE(base64ToRle(ch.b64));
+    } catch {
+      decoded = null;
+    }
+    if (!decoded || decoded.data.length !== CHUNK_SIZE ** 3) continue;
+    const v2 = decoded.version === 2;
+    if (v2 && decoded.sdf.length !== CHUNK_SIZE ** 3) continue;
+    const cell = v2 ? VOXEL_M : LEGACY_VOXEL_M;
+    const chunkM = v2 ? CHUNK_WORLD_M : LEGACY_CHUNK_WORLD_M;
+    // v2 samples sit on lattice nodes, so their boxes are centred there; v1 voxels span [i, i + 1).
+    const shift = v2 ? 0 : 0.5;
+    const solidAt = v2
+      ? (i) => decoded.sdf[i] < 0 && isSolidVoxel(decoded.data[i])
+      : (i) => isSolidVoxel(decoded.data[i]);
 
-    const baseX = ch.cx * CHUNK_WORLD_M;
-    const baseY = ch.cy * CHUNK_WORLD_M;
-    const baseZ = ch.cz * CHUNK_WORLD_M;
+    const baseX = ch.cx * chunkM;
+    const baseY = ch.cy * chunkM;
+    const baseZ = ch.cz * chunkM;
 
     for (let ly = 0; ly < CHUNK_SIZE && boxes.length < maxBoxes; ly++) {
-      const wy = baseY + (ly + 0.5) * VOXEL_M;
+      const wy = baseY + (ly + shift) * cell;
       for (let lz = 0; lz < CHUNK_SIZE && boxes.length < maxBoxes; lz++) {
-        const wz = baseZ + (lz + 0.5) * VOXEL_M;
+        const wz = baseZ + (lz + shift) * cell;
         let runStart = -1;
         let runMat = 0;
         const flushRun = (lxEnd) => {
           if (runStart < 0) return;
           const runLen = lxEnd - runStart;
-          const wx = baseX + (runStart + runLen * 0.5) * VOXEL_M;
+          const wx = baseX + (runStart + runLen * 0.5 - 0.5 + shift) * cell;
           const dx = wx - cx, dz = wz - cz;
           if (dx * dx + dz * dz <= r2) {
             boxes.push({
               pos: [wx, wy, wz],
-              size: [runLen * VOXEL_M, VOXEL_M, VOXEL_M],
+              size: [runLen * cell, cell, cell],
               material: voxelIdToMaterialName(runMat),
             });
           }
@@ -93,8 +113,9 @@ export function extractVoxelBoxesFromChunks(chunks, center = [0, 0], radius_m = 
         };
 
         for (let lx = 0; lx < CHUNK_SIZE; lx++) {
-          const id = raw[(ly << 8) | (lz << 4) | lx];
-          if (isSolidVoxel(id)) {
+          const i = (ly << 8) | (lz << 4) | lx;
+          if (solidAt(i)) {
+            const id = decoded.data[i];
             if (runStart < 0) {
               runStart = lx;
               runMat = id;

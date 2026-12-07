@@ -200,10 +200,13 @@ export async function create(ctx) {
   // The founder's machines (machines.js): drawn with the base, where the engine says they are. `follow` is one the camera stays with.
   let machines = null, follow = null, followWord = '', landed = null;
   function crew(placed, id) {
+    landed?.dispose();
     if (machines) { scene.remove(machines.group); machines.dispose(); }
-    landed?.dispose(); landed = placed ? createLanded({ site: id, terrain, base: placed, time: () => machines?.time(), light: () => (look ? rig : null) }) : null; econ.setLanded(landed);
-    machines = placed ? createMachines({ site: id, terrain, base: placed, ...landed?.tee }) : null;
+    landed = placed ? createLanded({ site: id, terrain, base: placed, time: () => machines?.time(), light: () => (look ? rig : null), v3: () => machines }) : null;
+    econ.setLanded(landed);
+    machines = placed ? createMachines({ site: id, terrain, base: placed, enableV3Poses: true, ...landed?.tee }) : null;
     if (machines) { scene.add(machines.group); machines.setLighting(look ? rig : null); }
+    if (landed) landed.setLighting?.(look ? rig : null);
     follow = null;
   }
   let enterToken = 0, entered = false, clockTimer = 0, lightTheme = null;
@@ -249,7 +252,7 @@ export async function create(ctx) {
   function applyLook(preset) {
     look = preset;
     if (!preset) {
-      if (rig?.look) { rig.setLook(null); terrain?.setLighting(null); base?.setLighting(null); machines?.setLighting(null); sky.setLighting(null); markers.setLighting(null); }
+      if (rig?.look) { rig.setLook(null); terrain?.setLighting(null); base?.setLighting(null); machines?.setLighting(null); landed?.setLighting?.(null); sky.setLighting(null); markers.setLighting(null); }
       rover?.setLighting(null);
       return;
     }
@@ -260,6 +263,7 @@ export async function create(ctx) {
     terrain.setLighting(rig);
     base?.setLighting(rig);
     machines?.setLighting(rig);
+    landed?.setLighting?.(rig);
     markers.setLighting(rig);
     rover?.setLighting(rig);
     if (groundFor !== terrain) { rig.setGround(bakeGround); groundFor = terrain; }
@@ -820,6 +824,10 @@ export async function create(ctx) {
     get landed() { return landed; },
     get markers() { return markers; },
     get rover() { return rover; },
+    /** Read-only observability for articulated `adf/1` V3 pose streaming (zero UI chrome). */
+    v3PosesStats: () => machines?.v3Poses?.stats ?? null,
+    v3MachineInfo: (id) => machines?.v3Poses?.getMachineInfo?.(id) ?? null,
+    v3AttachedIds: () => machines?.v3Poses?.listAttached?.() ?? [],
     /** A machine on the site driven by hand: { id, isOwner } or null; and the way in and out (what DRIVE does). */
     get liveDrive() { return live && { id: live.id, isOwner: live.isOwner }; },
     startLiveDrive, stopLiveDrive: () => rover?.exit?.(),
@@ -1050,7 +1058,17 @@ export async function create(ctx) {
       camera.updateProjectionMatrix();
     },
   };
-  const debugHandle = { get terrain() { return terrain; }, get machines() { return machines; }, get camera() { return camera; }, get scene() { return scene; }, orbit };
+  const debugHandle = {
+    get terrain() { return terrain; },
+    get machines() { return machines; },
+    get landed() { return landed; },
+    get camera() { return camera; },
+    get scene() { return scene; },
+    orbit,
+    v3PosesStats: () => machines?.v3Poses?.stats ?? null,
+    v3MachineInfo: (id) => machines?.v3Poses?.getMachineInfo?.(id) ?? null,
+    v3AttachedIds: () => machines?.v3Poses?.listAttached?.() ?? [],
+  };
   if (typeof window !== 'undefined' && (import.meta.env?.DEV || /[?&]debug=1\b/.test(`${location.search}${location.hash}`))) {
     window.__adfMars = debugHandle;
   }

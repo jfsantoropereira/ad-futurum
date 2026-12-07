@@ -2,13 +2,18 @@ import { REFINING_RECIPES } from '../shared/refining.js';
 import { isFluid, isSolidResource } from '../shared/resources.js';
 import { EPS, hopperSpace } from '../shared/sim/model.js';
 import { actionProblem, clip, programProblem } from '../shared/sim/explain.js';
-import { point, PROGRAM_LIMITS, validateProgram } from '../shared/sim/program.js';
+import { point, PROGRAM_LIMITS, STOP_REASONS, validateProgram } from '../shared/sim/program.js';
 import { publicState } from '../shared/sim/state.js';
 import { PUBLIC } from '../shared/constants.js';
 import { CELL_M } from '../shared/ground.js';
 import { buildRefusal } from './world-fab.js';
 import { refineRefusal } from './world-refine.js';
 import { ownLand } from './world-dig.js';
+
+// Steps an `adf/1` vehicle runs in a live MuJoCo bubble, and the ways the physics can end
+// one early. A program may handle these in a step's `on` map like any other stop reason.
+export const PHYSICAL_STEPS = Object.freeze(['go_to', 'drive', 'dig', 'dump', 'grade']);
+export const PHYSICAL_FAILURES = Object.freeze(['stalled', 'high_centered', 'tipped', 'browned_out']);
 
 export function validBuild(action, handlers = false) {
   return action?.kind === 'build' && !Array.isArray(action) && typeof action.design_id === 'string' && /^[0-9a-f]{12}$/.test(action.design_id) &&
@@ -231,13 +236,26 @@ export function validateWorldProgram(program, options) {
     return list.map((step) => {
       if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
       let checked = step;
+      const physical = PHYSICAL_STEPS.includes(step.kind);
       if (validBuild(step, true) || validRefine(step, true) || validEscapeDig(step, true)) {
         hasWorldAction = true;
         checked = { kind: 'go_to', pos: [0, 0], ...(step.on !== undefined && { on: step.on }) };
       }
-      if (checked.on && typeof checked.on === 'object' && !Array.isArray(checked.on)) checked = {
-        ...checked, on: Object.fromEntries(Object.entries(checked.on).map(([why, branch]) => [why, steps(branch, depth + 1)])),
-      };
+      if (checked.on && typeof checked.on === 'object' && !Array.isArray(checked.on)) {
+        // A physical failure is checked as a spare stop reason, so the shared validator
+        // judges the step and its branch as it would any other fallback.
+        const spare = STOP_REASONS.filter((why) => !Object.hasOwn(checked.on, why));
+        checked = {
+          ...checked, on: Object.fromEntries(Object.entries(checked.on).map(([why, branch]) => {
+            let key = why;
+            if (physical && PHYSICAL_FAILURES.includes(why) && spare.length) {
+              key = spare.shift();
+              hasWorldAction = true;
+            }
+            return [key, steps(branch, depth + 1)];
+          })),
+        };
+      }
       if (checked.kind === 'repeat') return { ...checked, steps: steps(checked.steps, depth + 1) };
       if (checked.kind === 'if') return { ...checked, then: steps(checked.then, depth + 1), else: steps(checked.else, depth + 1) };
       return checked;

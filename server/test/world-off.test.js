@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import test from 'node:test';
-import { fixture, sample } from './fixture.js';
+import { fixture, sample, sampleAdf1 } from './fixture.js';
 
 async function tools(url, token) {
   const client = new Client({ name: 'world-test', version: '1' });
@@ -19,7 +19,7 @@ test('ADF_WORLD=off: the server runs without the engine’s routes, tools and sc
   const { token } = await server.signup('OFFPLAYER');
   // The rest of the game.
   assert.equal((await server.json('/api/world')).season, 1);
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sample } });
+  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } });
   assert.equal(typeof design.id, 'string');
   assert.ok(Array.isArray((await server.json('/api/sites/jezero/placements')).placements));
   assert.ok(JSON.stringify(await server.json('/api/me', { token })).includes('OFFPLAYER'));
@@ -48,7 +48,7 @@ test('with the engine on: land over HTTP and MCP, the development plot, and limi
   const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
   const server = await fixture(t, { worldProviders: new Map([['jezero', flat], ['korolev', flat]]) });
   const { token } = await server.signup('LANDER'), other = await server.signup('NEIGHBOUR');
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sample } });
+  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: { ...sample, kind: 'machine' } } });
   // Nobody has land until a ship lands. The development route grants a test plot, with or without a thing on it.
   assert.deepEqual(await server.json('/api/sites/jezero/claims', { method: 'POST', token, body: { from: [3000, 3000], to: [3050, 3050] } }, 404), { error: 'not_found' });
   const placed = await server.json('/api/sites/jezero/test-placement', { method: 'POST', token, body: { design_id: design.id, pos: [3000, 3000], plot: { pos: [3000, 3000] } } }, 201);

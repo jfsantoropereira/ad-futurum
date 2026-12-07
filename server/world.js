@@ -8,7 +8,8 @@ import { biteBounds, CELL_M, createGround, encodeTile } from '../shared/ground.j
 import { addOre, isMineralKey, MINERAL_KEYS, MINERALS, oreFromSoil, sanitizeOre, stockMass_kg, subtractOre, takeOreShare } from '../shared/resources.js';
 import { createSiteMineralMap } from '../shared/terrain/minerals.js';
 import { lattice, LATTICE_M, terrainProvider } from '../shared/sim/terrain.js';
-import { CHUNK_SIZE, createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, isSolidVoxel, rleToBase64, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
+import { CHUNK_SIZE, createVoxelWorld, encodeChunkRLE, estimateShapeVoxels, rleToBase64, SDF_BAND_M, VOXEL_M, VOXEL_MAT } from '../shared/voxels.js';
+import { extractPhysicsTerrainPatch, MAX_PATCH_GRID } from '../shared/terrain/patch.js';
 import { Heap } from '../shared/sim/heap.js';
 import { driveRates, EPS, hopperSpace, machineModel, massOf, soilDensity, volumeOf } from '../shared/sim/model.js';
 import { point, PROGRAM_LIMITS, thingId, validAction } from '../shared/sim/program.js';
@@ -25,7 +26,7 @@ import { chargeRecord, energyDeliveryRecord, machineMeter, sourceMeter } from '.
 import { bankSupply, buildRounds, dischargeRoom, energyAt, generatorOutput, isBank, isGenerator, legSources, legacyBankEnergy, PUBLIC_MODEL, publicRules, solSpans, trackPower, untrackPower } from './world-power.js';
 import { resolveRateScale, scalePowerModel } from './world-rates.js';
 import { gridOwner } from './grid-config.js';
-import { commandProblem, fallback, finishAction, instruction, targetProblem, validBuild, validEscapeDig, validRefine, validateWorldProgram, worldProgramProblem } from './world-program.js';
+import { commandProblem, fallback, finishAction, instruction, PHYSICAL_FAILURES, PHYSICAL_STEPS, targetProblem, validBuild, validEscapeDig, validRefine, validateWorldProgram, worldProgramProblem } from './world-program.js';
 import { Reach } from './world-reach.js';
 import { makeScanner, SCAN_ANY, scanGrid } from './world-scan.js';
 import { BUDGET, Scheduler } from './world-sched.js';
@@ -84,6 +85,10 @@ const MAX_CLOCK_JUMP_MS = 5000;
 const LANDING_GRACE_MS = 60000;
 // Forecasts in a row that plan nothing before a machine stops with a reason.
 const STALL_LIMIT = 4;
+// An `adf/1` vehicle's physical step (go_to, dig, dump, grade) runs in a MuJoCo bubble, never
+// on the kinematic planner. The world holds it in place this long at a time while the bubble
+// works; a hold that runs out is planned again, which asks the physics driver once more.
+const PHYSICS_HOLD_MS = 30000;
 const BOOKS_ATTEMPTS = 4;
 const DEADLINE_RETRY_MS = 250, DEADLINE_RETRY_MAX_MS = 60000;
 const deadlineKey = (id, due) => JSON.stringify([id, due]);
@@ -109,9 +114,16 @@ const join = (a, b) => a ? [
 const last = (plan) => plan?.at(-1);
 
 // What one voxel edit or read may cover: span, voxels, vertical band around surface, and chunk caps.
+// The SDF samples are 0.25 m (1/64 m3) and the chunks 4 m: each is an eighth of the 0.5 m voxels
+// and 8 m chunks these limits were first set for, so the counts are eight times those, for the
+// same ground: 32768 samples = 512 m3 an edit (was 4096 x 0.125 m3); 216 chunks an edit = the
+// 27 8 m chunks (24 m cube) it was. A read is capped on size, not ground: a v2 chunk is 5-11 KB of
+// base64, so 1024 chunks is at most about 11 MB (4096 would be tens). A site is capped on memory
+// instead: a chunk holds 8 KB (sdf + data), so 32768 chunks is at most 256 MiB (16384 8 m chunks
+// of 4 KB were 64 MiB). Spans, radii and the height band are metres and stay as they were.
 export const VOXEL_LIMITS = {
-  span_m: 32, voxels: 4096, radius_m: 1024, height_m: 10000,
-  min_below_m: 64, max_above_m: 32, max_chunks_edit: 27, max_chunks_read: 512, max_site_chunks: 16384,
+  span_m: 32, voxels: 32768, radius_m: 1024, height_m: 10000,
+  min_below_m: 64, max_above_m: 32, max_chunks_edit: 216, max_chunks_read: 1024, max_site_chunks: 32768,
 };
 const PLACEABLE = Object.keys(VOXEL_MAT).filter((name) => VOXEL_MAT[name] >= 2).map((name) => name.toLowerCase());
 const VOXEL_SHAPES = ['box', 'sphere', 'cylinder', 'strip', 'cone', 'voxels'];
@@ -169,8 +181,9 @@ function voxelSpec(given, op) {
       return out;
     });
     box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    // Each listed sample is a 0.25 m cube about its node; the brush reaches the nodes beside it.
     for (const [vx, vy, vz] of spec.list) {
-      box = [Math.min(box[0], vx * VOXEL_M), Math.min(box[1], vy * VOXEL_M), Math.min(box[2], vz * VOXEL_M),
+      box = [Math.min(box[0], (vx - 1) * VOXEL_M), Math.min(box[1], (vy - 1) * VOXEL_M), Math.min(box[2], (vz - 1) * VOXEL_M),
         Math.max(box[3], (vx + 1) * VOXEL_M), Math.max(box[4], (vy + 1) * VOXEL_M), Math.max(box[5], (vz + 1) * VOXEL_M)];
     }
   }
@@ -376,6 +389,8 @@ export async function makeWorld(store, providers, {
   const models = new Map(), sites = new Map(), things = new Map(), rejected = new Set();
   const legacySites = new Map(), drafts = new Map(), pages = new Map();
   const socketLegs = new Set();
+  // design id -> whether it is an `adf/1` vehicle; the physics drivers told of its steps.
+  const adf1Designs = new Map(), physicsDrivers = new Set();
   const books = new Map(), meterFailures = new Map();
   const deferred = new Map(db.deadlineFailures());
   let quoting;
@@ -910,6 +925,8 @@ export async function makeWorld(store, providers, {
     const ground = createGround({ ...lattice(provider), minerals });
     const meterStart = saved.meter_start ?? saved.meter_time ?? gap?.from ?? Math.min(boot, landingAt ?? boot, nextTimer()?.time ?? boot);
     const site = {
+      // The stones (shared/terrain/stones.js) a bubble collides with, when the provider has them.
+      stones: typeof given?.stones?.scatter === 'function' ? given.stones : null,
       id, founder, provider, minerals, owed: (owner, time) => owed(owner, id, time), socket, lessor, delivery, energyDelivery, programs: new Map(), terrain: { name, version, bounds: provider.bounds }, ground, model, things: new Map(), at: -Infinity,
       // Placements that take soil in and use it up, by ID: cubic metres a millisecond.
       feeds: new Map([...(feeds?.get(id) ?? [])].map(([key, kgPerHour]) => [key, kgPerHour / soilDensity('regolith') / 3600000])),
@@ -1020,23 +1037,86 @@ export async function makeWorld(store, providers, {
     site.voxels = createVoxelWorld(ground);
     site.voxelCache = new Map();
     const storedVoxels = db.voxels(id);
-    const corrupt = [];
-    for (const row of storedVoxels) {
+    // Rows written before the 0.25 m SDF (v1: 0.5 m materials, 8 m chunks, first byte 1) are
+    // split by loadChunk into 4 m chunks and stored again as v2 rows, the 8 m row deleted, in
+    // one transaction with the corrupt rows dropped. The 8 m and 4 m chunks share the table's
+    // keys, so every legacy row is read before any is rewritten, the deletions go first, and
+    // a v2 row (newer) wins over a legacy split at the same key. A second start finds only v2.
+    // A 0.5 m voxel put what bites made up to half a metre off the ground, so the columns under
+    // every legacy row are then laid from the ground again at 0.25 m (the sync keeps tunnels
+    // and placed walls), and what that changes is stored in the same transaction.
+    const isLegacy = (row) => row.data?.[0] === 1;
+    const drops = [], migrated = new Map(), legacyColumns = new Set();
+    let legacyRows = 0;
+    for (const row of [...storedVoxels.filter(isLegacy), ...storedVoxels.filter((row) => !isLegacy(row))]) {
+      const key = `${row.cx},${row.cy},${row.cz}`;
       try {
-        site.voxels.loadChunk({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: row.data });
-        site.voxelCache.set(`${row.cx},${row.cy},${row.cz}`, { rev: row.rev, b64: rleToBase64(row.data) });
+        const loaded = site.voxels.loadChunk({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: row.data });
+        if (isLegacy(row)) {
+          legacyRows++;
+          drops.push({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: null });
+          for (let i = 0; i < 2; i++) for (let k = 0; k < 2; k++) legacyColumns.add(`${2 * row.cx + i},${2 * row.cz + k}`);
+          for (const chunk of Array.isArray(loaded) ? loaded : loaded ? [loaded] : []) {
+            if (!chunk) continue;
+            chunk.rev = row.rev;
+            migrated.set(chunk.key ?? `${chunk.cx},${chunk.cy},${chunk.cz}`, chunk.rev);
+          }
+        } else {
+          migrated.delete(key);
+          site.voxelCache.set(key, { rev: row.rev, b64: rleToBase64(row.data) });
+        }
       } catch (err) {
         console.warn('world voxels: dropping corrupt chunk %s (%d,%d,%d): %s', id, row.cx, row.cy, row.cz, err.message);
-        corrupt.push({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: null });
+        drops.push({ cx: row.cx, cy: row.cy, cz: row.cz, rev: row.rev, rle: null });
+      }
+      await pause();
+    }
+    const rewrite = new Map(migrated);
+    const chunkM = CHUNK_SIZE * VOXEL_M;
+    for (const column of legacyColumns) {
+      const [cx, cz] = column.split(',').map(Number);
+      const synced = site.voxels.syncBounds(cx * chunkM, cz * chunkM, (cx + 1) * chunkM - VOXEL_M, (cz + 1) * chunkM - VOXEL_M, ground);
+      for (const key of synced.touchedChunks) if (!rewrite.has(key)) rewrite.set(key, null);
+      await pause();
+    }
+    // Ground a bite moved by less than a 0.5 m voxel left no legacy row at all: every edited
+    // ground tile is laid again too, one tile a step so a large site still yields.
+    if (legacyRows) {
+      for (const tile of ground.tileRefs()) {
+        const synced = site.voxels.syncFromGroundTiles([tile], ground);
+        for (const key of synced.touchedChunks) if (!rewrite.has(key)) rewrite.set(key, null);
+        await pause();
       }
     }
-    if (corrupt.length) store.stageTransaction(() => db.writeVoxels(id, corrupt));
+    const siteSeq = db.sequence(id);
+    const rewrites = [];
+    for (const [key, rev] of rewrite) {
+      const [cx, cy, cz] = key.split(',').map(Number);
+      const chunk = site.voxels.getChunk(cx, cy, cz);
+      const chunkRev = rev ?? siteSeq;
+      if (!chunk) {
+        // Back to virgin ground (a split equal to it, or one the sync laid flat): no row.
+        site.voxelCache.delete(key);
+        rewrites.push({ cx, cy, cz, rev: chunkRev, rle: null });
+        continue;
+      }
+      chunk.rev = chunkRev;
+      const rle = encodeChunkRLE(chunk);
+      rewrites.push({ cx, cy, cz, rev: chunkRev, rle });
+      site.voxelCache.set(key, { rev: chunkRev, b64: rleToBase64(rle) });
+    }
+    // At boot nothing else should hold the store, but a migration must not fail on the 100 ms
+    // busy timeout of a turn's transaction: store.transaction waits as long as the store does.
+    if (drops.length || rewrites.length) (store.transaction ?? store.stageTransaction)(() => db.writeVoxels(id, [...drops, ...rewrites]));
+    if (legacyRows) console.warn('world voxels: %s: %d 8 m chunks stored again as %d 4 m chunks', id, legacyRows, rewrites.filter((r) => r.rle).length);
     if (!storedVoxels.length && ground.tileRefs().length) {
       const synced = site.voxels.syncFromGroundTiles(ground.tileRefs(), ground);
-      const rows = voxelRows(site, synced.touchedChunks, db.sequence(id)).rows;
+      const rows = voxelRows(site, synced.touchedChunks, siteSeq).rows;
       if (rows.length) store.stageTransaction(() => db.writeVoxels(id, rows));
       await pause();
     }
+    // Remember every moved ground column so later digs off spoil piles or refills back to virgin sync cleanly.
+    if (ground.tileRefs().length) site.voxels.seedGroundSeen(ground.tileRefs(), ground);
     const legacyFloor = db.legacyFloor(id);
     if (legacyFloor && latest <= boot - KEEP_STREAM_MS) {
       site.floor = Math.max(site.floor, legacyFloor);
@@ -1248,6 +1328,7 @@ export async function makeWorld(store, providers, {
       throw error;
     } finally { turn = null; }
     for (const [id, seq, time, json, box] of frames) stream.publish(id, seq, time, json, box);
+    tellPhysics(active.physicsNotes);
     if (active.wake) schedule();
     return result;
   }
@@ -1357,7 +1438,7 @@ export async function makeWorld(store, providers, {
         continue;
       }
       chunk.rev = rev;
-      const rle = encodeChunkRLE(chunk.data);
+      const rle = encodeChunkRLE(chunk);
       const b64 = rleToBase64(rle);
       site.voxelCache?.set(key, { rev, b64 });
       rows.push({ cx, cy, cz, rev, rle });
@@ -1367,11 +1448,16 @@ export async function makeWorld(store, providers, {
   }
 
   // Keep the chunks of every column a change in `box` ([x0, z0, x1, z1]) can
-  // reach, so a turn that fails puts them back as they were.
+  // reach, so a turn that fails puts them back as they were: signed distances and
+  // materials both. A brush writes up to SDF_BAND_M past its shape and loose ground
+  // slumps up to 6 m past a cut (shared/voxels.js SLUMP_MAX_MARGIN_M), a sample further.
   function guardVoxels(site, box) {
-    const pad = 2 * VOXEL_M, area = [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
+    const pad = 2 * VOXEL_M + SDF_BAND_M + 6 + VOXEL_M, area = [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad];
     const before = new Map();
-    for (const c of site.voxels.chunksInBox(...area)) before.set(c.key, { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, data: c.data.slice() });
+    for (const c of site.voxels.chunksInBox(...area)) {
+      before.set(c.key, { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, sdf: c.sdf.slice(), data: c.data.slice() });
+    }
+    const seenBefore = site.voxels.snapshotGroundSeen(...area);
     turn.undo.push(() => {
       for (const c of site.voxels.chunksInBox(...area)) {
         site.voxelCache?.delete(c.key);
@@ -1381,7 +1467,17 @@ export async function makeWorld(store, providers, {
         site.voxelCache?.delete(`${old.cx},${old.cy},${old.cz}`);
         site.voxels.loadChunk(old);
       }
+      site.voxels.restoreGroundSeen(seenBefore);
     });
+  }
+
+  // Where a dig's slump may reach for `owner`: ground the owner may work, by the rule the
+  // cut itself is checked with (FOUNDER may work its areas, closed ones included).
+  function mayChangeFor(site, owner) {
+    return (x0, z0, x1, z1) => {
+      const rect = [x0, z0, x1, z1];
+      return Boolean(site.land.mayWork(owner, rect)) && (owner === founder || !site.land.closedIn(owner, rect).length);
+    };
   }
 
   // The ground a bite can change, as shared/voxels.js works it out.
@@ -1837,6 +1933,7 @@ export async function makeWorld(store, providers, {
     changeOwner = false, holdBooks = false, saveBookProgram = false } = {}) {
     const id = thing?.id ?? removed;
     let prior = site.things.get(id);
+    physicsNote(prior, thing, removed);
     if (!holdBooks && powerChanged(prior, thing)) {
       if (prior) closeCharges(site, prior.id, time);
       const ownerPower = thing && site.power.get(thing.owner.id);
@@ -2119,7 +2216,8 @@ export async function makeWorld(store, providers, {
     return { ...valid, outcome: reason === 'done' ? valid.outcome : undefined, detail: detail ?? undefined, terminal_detail: undefined, replaced: undefined,
       program: null, due: null, reason, pc: 0, loops: {}, work: null,
       plan: null, lease: null, leaseParts: null, wait: null, terminal: null, resume: null, stall: 0, streak: 0, link: null,
-      visit: undefined, egress: undefined, fabrication: undefined, refining: undefined, driveCursors: undefined, routeCut: undefined };
+      visit: undefined, egress: undefined, fabrication: undefined, refining: undefined, driveCursors: undefined, routeCut: undefined,
+      physics: undefined };
   }
 
   function waitFor(thing, result, time) {
@@ -2144,12 +2242,96 @@ export async function makeWorld(store, providers, {
       ...(result.detail && { detail: result.detail }) };
   }
 
+  // ---- adf/1 vehicles: physical steps run in MuJoCo ----------------------------
+  // A machine built to an `adf/1` design (not a flyer or a structure). Grandfathered
+  // `adf/0` machines keep the kinematic planner.
+  function adf1Vehicle(thing) {
+    if (thing?.kind !== 'machine' || typeof thing.design_id !== 'string') return false;
+    let known = adf1Designs.get(thing.design_id);
+    if (known === undefined) {
+      let design = null;
+      try { design = db.design(thing.design_id); } catch { design = null; }
+      known = design?.format === 'adf/1' && design.kind !== 'flyer' && design.kind !== 'structure';
+      adf1Designs.set(thing.design_id, known);
+    }
+    return known;
+  }
+
+  function physicalStep(thing, step) {
+    return PHYSICAL_STEPS.includes(step?.kind) && adf1Vehicle(thing);
+  }
+
+  const roundCm = (v) => Math.round(v * 100) / 100 || 0;
+  // Where the bubble drives the machine, leg by leg: a dig or grade drives to its start and
+  // works along to its end; an escape dig digs its way towards the point.
+  function physicsLegs(step) {
+    const at = (p) => [roundCm(p[0]), roundCm(p[1])];
+    if ((step.kind === 'dig' || step.kind === 'grade') && point(step.from) && point(step.to)) {
+      return [{ pos: at(step.from), dig: false }, { pos: at(step.to), dig: true }];
+    }
+    if (step.kind === 'dig' && point(step.escape)) return [{ pos: at(step.escape), dig: true }];
+    return [{ pos: at(step.pos), dig: false }];
+  }
+
+  // The hold a physical step plans: a wait, with the step marked on the machine so the
+  // physics driver, and the bubble's answer, know which step it is.
+  function physicsWait(original, thing, step, t) {
+    const prev = original.physics;
+    thing.physics = prev && prev.pc === thing.pc && prev.kind === step.kind ? prev
+      : { key: `${thing.pc}@${t}`, pc: thing.pc, kind: step.kind, legs: physicsLegs(step), since: t };
+    return { wait: 'physics', until: t + PHYSICS_HOLD_MS,
+      detail: { step: step.kind, target: last(thing.physics.legs).pos, mode: 'stock_firmware' } };
+  }
+
+  // What the physics driver hears of a machine whose step began, or ended or was dropped.
+  function physicsNote(prior, thing, removedId) {
+    if (!physicsDrivers.size || !turn) return;
+    const id = thing?.id ?? removedId, before = prior?.physics, after = thing?.physics;
+    let note = null;
+    if (after && thing.wait?.reason === 'physics' && thing.program && (thing.wait !== prior?.wait || before?.key !== after.key)) {
+      note = physicsStart(thing);
+    } else if (before && (!after || after.key !== before.key)) {
+      note = { type: 'stop', machineId: id, siteId: prior.site, key: before.key, action: before.kind,
+        reason: !thing ? 'removed' : thing.reason ?? (thing.program ? 'next_step' : 'idle') };
+    }
+    if (note) (turn.physicsNotes ??= new Map()).set(id, note);
+  }
+
+  function physicsStart(thing) {
+    const { key, kind, legs, pc } = thing.physics, step = compiledStep(thing, pc);
+    // Copies: the driver must never hold the stored program or marker.
+    return { type: 'start', machineId: thing.id, siteId: thing.site, key, action: kind, mode: 'stock_firmware',
+      step: step ? JSON.parse(JSON.stringify(step)) : { kind }, legs: legs.map((l) => ({ pos: [...l.pos], dig: l.dig })),
+      targetPos: [...last(legs).pos] };
+  }
+
+  function compiledStep(thing, pc) {
+    try {
+      const probe = { ...thing, pc, loops: { ...thing.loops } };
+      return instruction(probe, model(thing.design_id), now(), new Map()).step ?? null;
+    } catch { return null; }
+  }
+
+  function tellPhysics(notes) {
+    if (!notes?.size || !physicsDrivers.size) return;
+    const list = [...notes.values()];
+    // After the commit, and never inside the caller's stack: a driver may write back.
+    queueMicrotask(() => {
+      for (const note of list) {
+        for (const driver of physicsDrivers) {
+          try { driver(note); } catch (error) { console.error('world physics driver:', error); }
+        }
+      }
+    });
+  }
+
   // Turn the program into the next plan: segments from `time` on, with the
   // ground they will change reserved.
   function* forecast(site, original, time, meter = { work: 0 }) {
     const spec = model(original.design_id);
     if (!spec.computer || !spec.linked) return stopped(original, !spec.computer ? 'no_computer' : 'no_link');
-    const thing = { ...original, loops: { ...original.loops }, work: original.work && { ...original.work } };
+    // Set again below only if this plan ends holding the machine for a physical step.
+    const thing = { ...original, loops: { ...original.loops }, work: original.work && { ...original.work }, physics: undefined };
     let startState = original.state;
     const ground = site.live.fork();
     let t = time, lease = null, candidate, wait = null, terminal = null, terminalDetail, steps = 0, deliver = null;
@@ -2225,6 +2407,9 @@ export async function makeWorld(store, providers, {
         const prevState = thing.state;
         result = yield* refineAction(planning, thing, spec, ins.step, t, segment);
         if (!plan.length && thing.state !== prevState) startState = thing.state;
+      } else if (ins.step && physicalStep(original, ins.step)) {
+        // Never the kinematic drive or dig: the machine waits where it is for its bubble.
+        result = plan.length ? { wait: 'plan_boundary' } : physicsWait(original, thing, ins.step, t);
       } else if (ins.step) result = (thing.fabricator_W || thing.refinery_W) && !['wait', 'transfer'].includes(ins.step.kind)
         ? { stop: 'not_a_machine' } : yield* planAction(planning, thing, spec, ins.step, t, visit);
       if (result.product) {
@@ -4530,13 +4715,13 @@ export async function makeWorld(store, providers, {
   function cachedChunkExport(site, c) {
     const hit = site.voxelCache.get(c.key);
     if (hit && hit.rev === c.rev) return { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, b64: hit.b64 };
-    const b64 = rleToBase64(encodeChunkRLE(c.data));
+    const b64 = rleToBase64(encodeChunkRLE(c));
     site.voxelCache.set(c.key, { rev: c.rev, b64 });
     return { cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev, b64 };
   }
 
-  // The voxel chunks round a point: every 8 m chunk that differs from the
-  // virgin ground, as RLE bytes in base64 (shared/voxels.js), by (cx, cy, cz).
+  // The voxel chunks round a point: every 4 m SDF chunk that differs from the
+  // virgin ground, as v2 RLE bytes in base64 (shared/voxels.js), by (cx, cy, cz).
   function voxelsText(id, pos, radius = 256) {
     const site = siteFor(id);
     needPoint(pos);
@@ -4548,9 +4733,10 @@ export async function makeWorld(store, providers, {
     let truncated = false;
     if (list.length > VOXEL_LIMITS.max_chunks_read) {
       truncated = true;
+      const chunkM = CHUNK_SIZE * VOXEL_M;
       list.sort((a, b) => {
-        const da = Math.hypot((a.cx + 0.5) * 8 - x, (a.cz + 0.5) * 8 - z);
-        const db = Math.hypot((b.cx + 0.5) * 8 - x, (b.cz + 0.5) * 8 - z);
+        const da = Math.hypot((a.cx + 0.5) * chunkM - x, (a.cz + 0.5) * chunkM - z);
+        const db = Math.hypot((b.cx + 0.5) * chunkM - x, (b.cz + 0.5) * chunkM - z);
         return da - db || a.cx - b.cx || a.cy - b.cy || a.cz - b.cz;
       });
       list = list.slice(0, VOXEL_LIMITS.max_chunks_read);
@@ -4592,7 +4778,10 @@ export async function makeWorld(store, providers, {
     return transact(() => {
       const seq = db.peekSeq();
       guardVoxels(site, [box[0], box[2], box[3], box[5]]);
-      const result = op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
+      // Soil that slumps after the cut stays on ground the caller may work, as the cut does.
+      const result = op === 'dig'
+        ? site.voxels.digRegion(spec, devPlacement ? {} : { mayChange: mayChangeFor(site, caller.id) })
+        : site.voxels.placeRegion(spec);
       const count = op === 'dig' ? result.removedCount : result.placedCount;
       if (count > VOXEL_LIMITS.voxels) badInput('spec', `changes ${count} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
       if (result.touchedChunks.length > VOXEL_LIMITS.max_chunks_edit) {
@@ -4610,7 +4799,8 @@ export async function makeWorld(store, providers, {
         chunks = deltas;
       }
       return { ok: true, seq: at, time, op, ...(op === 'dig' ? { removedCount: count } : { placedCount: count }),
-        volume_m3: result.volume_m3, ...(op === 'dig' && { materials: result.materials }), bounds: result.bounds, chunks };
+        volume_m3: result.volume_m3, ...(op === 'dig' && { materials: result.materials, slumped_m3: result.slumped_m3 ?? 0 }),
+        bounds: result.bounds, chunks };
     });
   }
 
@@ -4679,7 +4869,7 @@ export async function makeWorld(store, providers, {
       }
       const rect = [box[0], box[2], box[3], box[5]], owner = actor.owner.id;
       if (!site.land.mayWork(owner, rect) || owner !== founder && site.land.closedIn(owner, rect).length) refuse(403, 'forbidden');
-      out.push({ site, op: edit.op, spec, rect });
+      out.push({ site, op: edit.op, spec, rect, owner });
     }
     return out;
   }
@@ -4691,8 +4881,8 @@ export async function makeWorld(store, providers, {
     if (!prepared.length) return [];
     for (const { site, rect } of prepared) guardVoxels(site, rect);
     const bySite = new Map();
-    for (const { site, op, spec } of prepared) {
-      const result = op === 'dig' ? site.voxels.digRegion(spec) : site.voxels.placeRegion(spec);
+    for (const { site, op, spec, owner } of prepared) {
+      const result = op === 'dig' ? site.voxels.digRegion(spec, { mayChange: mayChangeFor(site, owner) }) : site.voxels.placeRegion(spec);
       const count = op === 'dig' ? result.removedCount : result.placedCount;
       if (count > VOXEL_LIMITS.voxels) badInput('voxelEdits', `changes ${count} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
       if (result.touchedChunks.length > VOXEL_LIMITS.max_chunks_edit) {
@@ -4750,6 +4940,9 @@ export async function makeWorld(store, providers, {
       // Work goes into the load the machine carries; survival heat does not.
       ...(original.kind === 'machine' && { pending_mJ: (settled.thing.pending_mJ ?? 0) + (kind === 'actuate' ? spent_mJ : 0) }),
     };
+    // A machine in the middle of its physical step stays held there, now at the bubble's pose:
+    // planned again every checkpoint, it would be billed for planning it never needed.
+    if (settled.thing.program) Object.assign(updated, physicsHold(updated, original, t));
     const rows = [...settled.meterRows];
     if ((spent_mJ > 0 || ms > 0) && t >= site.meterStart) {
       const from = Math.max(t0, site.meterStart);
@@ -4776,6 +4969,57 @@ export async function makeWorld(store, providers, {
       cut: cutoff,
     });
     return { thingId: original.id, thing: updated, spent_mJ, battery_mJ };
+  }
+
+  // The hold of a machine whose physical step is still running, from `t` at its new state;
+  // nothing when it was not held for one or the hold has run out (it then plans again).
+  function physicsHold(thing, original, t) {
+    const wait = original.wait;
+    if (!original.physics || wait?.reason !== 'physics' || original.terminal || !(wait.until > t) ||
+        last(original.plan)?.kind !== 'waiting') return {};
+    return { plan: [idling(thing, segment('waiting', t, wait.until - t, thing.state, thing.state, { reason: 'physics' }))],
+      wait, due: wait.until, physics: original.physics };
+  }
+
+  // The machine's physical step, checked before the bubble's answer is written to it.
+  function physicsSubject(machineId, key, t) {
+    const original = lookup(machineId);
+    if (!original.physics || !original.program) refuse(409, 'no_physics_step');
+    if (key !== undefined && key !== null && key !== original.physics.key) refuse(409, 'stale_step');
+    if (original.booksHold || original.designHold) refuse(409, 'held');
+    writable(t, original, original.program);
+    return original;
+  }
+
+  // Close the machine's hold at `t` with the bubble's last pose, ready for `next(row)` to
+  // decide what the program does now. One transaction; the next step is planned after it.
+  function endPhysicsStep(original, t, { pos, heading, payload } = {}, next) {
+    const site = siteFor(original.site), cutoff = Math.min(t, cutoffOf(original));
+    settleNow(site, original, cutoff);
+    const hasPos = v3Point(pos);
+    if (hasPos) {
+      const r = radiusOf(original, model(original.design_id));
+      const at = [roundMm(pos[0]), roundMm(pos[1])];
+      if (!site.land.mayEnter(original.owner.id, at[0], at[1], r) || blockedRoute(site, original, r, at, at, false)) refuse(409, 'blocked');
+    }
+    const changed = transact(() => {
+      const settled = finish(site, original, cutoff);
+      const end = settled.thing.state;
+      const state = {
+        ...end,
+        ...(hasPos && { pos: [roundMm(pos[0]), roundMm(pos[1])] }),
+        heading: v3Heading(heading, end.heading),
+        ...(payload !== undefined && payload !== null && { v3_payload: v3Payload(end.v3_payload, payload) }),
+      };
+      const base = { ...settled.thing, state, physics: undefined, wait: null, plan: null, due: t };
+      const row = next(base);
+      drafts.delete(original.id);
+      write(site, t, row, { ...settled, others: [...settled.others, ...unlink(site, original, cutoff)], cut: cutoff });
+      wakeWaiter(site, original.lease ?? original.wait?.box, t, original.id);
+      return row;
+    });
+    schedule();
+    return record(changed, t, original.owner);
   }
 
   // A thing whose plan has ended can be patched once the plan is closed; one
@@ -4942,6 +5186,67 @@ export async function makeWorld(store, providers, {
     // and Orch 4 (methalox flights) never need to edit server/world.js directly.
     v3: {
       siteIds: () => [...sites.keys()],
+      /** Whether the thing is a machine built to an `adf/1` design, whose physical steps run in MuJoCo. */
+      isAdf1Vehicle: (machineId) => adf1Vehicle(things.get(machineId)),
+      /** The physical step a machine is held for, `{ key, pc, kind, legs, since }`, or null. */
+      physicsStep(machineId) {
+        const thing = things.get(machineId);
+        return thing?.physics && thing.program ? { ...thing.physics, legs: thing.physics.legs.map((l) => ({ ...l, pos: [...l.pos] })) } : null;
+      },
+      /**
+       * Take the MuJoCo side of `adf/1` programs: `handler(note)` hears, after each commit,
+       * `{ type: 'start', machineId, siteId, key, action, mode, step, legs, targetPos }` when a
+       * machine begins (or, its hold run out, still waits for) a physical step, and
+       * `{ type: 'stop', machineId, siteId, key, action, reason }` when it no longer runs one
+       * (done, failed, cancelled, replaced, or on to a step that is not physical). Machines
+       * already waiting are told at once. Returns a function that removes the handler.
+       */
+      registerPhysicsDriver(handler) {
+        if (typeof handler !== 'function') badInput('handler', 'expected a function');
+        physicsDrivers.add(handler);
+        const waiting = [];
+        for (const thing of things.values()) {
+          if (thing.physics && thing.program && thing.wait?.reason === 'physics') waiting.push(physicsStart(thing));
+        }
+        if (waiting.length) {
+          queueMicrotask(() => {
+            if (!physicsDrivers.has(handler)) return;
+            for (const note of waiting) {
+              try { handler(note); } catch (error) { console.error('world physics driver:', error); }
+            }
+          });
+        }
+        return () => physicsDrivers.delete(handler);
+      },
+      /**
+       * The bubble reached the goal of the machine's physical step: the program moves on to its
+       * next step, planned at once. `key` (from the start note) refuses an answer for a step the
+       * machine has left. A pose given here is checked as a checkpoint's is.
+       */
+      completePhysicsStep(machineId, { key, pos, heading, payload } = {}) {
+        const t = now(), original = physicsSubject(machineId, key, t);
+        return endPhysicsStep(original, t, { pos, heading, payload }, (row) => {
+          finishAction(row);
+          return row;
+        });
+      },
+      /**
+       * The bubble found the machine cannot finish its physical step (`stalled`, `high_centered`,
+       * `tipped`, `browned_out`). The step's `on` fallback for that reason runs if it has one;
+       * otherwise the program stops with that reason, the machine where the physics left it.
+       */
+      failPhysicsStep(machineId, reason, detail = {}, { key } = {}) {
+        if (!PHYSICAL_FAILURES.includes(reason)) badInput('reason', `expected one of ${PHYSICAL_FAILURES.join(', ')}`);
+        const t = now(), original = physicsSubject(machineId, key, t);
+        const { kind, legs } = original.physics;
+        const why = { ...(isMap(detail) ? detail : {}), step: kind, target: last(legs).pos };
+        return endPhysicsStep(original, t, {}, (row) => {
+          const probe = { ...row, loops: { ...row.loops } };
+          const ins = instruction(probe, model(row.design_id), t, new Map());
+          if (ins.step && probe.pc === original.physics.pc && fallback(probe, ins.on, reason)) return probe;
+          return { ...stopped(row, reason, { ...why, at: row.state.pos }), terminal_detail: undefined };
+        });
+      },
       /** Whether a deal holds the thing where it is: `{ encumbered, reason: 'rented' | 'promised' | null }`. */
       isEncumbered: (thingId) => isEncumbered(thingId),
       siteThings(siteId, time = now()) {
@@ -5021,62 +5326,25 @@ export async function makeWorld(store, providers, {
         return committed;
       },
       /**
-       * The site's ground around (cx, cz) as a bubble should collide with it: a `grid` x `grid`
-       * lattice of surface heights (edits and digs included) over +-`halfExtentM`, row by row
-       * (z outer, x inner); `voxel_boxes`, the solid voxels placed above the natural ground
-       * there (a 1 m lattice can step over a 0.5 m block), as `{ pos, size }` in ADF Y-up
-       * metres (centre and full edge lengths, as physics-worker/mjcf_builder.py reads them),
-       * runs along +X merged, nearest first, at most 128; and `edited_chunks`, where edits are.
+       * The site's ground around (cx, cz) as a bubble should collide with it
+       * (shared/terrain/patch.js extractPhysicsTerrainPatch): surface heights (edits and digs
+       * included) on the 0.25 m lattice over +-`halfExtentM`, row by row (z outer, x inner),
+       * 129 x 129 for the default 16 m and at most 257 x 257; `rocks`, the site's stones down to
+       * 0.10 m as solid bodies; `sdf_meshes` and `sdf_masked_columns`, the smooth surface of the
+       * edited 4 m columns, which own collision there; `voxel_boxes` (empty, kept for old
+       * workers); and `edited_chunks`, where edits are. `grid`, if given, sets the step instead
+       * (2 * halfExtentM / (grid - 1)). The centre is put on the step's lattice: `origin`.
        */
-      getTerrainPatch(siteId, cx, cz, halfExtentM = 16, grid = 33) {
+      getTerrainPatch(siteId, cx, cz, halfExtentM = 16, grid) {
         const site = siteFor(siteId);
         if (!Number.isFinite(cx) || !Number.isFinite(cz)) badInput('pos', 'expected finite metres');
         const half = Math.min(256, Math.max(0.5, Number.isFinite(halfExtentM) ? halfExtentM : 16));
-        const n = Math.min(129, Math.max(2, Number.isSafeInteger(grid) ? grid : 33));
-        const step = (2 * half) / (n - 1);
-        const surface = typeof site.voxels?.columnSurfaceY === 'function'
-          ? (x, z) => site.voxels.columnSurfaceY(x, z)
-          : typeof site.ground?.heightAt === 'function' ? (x, z) => site.ground.heightAt(x, z) : (x, z) => site.provider.heightAt(x, z);
-        const heights = new Array(n * n);
-        for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-          const h = surface(cx - half + i * step, cz - half + j * step);
-          heights[j * n + i] = Number.isFinite(h) ? Math.round(h * 1000) / 1000 : 0;
-        }
-        const chunkM = CHUNK_SIZE * VOXEL_M;
-        const edited = site.voxels?.chunksInBox(cx - half, cz - half, cx + half, cz + half) ?? [];
-        const edited_chunks = edited.map((c) => ({
-          cx: c.cx, cy: c.cy, cz: c.cz, rev: c.rev ?? 0,
-          min: [c.cx * chunkM, c.cy * chunkM, c.cz * chunkM], max: [(c.cx + 1) * chunkM, (c.cy + 1) * chunkM, (c.cz + 1) * chunkM],
-        }));
-        const runs = [];
-        // A placed voxel is a solid override where the natural ground is air; dug cells and
-        // changed materials below the surface are already in the heights.
-        const placed = (vx, vy, vz, id) => isSolidVoxel(id) && !isSolidVoxel(site.voxels.virginVoxel(vx, vy, vz));
-        const inside = (lo, hi, c) => hi > c - half && lo < c + half;
-        for (const chunk of edited) {
-          if (!chunk.data) continue;
-          const bx = chunk.cx * CHUNK_SIZE, by = chunk.cy * CHUNK_SIZE, bz = chunk.cz * CHUNK_SIZE;
-          for (let ly = 0; ly < CHUNK_SIZE; ly++) for (let lz = 0; lz < CHUNK_SIZE; lz++) {
-            const vz = bz + lz;
-            if (!inside(vz * VOXEL_M, (vz + 1) * VOXEL_M, cz)) continue;
-            let start = -1;
-            for (let lx = 0; lx <= CHUNK_SIZE; lx++) {
-              const vx = bx + lx;
-              const solid = lx < CHUNK_SIZE && inside(vx * VOXEL_M, (vx + 1) * VOXEL_M, cx)
-                && placed(vx, by + ly, vz, chunk.data[(ly << 8) | (lz << 4) | lx]);
-              if (solid && start < 0) start = vx;
-              if (!solid && start >= 0) {
-                const x0 = start * VOXEL_M, x1 = vx * VOXEL_M, y0 = (by + ly) * VOXEL_M, z0 = vz * VOXEL_M;
-                const pos = [(x0 + x1) / 2, y0 + VOXEL_M / 2, z0 + VOXEL_M / 2];
-                runs.push({ pos, size: [x1 - x0, VOXEL_M, VOXEL_M], d: Math.hypot(pos[0] - cx, pos[2] - cz) });
-                start = -1;
-              }
-            }
-          }
-        }
-        const voxel_boxes = runs.sort((a, b) => a.d - b.d || a.pos[1] - b.pos[1] || a.pos[2] - b.pos[2] || a.pos[0] - b.pos[0])
-          .slice(0, 128).map(({ pos, size }) => ({ pos, size }));
-        return { site: site.id, origin: [cx, cz], half_extent_m: half, grid: n, step_m: step, heights, voxel_boxes, edited_chunks };
+        const stepM = Number.isSafeInteger(grid) && grid >= 2 ? (2 * half) / (Math.min(MAX_PATCH_GRID, grid) - 1) : VOXEL_M;
+        const heightAt = typeof site.ground?.heightAt === 'function' ? (x, z) => site.ground.heightAt(x, z) : site.provider.heightAt;
+        return extractPhysicsTerrainPatch({
+          siteId: site.id, heightAt, virginHeightAt: site.provider.heightAt, stones: site.stones, voxels: site.voxels,
+          cx, cz, halfExtentM: half, stepM,
+        });
       },
       /**
        * Validate whether `ownerId` may land a flyer at `pos` on `siteId` without colliding

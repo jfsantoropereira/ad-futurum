@@ -223,7 +223,7 @@ export function createTerrainModel(siteId, data) {
     /** The model as the engine's terrain provider. The engine asks at lattice nodes and keeps what it is told. */
     provider() {
       return { name: 'terrain-model', version: model.version, bounds: model.bounds, lat: model.lat, lon: model.lon,
-        heightAt, materialAt, iceAt, heights, materials, obstacles: model.obstacles, materialNames: MATERIALS, minerals };
+        heightAt, materialAt, iceAt, heights, materials, obstacles: model.obstacles, stones, materialNames: MATERIALS, minerals };
     },
   };
   return model;

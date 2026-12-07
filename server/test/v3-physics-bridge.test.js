@@ -912,6 +912,57 @@ test('solid voxel boxes from getTerrainPatch reach bubble_open; chunk descriptor
   assert.deepEqual(open.terrain.voxels, solid);
 });
 
+test('rocks, SDF meshes and masked columns from getTerrainPatch reach bubble_open; malformed ones are dropped', async (t) => {
+  const rock = { pos: [1, 0.2, 2], radii: [0.3, 0.2, 0.25], rot_rad: 1.5, tilt_rad: 0.1, euler_xyz: [0.1, 1.5, 0.05], kind: 0, material: 'rock' };
+  const slab = { pos: [3, 0.5, -1], radii: [2, 0.6, 1.5], rot_rad: 0, tilt_rad: 0, kind: 2, material: 'ice' };
+  const tri = { origin: [0, -4, 0], vertices: [0, 3, 0, 1, 3, 0, 0, 3, 1], faces: [0, 2, 1], material_hint: 'rock' };
+  const meshA = { key: '0,-1,0', ...tri }, meshB = { key: '0,0,0', ...tri, origin: [0, 0, 0] };
+  const goodOther = { key: '1,-1,0', ...tri, origin: [4, -4, 0] };
+  const brokenSibling = { key: '1,0,0', ...tri, origin: [4, 0, 0], faces: [0, 1, 7] };
+  const patch = {
+    origin: [2, 2], half_extent_m: 16, grid: 3, step_m: 16, heights: [0, 0, 0, 1, 1, 1, 2, 2, 2], voxel_boxes: [],
+    rocks: [rock, slab, { pos: [0, 0], radii: [1, 1, 1] }, { pos: [0, 0, 0], radii: [1, 0, 1] }, { pos: [0, 0, 0], radii: [1, 1, 1], kind: 7 },
+      { pos: [0, 0, 0], radii: [1, 1, 1], rot_rad: 'x' }, null],
+    sdf_meshes: [meshA, meshB, goodOther, brokenSibling, { key: '2,0,0', origin: [8, 0, 0], vertices: [0, 0, NaN], faces: [0, 0, 0] },
+      { key: '3,0,0', origin: [12, 0, 0], vertices: [0, 0, 0, 1, 0, 0], faces: [0, 1, 0] }, 'junk'],
+    sdf_masked_columns: [[0, 0], [0, 0], [1, 0], [2, 0], [3, 0], [9, 9], [0.5, 1], 'x'],
+  };
+  const cfg = terrainPatchToWorkerCfg(patch);
+  assert.equal(cfg.step_m, 16);
+  assert.equal(cfg.chunk_world_m, 4);
+  assert.deepEqual(cfg.heights, [[2, 2, 2], [1, 1, 1], [0, 0, 0]]);
+  assert.deepEqual(cfg.rocks, [rock, slab]);
+  // Column (1, 0) lost a mesh, so it is not masked and keeps none: the heightfield is its ground.
+  assert.deepEqual(cfg.sdf_masked_columns, [[0, 0]]);
+  assert.deepEqual(cfg.sdf_meshes, [meshA, meshB]);
+  // Sizes past what any site makes are dropped: a 25 m stone, a vertex 100 m from its chunk,
+  // a mesh of more triangles than a chunk holds.
+  const bounded = terrainPatchToWorkerCfg({ ...patch,
+    rocks: [rock, { ...slab, radii: [25, 1, 1] }],
+    sdf_meshes: [meshA, meshB, { ...goodOther, key: '1,-1,0', vertices: [0, 3, 0, 100, 3, 0, 0, 3, 1] },
+      { key: '2,0,0', origin: [8, 0, 0], vertices: tri.vertices, faces: new Array(3 * 32769).fill(0).map((_, i) => [0, 1, 2][i % 3]) }],
+    sdf_masked_columns: [[0, 0], [1, 0], [2, 0]] });
+  assert.deepEqual(bounded.rocks, [rock]);
+  assert.deepEqual(bounded.sdf_masked_columns, [[0, 0]]);
+  // A patch without the new fields still makes a config, with empty lists and the step from the grid.
+  const old = terrainPatchToWorkerCfg({ half_extent_m: 1, grid: 2, heights: [1, 2, 3, 4] });
+  assert.deepEqual([old.rocks, old.sdf_meshes, old.sdf_masked_columns, old.step_m], [[], [], [], 2]);
+
+  const { stage } = makeMockStage();
+  stage.v3.getTerrainPatch = (_site, x, z) => ({ ...patch, origin: [x, z] });
+  const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 0 });
+  t.after(() => bridge.close());
+  const mock = makeMockWorkerAdapter('w-r', 'x86_64');
+  bridge.registerWorker({ worker_id: 'w-r', arch: 'x86_64', capacity: 8, adapter: mock.adapter });
+  await bridge.wakeMachine('m-rocks');
+  const open = mock.rpcs.find((m) => m.type === 'bubble_open');
+  assert.deepEqual(open.terrain.rocks, [rock, slab]);
+  assert.deepEqual(open.terrain.sdf_meshes, [meshA, meshB]);
+  assert.deepEqual(open.terrain.sdf_masked_columns, [[0, 0]]);
+  assert.equal(open.terrain.chunk_world_m, 4);
+  assert.equal(open.terrain.step_m, 16);
+});
+
 test('founder mode refuses control-mode and control sockets; bodies and frames are allowlisted', async (t) => {
   const servers = [];
   t.after(async () => {

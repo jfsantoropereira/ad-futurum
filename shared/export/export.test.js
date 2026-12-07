@@ -2,12 +2,15 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import express from 'express';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   DEG_TO_RAD,
   actuatedJoints,
   jointToSI,
+  validateAdf1Structure,
 } from '../v3/contract.js';
-import { VOXEL_MAT, CHUNK_VOLUME, encodeChunkRLE, rleToBase64, localIndex } from '../voxels.js';
+import { VOXEL_MAT, CHUNK_VOLUME, encodeChunkRLE, rleToBase64, localIndex, createVoxelWorld } from '../voxels.js';
 import { evaluateAdf1WithCad } from '../cad/evaluate.js';
 import { closeCadPool } from '../cad/pool.js';
 import { makeSixLinkRoverAdf1 } from '../cad/rover-fixture.js';
@@ -183,6 +186,18 @@ describe('Orch 1: Pure-JS Robotics & Isaac Sim Exporters (MJCF, USDA/USDZ, URDF,
     const voxelBoxes = extractVoxelBoxesFromChunks(chunks, [2, 2], 12);
     assert.equal(voxelBoxes.length, 1, 'contiguous X-run of 3 rock voxels merges into 1 compact box');
     assert.equal(voxelBoxes[0].size[0], 1.5);
+    assert.deepEqual(voxelBoxes[0].pos, [1.75, 0.75, 1.25], 'legacy v1 chunk keeps its 0.5 m voxels in an 8 m chunk');
+
+    // A smooth v2 chunk: placed solid samples become 0.25 m boxes; virgin ground is the heightfield's.
+    const world = createVoxelWorld(() => 0);
+    world.placeRegion({ shape: 'voxels', list: [[4, 2, 4, 'concrete'], [5, 2, 4, 'concrete'], [6, 2, 4, 'concrete']] });
+    const v2Chunks = world.chunkEntries().map((c) => ({ cx: c.cx, cy: c.cy, cz: c.cz, rle: world.exportChunk(c.cx, c.cy, c.cz).b64 }));
+    const v2Boxes = extractVoxelBoxesFromChunks(v2Chunks, [1, 1], 12);
+    assert.equal(v2Boxes.length, 1, 'three placed samples in a row merge into one box');
+    assert.deepEqual(v2Boxes[0].size, [0.75, 0.25, 0.25]);
+    assert.deepEqual(v2Boxes[0].pos, [1.25, 0.5, 1]);
+    assert.equal(v2Boxes[0].material, 'concrete');
+    assert.deepEqual(extractVoxelBoxesFromChunks(world.chunkEntries(), [1, 1], 12), v2Boxes, 'raw chunks give the same boxes');
 
     const patch = sampleTerrainPatch({
       site: 'jezero',
@@ -350,5 +365,163 @@ describe('Orch 1: Pure-JS Robotics & Isaac Sim Exporters (MJCF, USDA/USDZ, URDF,
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+});
+
+const WORKER_PY = '/srv/workspaces/personal/scratch/adf-v3-worker-venv/bin/python';
+
+// Run a short Python snippet in the MuJoCo 4.1 worker venv with `text` on stdin.
+function runWorkerPy(code, text) {
+  const r = spawnSync(WORKER_PY, ['-I', '-c', code], { input: text, encoding: 'utf8', timeout: 60000 });
+  return { ok: r.status === 0, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
+}
+
+/** The evaluated 6-link rover with Stage 2 suspension fields, couplings and tyres added. */
+async function getSuspendedRover() {
+  const ev = await getEvaluatedRover();
+  const resolved = structuredClone(ev.resolved);
+  resolved.links.push({ id: 'shock', solids: [{ material: 'aluminum', cad: { op: 'box', size: [0.1, 0.3, 0.1] } }] });
+  const arm = resolved.joints.find((j) => j.id === 'j_arm_pitch');
+  Object.assign(arm, { joint_stiffness: 1200, springref: 30, armature: 0.08 });
+  resolved.joints.push({
+    id: 'j_shock', type: 'prismatic', parent: 'chassis', child: 'shock', parent_pos: [-0.6, -0.1, 0],
+    axis: [0, 1, 0], limits: [-0.1, 0.05], joint_stiffness: 9000, springref: 0.02, joint_damping: 300,
+  });
+  resolved.equality = [
+    { type: 'joint', joint1: 'j_scoop_curl', joint2: 'j_arm_pitch', polycoef: [0.1, -0.5, 0, 0, 0] },
+    { type: 'connect', body1: 'chassis', body2: 'scoop_bucket', anchor: [1.2, 0.3, 0.1], solref: [0.01, 1] },
+    { type: 'weld', body1: 'arm_boom', body2: 'scoop_bucket', relpose: [1.1, 0.2, 0.3, Math.SQRT1_2, 0, Math.SQRT1_2, 0], solimp: [0.9, 0.95, 0.001] },
+    { type: 'joint', joint1: 'j_wheel_fr', joint2: 'j_wheel_fl', polycoef: [0, 1, 0.2, 0, 0] },
+  ];
+  const wfl = resolved.components.find((c) => c.type === 'wheel_drive' && c.link === 'wheel_fl');
+  Object.assign(wfl, { friction: 0.9, tire_stiffness: 12000, tire_damping: 150 });
+  resolved.components.push(
+    { type: 'wheel_drive', link: 'wheel_fr', joint: 'j_wheel_fr', radius: 0.35, width: 0.24 },
+    { type: 'wheel_drive', link: 'wheel_rl', joint: 'j_wheel_rl', radius: 0.35, width: 0.24, friction: [1.1, 0.03, 0.01], tire_stiffness: 200000 },
+  );
+  const check = validateAdf1Structure(resolved);
+  assert.equal(check.ok, true, check.errors.join('; '));
+  assert.equal(check.warnings.length, 1, 'wheel_rl tyre must be capped');
+  return { ev, resolved };
+}
+
+describe('Stage 2: adf/1 suspension, equality and tyre export (MJCF, URDF, USD)', () => {
+  it('emits passive joint springs, equality constraints and tyre contact in MJCF that MuJoCo 4.1 compiles', async () => {
+    const { ev, resolved } = await getSuspendedRover();
+    const xml = exportAdf1ToMjcf(resolved, ev.stats, { linkMeshes: ev.link_meshes });
+    assert.equal(xml, exportAdf1ToMjcf(resolved, ev.stats, { linkMeshes: ev.link_meshes }), 'MJCF must be deterministic');
+
+    const armLine = xml.split('\n').find((l) => l.includes('<joint name="j_arm_pitch"'));
+    assert.match(armLine, / damping="2\.5" stiffness="1200" springref="0\.523599" armature="0\.08"\/>$/);
+    const shockLine = xml.split('\n').find((l) => l.includes('<joint name="j_shock"'));
+    assert.match(shockLine, /type="slide"/);
+    assert.match(shockLine, / damping="300" stiffness="9000" springref="0\.02"\/>$/);
+    const scoopLine = xml.split('\n').find((l) => l.includes('<joint name="j_scoop_curl"'));
+    assert.match(scoopLine, / damping="1"\/>$/);
+    assert.ok(!scoopLine.includes('stiffness='));
+
+    const eqBlock = xml.match(/<equality>\n([\s\S]*?)\n {2}<\/equality>/)?.[1];
+    assert.ok(eqBlock, 'missing <equality> block');
+    assert.deepEqual(eqBlock.split('\n').map((l) => l.trim()), [
+      '<joint name="eq_0_joint" joint1="j_scoop_curl" joint2="j_arm_pitch" polycoef="0.1 -0.5 0 0 0"/>',
+      '<connect name="eq_1_connect" body1="chassis" body2="scoop_bucket" anchor="1.2 -0.1 0.3" solref="0.01 1"/>',
+      '<weld name="eq_2_weld" body1="arm_boom" body2="scoop_bucket" relpose="1.1 -0.3 0.2 0.707107 0 0 0.707107" solimp="0.9 0.95 0.001"/>',
+      '<joint name="eq_3_joint" joint1="j_wheel_fr" joint2="j_wheel_fl" polycoef="0 1 0.2 0 0"/>',
+    ]);
+
+    const geomsOf = (link) => xml.split('\n').filter((l) => l.includes('class="collision"') && l.includes(`name="${link}_col_`));
+    assert.ok(geomsOf('wheel_fl').length > 0);
+    for (const g of geomsOf('wheel_fl')) assert.match(g, / friction="0\.9 0\.02 0\.015" solref="-12000 -150" solimp="0\.9 0\.95 0\.001 0\.5 2"\/>$/);
+    for (const g of geomsOf('wheel_fr')) assert.match(g, / friction="0\.85 0\.02 0\.015"\/>$/);
+    for (const g of geomsOf('wheel_rl')) assert.match(g, / friction="1\.1 0\.03 0\.01" solref="-17000 -260" solimp="0\.9 0\.95 0\.001 0\.5 2"\/>$/);
+    for (const g of geomsOf('chassis')) assert.ok(!g.includes('solref='));
+
+    // No equality block (and unchanged joints) when the design has none
+    const plain = exportAdf1ToMjcf(ev.resolved, ev.stats, { linkMeshes: ev.link_meshes });
+    assert.ok(!plain.includes('<equality>'));
+
+    if (existsSync(WORKER_PY)) {
+      const r = runWorkerPy(
+        'import sys, json, mujoco\n'
+        + 'm = mujoco.MjModel.from_xml_string(sys.stdin.read())\n'
+        + 'jid = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)\n'
+        + 'j, s = jid("j_arm_pitch"), jid("j_shock")\n'
+        + 'g = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "wheel_fl_col_0")\n'
+        + 'd = mujoco.MjData(m)\nmujoco.mj_step(m, d)\n'
+        + 'print(json.dumps({"neq": int(m.neq), "eq_type": [int(t) for t in m.eq_type],'
+        + ' "k": float(m.jnt_stiffness[j]), "ref": round(float(m.qpos_spring[m.jnt_qposadr[j]]), 6),'
+        + ' "arm": round(float(m.dof_armature[m.jnt_dofadr[j]]), 6), "k_shock": float(m.jnt_stiffness[s]),'
+        + ' "ref_shock": round(float(m.qpos_spring[m.jnt_qposadr[s]]), 6),'
+        + ' "solref": [float(v) for v in m.geom_solref[g]], "friction": [round(float(v), 6) for v in m.geom_friction[g]]}))\n',
+        xml,
+      );
+      assert.equal(r.ok, true, r.err);
+      // mjEQ_CONNECT = 0, mjEQ_WELD = 1, mjEQ_JOINT = 2
+      assert.deepEqual(JSON.parse(r.out), {
+        neq: 4, eq_type: [2, 0, 1, 2], k: 1200, ref: 0.523599, arm: 0.08, k_shock: 9000, ref_shock: 0.02,
+        solref: [-12000, -150], friction: [0.9, 0.02, 0.015],
+      });
+    }
+  });
+
+  it('emits URDF dynamics, mimic couplings, gazebo spring/tyre blocks and equality comments as valid XML', async () => {
+    const { ev, resolved } = await getSuspendedRover();
+    const urdf = exportAdf1ToUrdf(resolved, ev.stats);
+    assert.equal(urdf, exportAdf1ToUrdf(resolved, ev.stats));
+    assert.ok(urdf.includes('<dynamics damping="2.5" friction="0" stiffness="1200"/>'));
+    assert.ok(urdf.includes('<dynamics damping="300" friction="0" stiffness="9000"/>'));
+    assert.ok(urdf.includes('<dynamics damping="1" friction="0"/>'));
+    // Linear coupling -> standard mimic on joint1; the quadratic one stays a comment only.
+    assert.ok(urdf.includes('<mimic joint="j_arm_pitch" multiplier="-0.5" offset="0.1"/>'));
+    assert.equal((urdf.match(/<mimic /g) || []).length, 1);
+    assert.ok(urdf.includes('<gazebo reference="j_arm_pitch">\n    <springStiffness>1200</springStiffness>\n    <springReference>0.523599</springReference>\n    <!-- adf:armature 0.08 -->\n  </gazebo>'));
+    assert.ok(urdf.includes('<gazebo reference="j_shock">\n    <springStiffness>9000</springStiffness>\n    <springReference>0.02</springReference>\n  </gazebo>'));
+    assert.ok(urdf.includes('<gazebo reference="wheel_fl">\n    <mu1>0.9</mu1>\n    <mu2>0.9</mu2>\n    <!-- adf:friction 0.9 0.02 0.015 -->\n    <kp>12000</kp>\n    <kd>150</kd>\n  </gazebo>'));
+    assert.ok(urdf.includes('<gazebo reference="wheel_fr">\n    <mu1>0.85</mu1>\n    <mu2>0.85</mu2>\n    <!-- adf:friction 0.85 0.02 0.015 -->\n  </gazebo>'));
+    assert.ok(urdf.includes('<!-- adf:equality index="1" type="connect" body1="chassis" body2="scoop_bucket" anchor_zup="1.2 -0.1 0.3" solref="0.01 1" -->'));
+    assert.ok(urdf.includes('<!-- adf:equality index="2" type="weld" body1="arm_boom" body2="scoop_bucket" relpose_zup="1.1 -0.3 0.2 0.707107 0 0 0.707107" solimp="0.9 0.95 0.001" -->'));
+    assert.ok(urdf.includes('<!-- adf:equality index="3" type="joint" joint1="j_wheel_fr" joint2="j_wheel_fl" polycoef="0 1 0.2 0 0" -->'));
+    for (const c of urdf.match(/<!--([\s\S]*?)-->/g)) assert.ok(!c.slice(4, -3).includes('--'), `bad comment ${c}`);
+
+    if (existsSync(WORKER_PY)) {
+      const r = runWorkerPy(
+        'import sys, xml.etree.ElementTree as ET\nr = ET.fromstring(sys.stdin.read())\n'
+        + 'print(r.tag, len(r.findall("joint")), len(r.findall("gazebo")), r.find("joint[@name=\'j_scoop_curl\']/mimic").get("joint"))\n',
+        urdf,
+      );
+      assert.equal(r.ok, true, r.err);
+      assert.equal(r.out, 'robot 6 5 j_arm_pitch');
+    }
+  });
+
+  it('emits USD suspension, equality and tyre metadata', async () => {
+    const { ev, resolved } = await getSuspendedRover();
+    const usda = exportAdf1ToUsda(resolved, ev.stats, { linkMeshes: ev.link_meshes });
+    assert.equal(usda, exportAdf1ToUsda(resolved, ev.stats, { linkMeshes: ev.link_meshes }));
+    const jointPrim = (name) => usda.match(new RegExp(`def Physics\\w+Joint "${name}"[\\s\\S]*?\\n {8}\\}`))?.[0] ?? '';
+    const arm = jointPrim('j_arm_pitch');
+    assert.ok(arm.includes('custom float adf:jointStiffness = 1200'));
+    assert.ok(arm.includes('custom float adf:springref = 30'));
+    assert.ok(arm.includes('custom float adf:jointDamping = 2.5'));
+    assert.ok(arm.includes('custom float adf:armature = 0.08'));
+    const shock = jointPrim('j_shock');
+    assert.ok(shock.includes('def PhysicsPrismaticJoint "j_shock"'));
+    assert.ok(shock.includes('custom float adf:jointStiffness = 9000'));
+    assert.ok(shock.includes('custom float adf:springref = 0.02'));
+    assert.ok(!jointPrim('j_wheel_fl').includes('adf:jointStiffness'));
+
+    assert.ok(usda.includes('custom float3 adf:friction = (0.9, 0.02, 0.015)\n        custom float adf:tireStiffness = 12000\n        custom float adf:tireDamping = 150'));
+    assert.ok(usda.includes('custom float3 adf:friction = (0.85, 0.02, 0.015)'));
+    assert.ok(usda.includes('custom float3 adf:friction = (1.1, 0.03, 0.01)\n        custom float adf:tireStiffness = 200000\n        custom float adf:tireDamping = 894.427191'));
+
+    assert.ok(usda.includes('def Scope "Equalities"'));
+    assert.ok(usda.includes('custom token[] adf:equalities = ["joint", "connect", "weld", "joint"]'));
+    const root = 'Ares_6_Link_Rover';
+    assert.ok(usda.includes(`def Scope "Eq_0"\n        {\n            custom token adf:type = "joint"\n            custom rel adf:joint1 = </${root}/Joints/j_scoop_curl>\n            custom rel adf:joint2 = </${root}/Joints/j_arm_pitch>\n            custom float[] adf:polycoef = [0.1, -0.5, 0, 0, 0]`));
+    assert.ok(usda.includes(`custom rel adf:body1 = </${root}/chassis>\n            custom rel adf:body2 = </${root}/scoop_bucket>\n            custom point3f adf:anchor = (1.2, -0.1, 0.3)\n            custom float[] adf:solref = [0.01, 1]`));
+    assert.ok(usda.includes('custom point3f adf:relposePos = (1.1, -0.3, 0.2)\n            custom quatf adf:relposeRot = (0.707107, 0, 0, 0.707107)\n            custom float[] adf:solimp = [0.9, 0.95, 0.001]'));
+
+    const plain = exportAdf1ToUsda(ev.resolved, ev.stats, { linkMeshes: ev.link_meshes });
+    assert.ok(!plain.includes('def Scope "Equalities"'));
   });
 });

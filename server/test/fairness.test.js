@@ -694,16 +694,17 @@ test('an agent is told which field, which rule and how much room, and can delete
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer ' + owner.token } } }));
   t.after(() => client.close());
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
-  const withId = { ...sample, name: 'x1', parts: sample.parts.map((part) => ({ ...part, id: 'wheel_left' })) };
+  const adf0Machine = { ...sample, kind: 'machine' };
+  const withId = { ...adf0Machine, name: 'x1', parts: adf0Machine.parts.map((part) => ({ ...part, id: 'wheel_left' })) };
   for (const name of ['design_validate', 'design_save']) {
     const refused = await call(name, { design: withId });
     assert.equal(refused.isError, true);
     assert.deepEqual(data(refused), { error: 'unknown_design_field', field: 'parts[0].id' });
     assert.match(refused.content[0].text, /^unknown_design_field: parts\[0\]\.id\. Remove that field/);
   }
-  assert.deepEqual(data(await call('design_save', { design: { ...sample, description: 'a rover' } })), { error: 'unknown_design_field', field: 'description' });
-  assert.match((await call('design_save', { design: { ...sample, name: 'Rover <b>' } })).content[0].text, /^bad_design_name\. Use letters, digits/);
-  for (const name of ['Rover #2 (v1.1)', 'R/V Explorer']) assert.ok(!(await call('design_save', { design: { ...sample, name } })).isError, name);
+  assert.deepEqual(data(await call('design_save', { design: { ...adf0Machine, description: 'a rover' } })), { error: 'unknown_design_field', field: 'description' });
+  assert.match((await call('design_save', { design: { ...adf0Machine, name: 'Rover <b>' } })).content[0].text, /^bad_design_name\. Use letters, digits/);
+  for (const name of ['Rover #2 (v1.1)', 'R/V Explorer']) assert.ok(!(await call('design_save', { design: { ...adf0Machine, name } })).isError, name);
   const guide = (await call('guide', { topic: 'design' })).content[0].text + (await call('guide', { topic: 'limits' })).content[0].text;
   for (const said of [/unknown_design_field/, new RegExp(`${DESIGN_BYTES / 1024} KiB`), /200 designs and 4 MiB/, /50 designs and 512 KiB/, /design_delete/, /at most 48 characters/, /preview_rendering/, /at most 8 JSON-RPC messages/]) assert.match(guide, said);
   const { tools } = await client.listTools();

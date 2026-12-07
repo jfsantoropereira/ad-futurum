@@ -1,13 +1,19 @@
 # Design format `adf/0`
 
+All new vehicles (`kind: "vehicle"`) must use `format: "adf/1"` with articulated
+links and suspension joints (see `Parametric B-Rep format adf/1` below).
+Existing saved and landed `adf/0` vehicles remain grandfathered. `adf/0`
+remains accepted for structures (`kind: "structure"`) and non-vehicle machines
+(`kind: "machine"` or omitted `kind`).
+
 A design is JSON: a name and a flat list of parts. You give geometry and
 choices (material, chemistry, motor power). The server derives mass, energy
 cost in joules and performance from physics. You cannot set mass or price.
 
     {
       "format": "adf/0",
-      "name": "Mole 1",                 // up to 48 characters
-      "kind": "vehicle",                // vehicle | machine (default) | structure (lands as a placement)
+      "name": "Solar Wing 1",           // up to 48 characters
+      "kind": "structure",              // structure (lands as a placement) | machine (default); new vehicles require adf/1
       "parts": [ ... ]                  // up to 600 after array/mirror expansion
     }
 
@@ -327,7 +333,7 @@ section in [API.md](API.md).
 
 ## Parametric B-Rep format `adf/1`
 
-Alongside `adf/0`, you can author articulated B-Rep designs with `"format": "adf/1"`. `adf/1` designs work directly with `design_validate`, `design_save`, `manifest_add`, and land on Mars on the same Starships and plots as `adf/0`. Use `design_evaluate_v3` for full CAD mass, 3×3 inertia tensors, convex collision hulls, structural safety margins, thermal equilibrium, and methalox propulsion stats, and `design_export` to export any saved or draft `adf/1` design as `step`, `usda`, `usdz`, `mjcf`, `urdf`, or `glb`.
+All new vehicles (`kind: "vehicle"`) must use `"format": "adf/1"` with articulated links, suspension joints, and `wheel_drive` components. Existing saved and landed `adf/0` vehicles remain grandfathered. `adf/1` designs work directly with `design_validate`, `design_save`, `manifest_add`, and land on Mars on the same Starships and plots as `adf/0`. Use `design_evaluate_v3` for full CAD mass, 3×3 inertia tensors, convex collision hulls, structural safety margins, thermal equilibrium, and methalox propulsion stats, and `design_export` to export any saved or draft `adf/1` design as `step`, `usda`, `usdz`, `mjcf`, `urdf`, or `glb`.
 
     {
       "format": "adf/1",
@@ -336,6 +342,7 @@ Alongside `adf/0`, you can author articulated B-Rep designs with `"format": "adf
       "params": { "wheel_r": 0.4 },      // optional scalar params referenced as "$wheel_r"
       "links": [ ... ],                  // 1–64 rigid bodies; exactly one has "root": true
       "joints": [ ... ],                 // kinematic tree connecting links (max 16 actuators)
+      "equality": [ ... ],               // optional closed-loop & coupling constraints (max 32)
       "components": [ ... ]              // functional subsystems attached to a link or joint
     }
 
@@ -351,63 +358,233 @@ Supported `cad.op` nodes (up to 600 solids/ops total, depth ≤ 16):
 - Sketch features: `extrude` (`plane`: `"XY"|"XZ"|"YZ"`, `depth`, `sketch`), `revolve` (`axis`: `[x,y,z]`, `angle`, `sketch`), `loft` (`plane`, `sections`). Sketch kinds: `rect` (`size`, `center`?), `rounded_rect` (`size`, `radius`, `center`?), `circle` (`radius`, `center`?), `polygon` (`points`), `path` (`start`, `segments`, `closed`?).
 - Modifiers: `boolean` (`mode`: `"union"|"cut"|"intersect"`, `a`, `b`), `shell` (`thickness`, `target`, `open_faces`?), `fillet` (`radius`, `target`), `chamfer` (`distance`, `target`), `transform` (`pos`?, `rot`?, `target`).
 
-### Joints and actuators
+### Joints, suspension and actuators
 
-Each joint connects `parent` to `child` with `id`, `type` (`"fixed"`, `"revolute"`, `"continuous"`, or `"prismatic"`), `parent_pos`, `child_pos`, optional `parent_rot`, `child_rot`, `axis` (unit `[x,y,z]`), `limits` (`[min, max]` in degrees for `revolute` or metres for `prismatic`), `stowed_q`, `joint_damping`, and optional `actuator`:
+Each joint connects `parent` to `child` with `id`, `type` (`"fixed"`, `"revolute"`, `"continuous"`, or `"prismatic"`), `parent_pos`, `child_pos`, optional `parent_rot`, `child_rot`, `axis` (unit `[x,y,z]`), `limits` (`[min, max]` in degrees for `revolute` or metres for `prismatic`), `stowed_q`, passive suspension fields, and optional `actuator`:
+
+- `joint_stiffness` : finite number ≥ 0 in SI (`N·m/rad` for rotary `revolute`, `N/m` for `prismatic`). Passive spring rate.
+- `springref` : finite number in authoring units (degrees for rotary, metres for prismatic). Neutral spring angle or length (preload / static ride height).
+- `joint_damping` : finite number ≥ 0 in SI (`N·m·s/rad` for rotary, `N·s/m` for prismatic). Passive shock-absorber or joint viscous damping.
+- `armature` : finite number ≥ 0 in SI reflected inertia (`kg·m²` rotary, `kg` prismatic). Stabilizes suspension hinges and geared drive axles.
+- `actuator` : optional drive motor:
 
     "actuator": { "mode": "velocity", "power_w": 800, "max_effort": 80,
                   "stiffness": 0, "damping": 10, "gear_ratio": 20 }
 
 Actuator modes: `"position"`, `"velocity"`, or `"effort"`. Actuator mass scales physically with both `power_w` and `max_effort`.
 
+### Equality constraints (`equality`)
+
+Optional top-level `equality` array (max 32 entries) adds kinematic coupling and closed-loop linkages on top of the kinematic tree:
+
+- `connect` : `{ "type": "connect", "body1": "link_a", "body2": "link_b", "anchor": [x, y, z], "solref"?: [tc, dr], "solimp"?: [...] }` — ball-joint closed-loop linkage at `anchor` in `body1` local frame (ADF Y-up), e.g. double-wishbone control arms or four-bar linkages.
+- `joint` : `{ "type": "joint", "joint1": "j1", "joint2": "j2", "polycoef": [c0, c1, c2, c3, c4], "solref"?: [tc, dr], "solimp"?: [...] }` — enforces `q1 = c0 + c1*q2 + c2*q2^2 + c3*q2^3 + c4*q2^4`, e.g. `[0, -1, 0, 0, 0]` for a rocker-bogie differential bar or Ackermann steering coupling.
+- `weld` : `{ "type": "weld", "body1": "link_a", "body2": "link_b", "relpose"?: [x, y, z, qw, qx, qy, qz], "solref"?: [tc, dr], "solimp"?: [...] }` — rigid loop closure between two links.
+
 ### Components on `adf/1` links
 
 Each component has `id`, `type`, `link` (or `joint` for `wheel_drive`), and optional `pos`/`rot`:
 
 - Power, compute, comms, ISRU (same physics as `adf/0`): `battery` (`size` or `radius`+`height`, `chem`), `solar_panel` (`size`, `tech`), `reactor` (`power_w`), `fabricator` (`size`), `co2_capture`, `water_extractor`, `electrolyzer`, `sabatier_reactor`, `smelter` (`size`), `tank` (`radius`, `height`, `fluid`: `"water"|"oxygen"|"methane"|"hydrogen"|"co2"`, optional `material`, `prop_mass_kg`), `computer` (`size`, `power_w`?), `light` (`radius`, `power_w`), `antenna` (`radius`), `starlink` (`size`?), `rotor` (`radius`, `chord`?, `power_w`).
-- Articulated robotics (replacing `adf/0` wheel/motor/scoop/hopper): `wheel_drive` (`joint`, `radius`, `width`, `power_w`?), `hopper_bay` (`size`, `capacity_kg`?), `scoop_edge` (`width`, `depth`, `power_w`?), `hitch` (`radius`?), `lidar` (`range_m`, `fov_deg`, `rays`), `imu`.
+- Articulated robotics (replacing `adf/0` wheel/motor/scoop/hopper):
+  - `wheel_drive` : `joint`, `radius`, `width`, optional `power_w`, `friction` (positive number or `[sliding, torsional, rolling]`, default Mars regolith `[0.85, 0.02, 0.015]`), `tire_stiffness` (optional positive finite number for compliant tire contact stiffness), and `tire_damping` (optional positive finite number for compliant tire contact damping).
+  - `hopper_bay` (`size`, `capacity_kg`?), `scoop_edge` (`width`, `depth`, `power_w`?), `hitch` (`radius`?), `lidar` (`range_m`, `fov_deg`, `rays`), `imu`.
 - Thermal control: `radiator` (`area_m2`, `emissivity`?, `absorptivity`?, `max_temp_k`?), `heater` (`power_w`, `min_temp_k`?), `heat_exchanger` (`power_w`, `area_m2`?). Use `insulation` material shells to reduce polar heat loss.
 - Methalox propulsion (`kind: "flyer"`): `thruster` (`thrust_n`, `isp_s` ≤ 380, burns liquid `oxygen` + `methane` at O/F = 3.5), `landing_leg` (`height`, `radius`?, `material`?), `cargo_bay` (`size`, `capacity_kg`?). Flyers need Mars liftoff TWR ≥ 1.25, at least 3 landing legs, and enough delta-v plus a 150 m/s powered landing reserve.
 
-### Sample `adf/1` rover
+### Template 1: Rocker-bogie differential rover
+
+Left and right rockers pivot on passive `revolute` joints coupled in opposition by a top-level `equality` `joint` constraint (`polycoef: [0, -1, 0, 0, 0]`), keeping the chassis level over boulders.
 
 ```json
 {
   "format": "adf/1",
-  "name": "Polar Scout V3",
+  "name": "Rocker Bogie V3",
   "kind": "vehicle",
-  "params": { "wr": 0.4, "ww": 0.3 },
+  "params": { "wr": 0.35, "ww": 0.24 },
   "links": [
-    {
-      "id": "chassis",
-      "root": true,
-      "pos": [0, 0.75, 0],
-      "solids": [
-        { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.8, 0.5, 1.1] } } },
-        { "id": "mli", "material": "insulation", "cad": { "op": "shell", "thickness": 0.03, "target": { "op": "box", "size": [1.88, 0.58, 1.18] } } }
-      ]
-    },
-    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
-    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
-    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
-    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] }
+    { "id": "chassis", "root": true, "pos": [0, 0.85, 0], "solids": [
+      { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.006, "target": { "op": "box", "size": [1.6, 0.4, 1.0] } } }
+    ] },
+    { "id": "rocker_l", "solids": [{ "id": "rl_bar", "material": "titanium", "cad": { "op": "box", "size": [1.5, 0.08, 0.08], "pos": [-0.2, -0.18, 0] } }] },
+    { "id": "rocker_r", "solids": [{ "id": "rr_bar", "material": "titanium", "cad": { "op": "box", "size": [1.5, 0.08, 0.08], "pos": [-0.2, -0.18, 0] } }] },
+    { "id": "bogie_l", "solids": [{ "id": "bl_bar", "material": "titanium", "cad": { "op": "box", "size": [0.9, 0.07, 0.07], "pos": [0, -0.08, 0] } }] },
+    { "id": "bogie_r", "solids": [{ "id": "br_bar", "material": "titanium", "cad": { "op": "box", "size": [0.9, 0.07, 0.07], "pos": [0, -0.08, 0] } }] },
+    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_ml", "solids": [{ "id": "t_ml", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_mr", "solids": [{ "id": "t_mr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] }
   ],
   "joints": [
-    { "id": "j_fl", "type": "continuous", "parent": "chassis", "child": "w_fl", "parent_pos": [0.75, -0.35, -0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
-    { "id": "j_fr", "type": "continuous", "parent": "chassis", "child": "w_fr", "parent_pos": [0.75, -0.35, 0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
-    { "id": "j_rl", "type": "continuous", "parent": "chassis", "child": "w_rl", "parent_pos": [-0.75, -0.35, -0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } },
-    { "id": "j_rr", "type": "continuous", "parent": "chassis", "child": "w_rr", "parent_pos": [-0.75, -0.35, 0.75], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 120 } }
+    { "id": "rocker_l", "type": "revolute", "parent": "chassis", "child": "rocker_l", "parent_pos": [0.1, -0.1, -0.6], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-20, 20], "joint_damping": 18, "armature": 0.25 },
+    { "id": "rocker_r", "type": "revolute", "parent": "chassis", "child": "rocker_r", "parent_pos": [0.1, -0.1, 0.6], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-20, 20], "joint_damping": 18, "armature": 0.25 },
+    { "id": "bogie_l", "type": "revolute", "parent": "rocker_l", "child": "bogie_l", "parent_pos": [0.55, -0.2, 0], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-25, 25], "joint_damping": 12, "armature": 0.15 },
+    { "id": "bogie_r", "type": "revolute", "parent": "rocker_r", "child": "bogie_r", "parent_pos": [0.55, -0.2, 0], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-25, 25], "joint_damping": 12, "armature": 0.15 },
+    { "id": "j_fl", "type": "continuous", "parent": "bogie_l", "child": "w_fl", "parent_pos": [0.45, -0.2, -0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } },
+    { "id": "j_ml", "type": "continuous", "parent": "bogie_l", "child": "w_ml", "parent_pos": [-0.45, -0.2, -0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } },
+    { "id": "j_rl", "type": "continuous", "parent": "rocker_l", "child": "w_rl", "parent_pos": [-0.95, -0.4, -0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } },
+    { "id": "j_fr", "type": "continuous", "parent": "bogie_r", "child": "w_fr", "parent_pos": [0.45, -0.2, 0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } },
+    { "id": "j_mr", "type": "continuous", "parent": "bogie_r", "child": "w_mr", "parent_pos": [-0.45, -0.2, 0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } },
+    { "id": "j_rr", "type": "continuous", "parent": "rocker_r", "child": "w_rr", "parent_pos": [-0.95, -0.4, 0.2], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 900, "max_effort": 180, "damping": 60 } }
+  ],
+  "equality": [
+    { "type": "joint", "joint1": "rocker_l", "joint2": "rocker_r", "polycoef": [0, -1, 0, 0, 0] }
   ],
   "components": [
-    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 1200 },
-    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 1200 },
-    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 1200 },
-    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 1200 },
+    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_ml", "type": "wheel_drive", "link": "w_ml", "joint": "j_ml", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_mr", "type": "wheel_drive", "link": "w_mr", "joint": "j_mr", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 900, "friction": [0.85, 0.02, 0.015] },
+    { "id": "batt", "type": "battery", "link": "chassis", "size": [0.8, 0.25, 0.6], "chem": "lfp" },
+    { "id": "cpu", "type": "computer", "link": "chassis", "size": [0.25, 0.15, 0.25], "power_w": 40 },
+    { "id": "dish", "type": "starlink", "link": "chassis", "pos": [0, 0.25, 0] }
+  ]
+}
+```
+
+### Template 2: Trailing-arm / double-wishbone spring-damper rover
+
+Four independent passive spring-damper trailing arms use `joint_stiffness`, `springref`, `joint_damping`, and `armature`, paired with compliant `wheel_drive` tires (`friction`, `tire_stiffness`, `tire_damping`). For a full double-wishbone four-bar loop, add an upper control arm and close the upright with an `equality` `connect` entry.
+
+```json
+{
+  "format": "adf/1",
+  "name": "Trailing Arm Scout",
+  "kind": "vehicle",
+  "params": { "wr": 0.4, "ww": 0.28 },
+  "links": [
+    { "id": "chassis", "root": true, "pos": [0, 0.85, 0], "solids": [
+      { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.8, 0.45, 1.1] } } },
+      { "id": "mli", "material": "insulation", "cad": { "op": "shell", "thickness": 0.03, "target": { "op": "box", "size": [1.88, 0.53, 1.18] } } }
+    ] },
+    { "id": "arm_fl", "solids": [{ "id": "a_fl", "material": "titanium", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "box", "size": [0.5, 0.08, 0.08], "pos": [0.22, -0.15, 0] } } }] },
+    { "id": "arm_fr", "solids": [{ "id": "a_fr", "material": "titanium", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "box", "size": [0.5, 0.08, 0.08], "pos": [0.22, -0.15, 0] } } }] },
+    { "id": "arm_rl", "solids": [{ "id": "a_rl", "material": "titanium", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "box", "size": [0.5, 0.08, 0.08], "pos": [-0.22, -0.15, 0] } } }] },
+    { "id": "arm_rr", "solids": [{ "id": "a_rr", "material": "titanium", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "box", "size": [0.5, 0.08, 0.08], "pos": [-0.22, -0.15, 0] } } }] },
+    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] }
+  ],
+  "joints": [
+    { "id": "susp_fl", "type": "revolute", "parent": "chassis", "child": "arm_fl", "parent_pos": [0.45, -0.15, -0.62], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-22, 22], "joint_stiffness": 650, "springref": -6, "joint_damping": 55, "armature": 0.2 },
+    { "id": "susp_fr", "type": "revolute", "parent": "chassis", "child": "arm_fr", "parent_pos": [0.45, -0.15, 0.62], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-22, 22], "joint_stiffness": 650, "springref": -6, "joint_damping": 55, "armature": 0.2 },
+    { "id": "susp_rl", "type": "revolute", "parent": "chassis", "child": "arm_rl", "parent_pos": [-0.45, -0.15, -0.62], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-22, 22], "joint_stiffness": 650, "springref": 6, "joint_damping": 55, "armature": 0.2 },
+    { "id": "susp_rr", "type": "revolute", "parent": "chassis", "child": "arm_rr", "parent_pos": [-0.45, -0.15, 0.62], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-22, 22], "joint_stiffness": 650, "springref": 6, "joint_damping": 55, "armature": 0.2 },
+    { "id": "j_fl", "type": "continuous", "parent": "arm_fl", "child": "w_fl", "parent_pos": [0.45, -0.3, -0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.12, "actuator": { "mode": "velocity", "power_w": 1600, "max_effort": 480, "damping": 150 } },
+    { "id": "j_fr", "type": "continuous", "parent": "arm_fr", "child": "w_fr", "parent_pos": [0.45, -0.3, 0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.12, "actuator": { "mode": "velocity", "power_w": 1600, "max_effort": 480, "damping": 150 } },
+    { "id": "j_rl", "type": "continuous", "parent": "arm_rl", "child": "w_rl", "parent_pos": [-0.45, -0.3, -0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.12, "actuator": { "mode": "velocity", "power_w": 1600, "max_effort": 480, "damping": 150 } },
+    { "id": "j_rr", "type": "continuous", "parent": "arm_rr", "child": "w_rr", "parent_pos": [-0.45, -0.3, 0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.12, "actuator": { "mode": "velocity", "power_w": 1600, "max_effort": 480, "damping": 150 } }
+  ],
+  "components": [
+    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 1600, "friction": [0.85, 0.02, 0.015], "tire_stiffness": 18000, "tire_damping": 900 },
+    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 1600, "friction": [0.85, 0.02, 0.015], "tire_stiffness": 18000, "tire_damping": 900 },
+    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 1600, "friction": [0.85, 0.02, 0.015], "tire_stiffness": 18000, "tire_damping": 900 },
+    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 1600, "friction": [0.85, 0.02, 0.015], "tire_stiffness": 18000, "tire_damping": 900 },
     { "id": "batt", "type": "battery", "link": "chassis", "size": [0.8, 0.3, 0.6], "chem": "lfp" },
     { "id": "cpu", "type": "computer", "link": "chassis", "size": [0.25, 0.15, 0.25], "power_w": 40 },
     { "id": "dish", "type": "starlink", "link": "chassis", "pos": [0, 0.32, 0] },
     { "id": "htr", "type": "heater", "link": "chassis", "power_w": 1500, "min_temp_k": 258 },
     { "id": "rad", "type": "radiator", "link": "chassis", "pos": [0, 0.3, -0.25], "area_m2": 0.5 }
+  ]
+}
+```
+
+### Template 3: Ackermann steering rover
+
+Front steering knuckles rotate about `+Y` (`steer_fl` driven by a `position` actuator; `steer_fr` coupled via an `equality` `joint` polynomial, or both driven by `position` actuators), paired with a central roll-pivoting rear axle (`j_rear_axle` about `+X`) so all four wheels stay planted over cross-axle moguls.
+
+```json
+{
+  "format": "adf/1",
+  "name": "Ackermann Hauler",
+  "kind": "vehicle",
+  "params": { "wr": 0.38, "ww": 0.24 },
+  "links": [
+    { "id": "chassis", "root": true, "pos": [0, 0.78, 0], "solids": [
+      { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [2.0, 0.4, 1.1] } } }
+    ] },
+    { "id": "rear_axle", "solids": [{ "id": "ax_r", "material": "titanium", "cad": { "op": "shell", "thickness": 0.01, "target": { "op": "box", "size": [0.14, 0.14, 1.5] } } }] },
+    { "id": "knuckle_fl", "solids": [{ "id": "k_fl", "material": "steel", "cad": { "op": "box", "size": [0.16, 0.24, 0.16] } }] },
+    { "id": "knuckle_fr", "solids": [{ "id": "k_fr", "material": "steel", "cad": { "op": "box", "size": [0.16, 0.24, 0.16] } }] },
+    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.015, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] }
+  ],
+  "joints": [
+    { "id": "j_rear_axle", "type": "revolute", "parent": "chassis", "child": "rear_axle", "parent_pos": [-0.8, -0.4, 0], "child_pos": [0, 0, 0], "axis": [1, 0, 0], "limits": [-16, 16], "joint_stiffness": 400, "springref": 0, "joint_damping": 60, "armature": 0.08 },
+    { "id": "steer_fl", "type": "revolute", "parent": "chassis", "child": "knuckle_fl", "parent_pos": [0.8, -0.4, -0.65], "child_pos": [0, 0, 0], "axis": [0, 1, 0], "limits": [-32, 32], "joint_damping": 8, "armature": 0.1, "actuator": { "mode": "position", "power_w": 250, "max_effort": 80, "stiffness": 400, "damping": 40 } },
+    { "id": "steer_fr", "type": "revolute", "parent": "chassis", "child": "knuckle_fr", "parent_pos": [0.8, -0.4, 0.65], "child_pos": [0, 0, 0], "axis": [0, 1, 0], "limits": [-32, 32], "joint_damping": 8, "armature": 0.1 },
+    { "id": "j_fl", "type": "continuous", "parent": "knuckle_fl", "child": "w_fl", "parent_pos": [0, 0, -0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 260, "damping": 90 } },
+    { "id": "j_fr", "type": "continuous", "parent": "knuckle_fr", "child": "w_fr", "parent_pos": [0, 0, 0.18], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 260, "damping": 90 } },
+    { "id": "j_rl", "type": "continuous", "parent": "rear_axle", "child": "w_rl", "parent_pos": [0, 0, -0.83], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 260, "damping": 90 } },
+    { "id": "j_rr", "type": "continuous", "parent": "rear_axle", "child": "w_rr", "parent_pos": [0, 0, 0.83], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 2, "armature": 0.1, "actuator": { "mode": "velocity", "power_w": 1200, "max_effort": 260, "damping": 90 } }
+  ],
+  "equality": [
+    { "type": "joint", "joint1": "steer_fr", "joint2": "steer_fl", "polycoef": [0, 1, 0.08, 0, 0] }
+  ],
+  "components": [
+    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 1200, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 1200, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 1200, "friction": [0.85, 0.02, 0.015] },
+    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 1200, "friction": [0.85, 0.02, 0.015] },
+    { "id": "batt", "type": "battery", "link": "chassis", "size": [0.8, 0.25, 0.6], "chem": "lfp" },
+    { "id": "cpu", "type": "computer", "link": "chassis", "size": [0.25, 0.15, 0.25], "power_w": 40 },
+    { "id": "dish", "type": "starlink", "link": "chassis", "pos": [0, 0.26, 0] }
+  ]
+}
+```
+
+### Template 4: Articulated excavator
+
+Chassis with suspended side bogies, three-joint boom/stick/bucket digging arm (`revolute` position actuators), a `scoop_edge` on the bucket, and a `hopper_bay` on the chassis.
+
+```json
+{
+  "format": "adf/1",
+  "name": "Articulated Excavator",
+  "kind": "vehicle",
+  "params": { "wr": 0.45, "ww": 0.32 },
+  "links": [
+    { "id": "chassis", "root": true, "pos": [0, 0.9, 0], "solids": [
+      { "id": "hull", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [2.2, 0.45, 1.3] } } }
+    ] },
+    { "id": "bogie_l", "solids": [{ "id": "bl", "material": "titanium", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.8, 0.12, 0.12] } } }] },
+    { "id": "bogie_r", "solids": [{ "id": "br", "material": "titanium", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.8, 0.12, 0.12] } } }] },
+    { "id": "w_fl", "solids": [{ "id": "t_fl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.012, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rl", "solids": [{ "id": "t_rl", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.012, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_fr", "solids": [{ "id": "t_fr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.012, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "w_rr", "solids": [{ "id": "t_rr", "material": "aluminum", "cad": { "op": "shell", "thickness": 0.012, "target": { "op": "cylinder", "radius": "$wr", "height": "$ww", "rot": [90, 0, 0] } } }] },
+    { "id": "boom", "solids": [{ "id": "bm", "material": "titanium", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [1.2, 0.14, 0.18], "pos": [0.6, 0, 0] } } }] },
+    { "id": "stick", "solids": [{ "id": "st", "material": "titanium", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [0.95, 0.12, 0.14], "pos": [0.47, 0, 0] } } }] },
+    { "id": "bucket", "solids": [{ "id": "bk", "material": "titanium", "cad": { "op": "shell", "thickness": 0.008, "target": { "op": "box", "size": [0.55, 0.35, 0.9] } } }] }
+  ],
+  "joints": [
+    { "id": "susp_l", "type": "revolute", "parent": "chassis", "child": "bogie_l", "parent_pos": [0, -0.35, -0.78], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-18, 18], "joint_stiffness": 1800, "springref": 0, "joint_damping": 150, "armature": 0.25 },
+    { "id": "susp_r", "type": "revolute", "parent": "chassis", "child": "bogie_r", "parent_pos": [0, -0.35, 0.78], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-18, 18], "joint_stiffness": 1800, "springref": 0, "joint_damping": 150, "armature": 0.25 },
+    { "id": "j_fl", "type": "continuous", "parent": "bogie_l", "child": "w_fl", "parent_pos": [0.8, -0.1, -0.22], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 3, "armature": 0.15, "actuator": { "mode": "velocity", "power_w": 1800, "max_effort": 520, "damping": 160 } },
+    { "id": "j_rl", "type": "continuous", "parent": "bogie_l", "child": "w_rl", "parent_pos": [-0.8, -0.1, -0.22], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 3, "armature": 0.15, "actuator": { "mode": "velocity", "power_w": 1800, "max_effort": 520, "damping": 160 } },
+    { "id": "j_fr", "type": "continuous", "parent": "bogie_r", "child": "w_fr", "parent_pos": [0.8, -0.1, 0.22], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 3, "armature": 0.15, "actuator": { "mode": "velocity", "power_w": 1800, "max_effort": 520, "damping": 160 } },
+    { "id": "j_rr", "type": "continuous", "parent": "bogie_r", "child": "w_rr", "parent_pos": [-0.8, -0.1, 0.22], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "joint_damping": 3, "armature": 0.15, "actuator": { "mode": "velocity", "power_w": 1800, "max_effort": 520, "damping": 160 } },
+    { "id": "j_boom", "type": "revolute", "parent": "chassis", "child": "boom", "parent_pos": [1.0, 0.1, 0], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-35, 55], "joint_damping": 20, "armature": 0.3, "actuator": { "mode": "position", "power_w": 1800, "max_effort": 2600, "stiffness": 5500, "damping": 550 } },
+    { "id": "j_stick", "type": "revolute", "parent": "boom", "child": "stick", "parent_pos": [1.2, 0, 0], "child_pos": [0, 0, 0], "axis": [0, 0, 1], "limits": [-110, 15], "joint_damping": 15, "armature": 0.2, "actuator": { "mode": "position", "power_w": 1200, "max_effort": 1400, "stiffness": 3200, "damping": 320 } },
+    { "id": "j_bucket", "type": "revolute", "parent": "stick", "child": "bucket", "parent_pos": [0.95, 0, 0], "child_pos": [-0.25, 0.15, 0], "axis": [0, 0, 1], "limits": [-90, 60], "joint_damping": 10, "armature": 0.12, "actuator": { "mode": "position", "power_w": 800, "max_effort": 600, "stiffness": 1400, "damping": 140 } }
+  ],
+  "components": [
+    { "id": "wd_fl", "type": "wheel_drive", "link": "w_fl", "joint": "j_fl", "radius": "$wr", "width": "$ww", "power_w": 1800, "friction": [0.9, 0.02, 0.015], "tire_stiffness": 24000, "tire_damping": 1200 },
+    { "id": "wd_rl", "type": "wheel_drive", "link": "w_rl", "joint": "j_rl", "radius": "$wr", "width": "$ww", "power_w": 1800, "friction": [0.9, 0.02, 0.015], "tire_stiffness": 24000, "tire_damping": 1200 },
+    { "id": "wd_fr", "type": "wheel_drive", "link": "w_fr", "joint": "j_fr", "radius": "$wr", "width": "$ww", "power_w": 1800, "friction": [0.9, 0.02, 0.015], "tire_stiffness": 24000, "tire_damping": 1200 },
+    { "id": "wd_rr", "type": "wheel_drive", "link": "w_rr", "joint": "j_rr", "radius": "$wr", "width": "$ww", "power_w": 1800, "friction": [0.9, 0.02, 0.015], "tire_stiffness": 24000, "tire_damping": 1200 },
+    { "id": "scoop", "type": "scoop_edge", "link": "bucket", "pos": [0.28, -0.16, 0], "width": 0.9, "depth": 0.25, "power_w": 2000 },
+    { "id": "hop", "type": "hopper_bay", "link": "chassis", "pos": [-0.45, 0.5, 0], "size": [1.1, 0.55, 1.1], "capacity_kg": 1200 },
+    { "id": "batt", "type": "battery", "link": "chassis", "pos": [-0.6, 0, 0], "size": [0.9, 0.3, 0.8], "chem": "lfp" },
+    { "id": "cpu", "type": "computer", "link": "chassis", "size": [0.25, 0.15, 0.25], "power_w": 50 },
+    { "id": "dish", "type": "starlink", "link": "chassis", "pos": [0.5, 0.3, 0] }
   ]
 }
 ```

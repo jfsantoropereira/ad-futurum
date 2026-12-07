@@ -18,6 +18,7 @@ from mjcf_builder import (
     BubbleModelBundle,
     MachineModelSpec,
     TerrainPatch,
+    _normalize_columns,
     build_bubble_model,
     build_terrain_patch,
 )
@@ -36,6 +37,20 @@ from protocol import (
     zup_vec_to_adf,
 )
 
+
+# Stock firmware goal keeping and the physical failures it reports (server/world-program.js
+# PHYSICAL_FAILURES). A program step ends when the bubble says the goal is reached or failed.
+ARRIVAL_TOL_M = 0.6            # goal reached within this of the waypoint (the machine brakes there)
+STOCK_MAX_SPEED_MPS = 1.8
+PROGRESS_M = 0.15              # less than this ...
+PROGRESS_TURN_RAD = 0.35       # ... and less turning than this over a window is no progress
+STALL_WINDOW_MS = 4500.0
+HIGH_CENTER_WINDOW_MS = 3500.0
+TIP_COS = 0.35                 # body up axis this close to horizontal (about 70 degrees) is tipped
+TIP_SUSTAIN_MS = 500.0         # ... for this long: a bounce is not a tip
+STEER_NAME_HINTS = ("steer", "knuckle", "ackermann")
+STICK_NAME_HINTS = ("stick", "dipper")
+FAILURE_STATUS = {"stalled": "stuck", "high_centered": "stuck", "tipped": "tipped", "browned_out": "browned_out"}
 
 # Manual-drive keys accepted from JSON control (same allowlist as Node's sanitizeControlJson).
 # `scoop_curl` is an alias of `scoop_pitch`; `dig` and `brake` are on/off (> 0.5 means on).
@@ -104,6 +119,54 @@ class MachineRuntimeState:
     last_dig_sim_ms: float = -1e9
     contact_flags: int = 0
     obs_seq: int = 0
+    # Goal telemetry for the current waypoint (a program step's leg)
+    goal_reached: bool = False
+    failure_reason: str | None = None
+    failure_detail: dict[str, Any] = field(default_factory=dict)
+    progress_anchor: list[float] | None = None  # [x_zup, y_zup, yaw, sim_ms] of the last real progress
+    tilt_since_ms: float = -1.0
+    wheel_ground_contacts: int = 0
+    chassis_ground_contact: bool = False
+    # Drive geometry from the model (not state): per wheel (slot, lateral_m, radius_m, forward_sign, gear),
+    # per steering joint (slot, x_m, sign); the wheel bodies, for ground contact.
+    wheel_drives: list[tuple[int, float, float, float, float]] = field(default_factory=list)
+    steer_joints: list[tuple[int, float, float]] = field(default_factory=list)
+    wheel_body_ids: list[int] = field(default_factory=list)
+    # Steering geometry: x of the axle the machine turns about, wheelbase to the steered wheels,
+    # and the largest steering angle every steering joint can reach.
+    steer_ref_x: float = 0.0
+    steer_base_m: float = 1.0
+    steer_max_rad: float = 0.6
+
+
+def build_terrain_patch_from_cfg(tcfg: dict[str, Any], center_adf: Sequence[float]) -> TerrainPatch:
+    """Terrain patch from a `bubble_open.terrain` cfg (server/physics-bridge.js terrainPatchToWorkerCfg).
+
+    Keys: kind, size_m, grid, step_m, heights (rows in Z-up row order), voxels / voxel_boxes
+    (legacy boxes), rocks, sdf_meshes, sdf_masked_columns (ADF Y-up site metres), chunk_world_m.
+    """
+    heights = tcfg.get("heights")
+    size_m = tcfg.get("size_m")
+    if size_m is None:
+        step = tcfg.get("step_m")
+        if step is not None and heights is not None and len(heights) >= 2:
+            # Only the lattice step was given: the patch spans (n - 1) steps.
+            size_m = float(step) * (len(heights[0]) - 1)
+        else:
+            size_m = 64.0
+    voxels = tcfg.get("voxels") or tcfg.get("voxel_boxes") or ()
+    return build_terrain_patch(
+        center_adf=center_adf,
+        size_m=float(size_m),
+        grid=int(tcfg.get("grid", 65)),
+        heights=heights,
+        terrain_kind=str(tcfg.get("kind", "flat")),
+        voxels=voxels,
+        rocks=tcfg.get("rocks") or (),
+        sdf_meshes=tcfg.get("sdf_meshes") or (),
+        sdf_masked_columns=tcfg.get("sdf_masked_columns") or (),
+        chunk_world_m=float(tcfg.get("chunk_world_m") or 4.0),
+    )
 
 
 def _wrap_angle(a: float) -> float:
@@ -149,14 +212,7 @@ class PhysicsBubble:
         self.substeps_per_tick = PHYSICS_DEFAULTS["substeps_per_tick"]  # 5 -> 50 Hz ticks at 250 Hz physics
 
         tcfg = terrain_cfg or {}
-        self.terrain: TerrainPatch = build_terrain_patch(
-            center_adf=center_adf,
-            size_m=float(tcfg.get("size_m", 64.0)),
-            grid=int(tcfg.get("grid", 65)),
-            heights=tcfg.get("heights"),
-            terrain_kind=str(tcfg.get("kind", "flat")),
-            voxels=tcfg.get("voxels") or (),
-        )
+        self.terrain: TerrainPatch = build_terrain_patch_from_cfg(tcfg, center_adf)
         self.bundle: BubbleModelBundle = build_bubble_model(
             machines_cfg,
             self.terrain,
@@ -225,6 +281,8 @@ class PhysicsBubble:
             self.machines.append(m)
             self.machines_by_id[spec.machine_id] = m
 
+        self._derive_drive_geometry()
+
         self._pending_voxel_edits: list[dict[str, Any]] = []
         self._window_control_log: list[dict[str, Any]] = []
         self.ckpt_initial_state_hash: str = self.compute_state_hash()
@@ -257,12 +315,19 @@ class PhysicsBubble:
             "qpos": self.data.qpos.astype(np.float64).tolist(),
             "qvel": self.data.qvel.astype(np.float64).tolist(),
             "act": self.data.act.astype(np.float64).tolist(),
+            # The Newton solver starts from last step's accelerations: without them a window
+            # replayed (or a bubble reopened) mid-motion drifts from the original run.
+            "qacc_warmstart": self.data.qacc_warmstart.astype(np.float64).tolist(),
             "time": float(self.data.time),
             "sim_time_ms": float(self.sim_time_ms),
             "t_world_ms": int(self.t_world_ms),
             "tick": int(self.tick),
             "substep_count": int(self.substep_count),
             "heights_m": self.terrain.heights_m.astype(np.float64).tolist(),
+            # Which columns were pushed under SDF meshes when these heights were taken.
+            "sdf_owned_columns": [list(c) for c in self.terrain.sdf_owned_columns],
+            # Ground already bitten in those columns this session: [row, col, height] (sparse).
+            "sdf_dug": self._dug_entries(),
             "machines": [
                 {
                     "id": m.spec.machine_id,
@@ -279,6 +344,11 @@ class PhysicsBubble:
                     "ext_emergency_stop": bool(m.ext_emergency_stop),
                     "manual_cmd": dict(m.manual_cmd),
                     "last_power_w": float(m.last_power_w),
+                    "goal_reached": bool(m.goal_reached),
+                    "failure_reason": m.failure_reason,
+                    "failure_detail": dict(m.failure_detail),
+                    "progress_anchor": list(m.progress_anchor) if m.progress_anchor is not None else None,
+                    "tilt_since_ms": float(m.tilt_since_ms),
                 }
                 for m in self.machines
             ],
@@ -296,8 +366,11 @@ class PhysicsBubble:
         self.tick = int(snap.get("tick", 0))
         self.substep_count = int(snap.get("substep_count", 0))
         if "heights_m" in snap:
-            self.terrain.heights_m[:] = np.asarray(snap["heights_m"], dtype=np.float64)
-            self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
+            self._restore_heights(snap)
+        self._restore_dug(snap.get("sdf_dug") or [])
+        # Heights and bitten ground came back with the snapshot: report the terrain as it is now
+        # (bubble_opened and every later receipt carry this hash).
+        self.terrain_patch_hash = self.terrain.compute_hash()
         for m, ms in zip(self.machines, snap["machines"]):
             m.control_mode = ms["control_mode"]
             m.battery_mj = float(ms["battery_mJ"])
@@ -315,13 +388,69 @@ class PhysicsBubble:
             m.manual_cmd = dict(ms.get("manual_cmd", {}))
             # Feeds the low-battery effort scale, so replays must start from the same value.
             m.last_power_w = float(ms.get("last_power_w", 0.0))
+            m.goal_reached = bool(ms.get("goal_reached", False))
+            fr = ms.get("failure_reason")
+            m.failure_reason = fr if fr in FAILURE_STATUS else None
+            m.failure_detail = dict(ms.get("failure_detail") or {})
+            pa = ms.get("progress_anchor")
+            m.progress_anchor = [float(v) for v in pa] if isinstance(pa, (list, tuple)) and len(pa) == 4 else None
+            m.tilt_since_ms = float(ms.get("tilt_since_ms", -1.0))
         mujoco.mj_forward(self.model, self.data)
+        if len(snap.get("qacc_warmstart", [])) == len(self.data.qacc_warmstart):
+            self.data.qacc_warmstart[:] = np.asarray(snap["qacc_warmstart"], dtype=np.float64)
         self.ckpt_tick_start = self.tick
         self.ckpt_t_start_ms = self.t_world_ms
         self.ckpt_initial_state_hash = self.compute_state_hash()
         self._ckpt_initial_snapshot = self.capture_snapshot()
         self._window_control_log.clear()
         self._pending_voxel_edits.clear()
+
+    def _restore_heights(self, snap: dict[str, Any]) -> None:
+        """Put a snapshot's heights back, keeping the pushed-down SDF columns consistent.
+
+        The bubble may be reopened on a newer patch than the snapshot was taken on. Samples the
+        snapshot had pushed under meshes, or that this patch pushes under meshes, take this
+        patch's value: an old push-down with no mesh above it would be a hole, and a newly
+        owned column must not get its heightfield back. A snapshot of another grid size (a
+        bubble hibernated before the 0.25 m patches) is not applied: this patch's heights
+        already carry the edits.
+        """
+        snap_h = np.asarray(snap["heights_m"], dtype=np.float64)
+        cur = self.terrain.heights_m
+        if snap_h.shape != cur.shape or not np.all(np.isfinite(snap_h)):
+            return
+        raw_cols = snap.get("sdf_owned_columns")
+        old_cols = _normalize_columns(raw_cols if isinstance(raw_cols, (list, tuple)) else [])
+        if old_cols or self.terrain.sdf_owned_columns:
+            old_mask, _ = self.terrain.owned_sample_mask({c: 0.0 for c in old_cols})
+            keep = old_mask
+            if self.terrain.sdf_mask is not None:
+                keep = keep | self.terrain.sdf_mask
+            snap_h = np.where(keep, cur, snap_h)
+        cur[:] = snap_h
+        self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
+
+    def _dug_entries(self) -> list[list[float]]:
+        dug = self.terrain.sdf_dug_m
+        if dug is None:
+            return []
+        rows, cols = np.nonzero(np.isfinite(dug))
+        return [[int(r), int(c), float(dug[r, c])] for r, c in zip(rows.tolist(), cols.tolist())]
+
+    def _restore_dug(self, entries: Sequence[Any]) -> None:
+        """Bitten ground from a snapshot, kept only where this patch still hands samples to meshes."""
+        dug = self.terrain.sdf_dug_m
+        if dug is None:
+            return
+        dug[:] = np.nan
+        mask = self.terrain.sdf_mask
+        for e in entries:
+            try:
+                r, c, v = int(e[0]), int(e[1]), float(e[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0 <= r < dug.shape[0] and 0 <= c < dug.shape[1] and math.isfinite(v) and mask is not None and mask[r, c]:
+                dug[r, c] = v
 
     # ------------------------------------------------------------------
     # Control inputs & server updates
@@ -348,6 +477,12 @@ class PhysicsBubble:
         m.waypoint_adf = [float(target_adf[0]), float(target_adf[1])] if target_adf is not None else None
         if dig is not None:
             m.stock_dig = bool(dig)
+        # A new goal (or none) starts its own account of progress and failure.
+        m.goal_reached = False
+        m.failure_reason = None
+        m.failure_detail = {}
+        m.progress_anchor = None
+        m.tilt_since_ms = -1.0
         if _record:
             self._window_control_log.append(
                 {"tick": self.tick, "op": "waypoint", "machine_id": machine_id, "target_adf": m.waypoint_adf, "dig": m.stock_dig}
@@ -439,12 +574,15 @@ class PhysicsBubble:
         if "min" not in spec or "max" not in spec:
             return False
         changed = False
+        dug = False
         if op == "dig":
             changed = self.terrain.carve_box_adf(spec["min"], spec["max"])
+            dug = self._record_sdf_dig(spec["min"], spec["max"])
         elif op == "place":
             changed = self.terrain.place_box_adf(spec["min"], spec["max"])
         if changed:
             self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
+        if changed or dug:
             self.terrain_patch_hash = self.terrain.compute_hash()
         if _record:
             self._window_control_log.append({"tick": self.tick, "op": "voxel_edit", "edit": edit})
@@ -466,58 +604,260 @@ class PhysicsBubble:
                 targets.append(0.0)
         return targets
 
-    def _compute_stock_firmware_targets(self, m: MachineRuntimeState) -> tuple[list[float], bool]:
-        """Built-in PID waypoint/heading/digging controller using the same MuJoCo actuators."""
+    def _derive_drive_geometry(self) -> None:
+        """Which actuators drive wheels and which steer, read from the model in its built pose.
+
+        A wheel is a velocity actuator on a hinge whose axis lies across the body (or one the
+        builder named wheel_l / wheel_r); its lateral offset, radius and which way of turning
+        rolls it forward come from where the model puts it. A steering joint is a position
+        actuator on a hinge whose axis is near vertical and that carries a wheel (or is named
+        steer / knuckle / ackermann). Uses a scratch MjData, so the bubble's state is untouched.
+        """
+        scratch = mujoco.MjData(self.model)
+        mujoco.mj_kinematics(self.model, scratch)
+        hinge = int(mujoco.mjtJoint.mjJNT_HINGE)
+        for m in self.machines:
+            root = m.root_body_id
+            r_root = scratch.xmat[root].reshape(3, 3)
+            p_root = scratch.xpos[root]
+            wheels: list[tuple[int, float, float, float, float]] = []
+            wheel_bodies: list[int] = []
+            candidates_steer: list[tuple[int, int, float, float, str]] = []
+            for idx, act in enumerate(m.spec.actuators):
+                jid = int(self.model.actuator_trnid[act.index, 0])
+                if int(self.model.jnt_type[jid]) != hinge:
+                    continue
+                body = int(self.model.jnt_bodyid[jid])
+                axis = r_root.T @ np.asarray(scratch.xaxis[jid], dtype=np.float64)
+                rel = r_root.T @ (np.asarray(scratch.xpos[body], dtype=np.float64) - p_root)
+                name = act.joint_name.lower()
+                named_wheel = act.role in ("wheel_l", "wheel_r")
+                if act.mode == "velocity" and (named_wheel or abs(float(axis[1])) > 0.7):
+                    # Turning about +Y (left) rolls the wheel towards +X: forward is the sign of axis Y.
+                    sign = 1.0 if float(axis[1]) >= -1e-6 else -1.0
+                    if abs(float(axis[1])) < 0.3:
+                        sign = 1.0
+                    radius = self._wheel_radius(body, m.spec.wheel_radius_m)
+                    lateral = float(rel[1])
+                    if abs(lateral) < 1e-3 and named_wheel:
+                        lateral = (0.5 if act.role == "wheel_l" else -0.5) * m.spec.track_width_m
+                    wheels.append((idx, lateral, radius, sign, float(act.gear or 1.0)))
+                    wheel_bodies.append(body)
+                elif act.mode == "position" and (abs(float(axis[2])) > 0.7 or any(h in name for h in STEER_NAME_HINTS)):
+                    candidates_steer.append((idx, body, float(rel[0]), 1.0 if float(axis[2]) >= 0.0 else -1.0, name))
+            steers: list[tuple[int, float, float]] = []
+            steer_bodies: list[int] = []
+            for idx, body, x, sign, name in candidates_steer:
+                carries_wheel = any(self._is_ancestor(body, wb) for wb in wheel_bodies)
+                if carries_wheel or any(h in name for h in STEER_NAME_HINTS):
+                    steers.append((idx, x, sign))
+                    steer_bodies.append(body)
+            m.wheel_drives = wheels
+            m.steer_joints = steers
+            m.wheel_body_ids = wheel_bodies
+            if steers:
+                # The machine turns about its unsteered axle (its centre when every wheel steers).
+                fixed_x = [float((r_root.T @ (np.asarray(scratch.xpos[wb], dtype=np.float64) - p_root))[0])
+                           for wb in wheel_bodies if not any(self._is_ancestor(sb, wb) for sb in steer_bodies)]
+                m.steer_ref_x = sum(fixed_x) / len(fixed_x) if fixed_x else 0.0
+                m.steer_base_m = max(0.3, max(abs(x - m.steer_ref_x) for _, x, _ in steers))
+                reach = 0.6
+                for idx, _, _ in steers:
+                    lim = m.spec.actuators[idx].limits_si
+                    if lim is not None:
+                        reach = min(reach, abs(float(lim[0])), abs(float(lim[1])))
+                m.steer_max_rad = max(0.1, reach)
+
+    def _is_ancestor(self, ancestor: int, body: int) -> bool:
+        b = body
+        while b > 0:
+            if b == ancestor:
+                return True
+            b = int(self.model.body_parentid[b])
+        return False
+
+    def _wheel_radius(self, body: int, fallback: float) -> float:
+        best = 0.0
+        start = int(self.model.body_geomadr[body])
+        for g in range(start, start + int(self.model.body_geomnum[body])):
+            gtype = int(self.model.geom_type[g])
+            size = self.model.geom_size[g]
+            if gtype in (int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_SPHERE), int(mujoco.mjtGeom.mjGEOM_CAPSULE)):
+                best = max(best, float(size[0]))
+            elif gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID):
+                best = max(best, float(size[0]), float(size[2]))
+        return best if best > 0.02 else max(0.1, float(fallback))
+
+    def _goal_vector(self, m: MachineRuntimeState) -> tuple[float, float, float] | None:
+        """(dx, dy, dist) in world Z-up from the root to the waypoint, or None without one."""
+        if m.waypoint_adf is None:
+            return None
         pos_zup = self.data.qpos[m.root_qpos_adr : m.root_qpos_adr + 3]
+        # Target in Z-up: (x_adf, -z_adf)
+        dx = m.waypoint_adf[0] - float(pos_zup[0])
+        dy = -m.waypoint_adf[1] - float(pos_zup[1])
+        return dx, dy, math.hypot(dx, dy)
+
+    def _compute_stock_firmware_targets(self, m: MachineRuntimeState) -> tuple[list[float], bool]:
+        """Built-in waypoint/heading/digging controller using the same MuJoCo actuators.
+
+        Skid steer (any number of wheels, by their lateral offsets), Ackermann or four-wheel
+        steering where the design has steering joints, braking to a stop within ARRIVAL_TOL_M,
+        and the boom and scoop lowered into the ground while digging.
+        """
         quat_zup = self.data.qpos[m.root_qpos_adr + 3 : m.root_qpos_adr + 7]
-        pos_adf = zup_vec_to_adf(pos_zup)
         yaw_zup = _yaw_from_zup_quat(quat_zup)
 
         v_lin = 0.0
         omega = 0.0
+        tan_delta = 0.0
         dig_active = False
+        steering = bool(m.steer_joints)
 
-        if m.waypoint_adf is not None:
-            # Target in Z-up: (x_adf, -z_adf)
-            tx_zup = m.waypoint_adf[0]
-            ty_zup = -m.waypoint_adf[1]
-            dx = tx_zup - float(pos_zup[0])
-            dy = ty_zup - float(pos_zup[1])
-            dist = math.hypot(dx, dy)
-            if dist > 0.35:
+        goal = self._goal_vector(m)
+        if goal is not None:
+            dx, dy, dist = goal
+            if m.goal_reached or dist <= ARRIVAL_TOL_M:
+                m.goal_reached = True
+            else:
                 desired_yaw = math.atan2(dy, dx)
                 yaw_err = _wrap_angle(desired_yaw - yaw_zup)
-                omega = max(-1.2, min(1.2, 2.2 * yaw_err))
-                heading_factor = max(0.0, math.cos(yaw_err))
-                v_lin = min(1.8, 0.9 * dist) * heading_factor
-                dig_active = m.stock_dig and dist < 6.0
-            else:
-                dig_active = m.stock_dig
+                speed = min(STOCK_MAX_SPEED_MPS, 0.9 * dist)
+                if steering:
+                    # Bicycle model about the unsteered axle: the yaw rate follows from the steering
+                    # angle, so the wheels never fight the geometry. A goal behind, or inside the
+                    # tightest circle the steering allows, is reached by backing up on opposite lock.
+                    base, reach = m.steer_base_m, m.steer_max_rad
+                    r_min = base / math.tan(reach)
+                    side = 1.0 if yaw_err >= 0.0 else -1.0
+                    cy, sy = math.cos(yaw_zup), math.sin(yaw_zup)
+                    bx, by = cy * dx + sy * dy, -sy * dx + cy * dy
+                    inside = math.hypot(bx, by - side * r_min) < 0.95 * r_min
+                    if abs(yaw_err) > 1.9 or inside:
+                        v_lin = -min(0.6, speed)
+                        delta = -side * reach
+                    else:
+                        v_lin = speed * max(0.35, math.cos(yaw_err))
+                        delta = max(-reach, min(reach, 1.5 * yaw_err))
+                    tan_delta = math.tan(delta)
+                    omega = v_lin * tan_delta / base
+                else:
+                    # Skid steer: turn on the spot first, then drive in while correcting heading.
+                    omega = max(-1.2, min(1.2, 2.2 * yaw_err))
+                    v_lin = 0.0 if abs(yaw_err) > 0.6 else speed * math.cos(yaw_err)
+                dig_active = m.stock_dig and dist < 6.0 and v_lin >= 0.0
         elif m.stock_dig:
             # Slow forward crawl while digging
             v_lin = 0.55
             dig_active = True
 
+        n_act = len(m.spec.actuators)
+        targets: list[float] = [0.0] * n_act
+        assigned = [False] * n_act
+        if m.wheel_drives:
+            for slot, lateral, radius, sign, gear in m.wheel_drives:
+                # Each wheel rolls at the ground speed of its own track: v - omega * (left offset).
+                targets[slot] = sign * gear * (v_lin - omega * lateral) / max(0.05, radius)
+                assigned[slot] = True
+        if steering:
+            for slot, x, sign in m.steer_joints:
+                act = m.spec.actuators[slot]
+                # Each steered wheel points along its own arc about the turning centre.
+                delta_i = math.atan((x - m.steer_ref_x) * tan_delta / m.steer_base_m)
+                lo, hi = act.limits_si if act.limits_si is not None else (-0.6, 0.6)
+                targets[slot] = max(lo, min(hi, sign * delta_i))
+                assigned[slot] = True
+
         r = max(0.1, m.spec.wheel_radius_m)
         half_track = 0.5 * m.spec.track_width_m
-        # Differential drive wheel angular velocities (rad/s)
         w_left = (v_lin - omega * half_track) / r
         w_right = (v_lin + omega * half_track) / r
-
-        targets: list[float] = []
-        for act in m.spec.actuators:
+        for idx, act in enumerate(m.spec.actuators):
+            if assigned[idx]:
+                continue
+            name = act.joint_name.lower()
             if act.role == "wheel_l":
-                targets.append(w_left)
+                targets[idx] = w_left
             elif act.role == "wheel_r":
-                targets.append(w_right)
+                targets[idx] = w_right
             elif act.role == "arm_boom":
                 # Lower boom into regolith when digging, carry stowed otherwise
-                targets.append(0.72 if dig_active else -0.35)
+                targets[idx] = 0.72 if dig_active else -0.35
             elif act.role == "arm_scoop":
-                targets.append(0.35 if dig_active else -0.45)
-            else:
-                targets.append(0.0)
+                targets[idx] = 0.35 if dig_active else -0.45
+            elif act.mode == "position" and any(h in name for h in STICK_NAME_HINTS):
+                targets[idx] = 0.45 if dig_active else 0.0
         return targets, dig_active
+
+    def _update_goal_progress(self, m: MachineRuntimeState) -> None:
+        """Once per control tick: has the machine reached its waypoint, or physically failed to?
+
+        Failures are judged only for stock firmware with a goal still ahead: `browned_out` (no
+        energy left to move), `tipped` (rolled past ~70 degrees for TIP_SUSTAIN_MS, or upside
+        down at once), `high_centered` (chassis on the ground, most wheels off it, no progress
+        for HIGH_CENTER_WINDOW_MS), `stalled` (no progress for STALL_WINDOW_MS while driving).
+        """
+        goal = self._goal_vector(m)
+        if goal is None:
+            m.progress_anchor = None
+            m.tilt_since_ms = -1.0
+            return
+        dx, dy, dist = goal
+        if not m.goal_reached and dist <= ARRIVAL_TOL_M and m.failure_reason is None:
+            m.goal_reached = True
+        if m.goal_reached or m.failure_reason is not None or m.control_mode != "stock_firmware":
+            m.progress_anchor = None
+            return
+        pos_zup = self.data.qpos[m.root_qpos_adr : m.root_qpos_adr + 3]
+        quat_zup = self.data.qpos[m.root_qpos_adr + 3 : m.root_qpos_adr + 7]
+        x, y = float(pos_zup[0]), float(pos_zup[1])
+        yaw = _yaw_from_zup_quat(quat_zup)
+        t = float(self.sim_time_ms)
+        here = zup_vec_to_adf(pos_zup)
+        where = {"at": [round(float(here[0]), 3), round(float(here[2]), 3)],
+                 "target": [round(m.waypoint_adf[0], 3), round(m.waypoint_adf[1], 3)],
+                 "distance_m": round(dist, 3)}
+
+        if m.battery_mj <= 0.0:
+            self._fail(m, "browned_out", {**where, "battery_mJ": 0})
+            return
+        tilt = _tilt_cos_from_zup_quat(quat_zup)
+        if tilt < 0.0:
+            self._fail(m, "tipped", {**where, "tilt_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, tilt)))), 1)})
+            return
+        if tilt < TIP_COS:
+            if m.tilt_since_ms < 0.0:
+                m.tilt_since_ms = t
+            elif t - m.tilt_since_ms >= TIP_SUSTAIN_MS:
+                self._fail(m, "tipped", {**where, "tilt_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, tilt)))), 1)})
+                return
+        else:
+            m.tilt_since_ms = -1.0
+
+        a = m.progress_anchor
+        if a is None:
+            m.progress_anchor = [x, y, yaw, t]
+            return
+        moved = math.hypot(x - a[0], y - a[1])
+        turned = abs(_wrap_angle(yaw - a[2]))
+        if moved >= PROGRESS_M or turned >= PROGRESS_TURN_RAD:
+            m.progress_anchor = [x, y, yaw, t]
+            return
+        elapsed = t - a[3]
+        n_wheels = len(m.wheel_body_ids)
+        wheel_frac = (m.wheel_ground_contacts / n_wheels) if n_wheels else 1.0
+        detail = {**where, "window_s": round(elapsed / 1000.0, 2), "moved_m": round(moved, 3),
+                  "wheels_on_ground": m.wheel_ground_contacts, "wheels": n_wheels,
+                  "chassis_on_ground": bool(m.chassis_ground_contact)}
+        if m.chassis_ground_contact and wheel_frac < 0.5 and elapsed >= HIGH_CENTER_WINDOW_MS:
+            self._fail(m, "high_centered", detail)
+        elif elapsed >= STALL_WINDOW_MS:
+            self._fail(m, "stalled", detail)
+
+    def _fail(self, m: MachineRuntimeState, reason: str, detail: dict[str, Any]) -> None:
+        m.failure_reason = reason
+        m.failure_detail = detail
+        m.progress_anchor = None
 
     def _compute_manual_drive_targets(self, m: MachineRuntimeState) -> tuple[list[float], bool]:
         throttle = max(-1.0, min(1.0, float(m.manual_cmd.get("throttle", 0.0))))
@@ -529,24 +869,49 @@ class PhysicsBubble:
 
         # Brake holds the wheels at zero speed; the arm keeps following its command.
         v_lin = 0.0 if braking else throttle * 2.5
-        omega = 0.0 if braking else steer * 1.4
+        # Client convention: steer > 0 turns right (clockwise from above = negative Z-up yaw rate).
+        steering = bool(m.steer_joints) and m.steer_base_m > 0.1
+        if steering:
+            delta_ref = 0.0 if braking else -steer * 0.52
+            tan_delta = math.tan(delta_ref)
+            omega = v_lin * tan_delta / m.steer_base_m
+        else:
+            tan_delta = 0.0
+            omega = 0.0 if braking else -steer * 1.4
+
+        n_act = len(m.spec.actuators)
+        targets: list[float] = [0.0] * n_act
+        assigned = [False] * n_act
+        if m.wheel_drives:
+            for slot, lateral, radius, sign, gear in m.wheel_drives:
+                targets[slot] = sign * gear * (v_lin - omega * lateral) / max(0.05, radius)
+                assigned[slot] = True
+        if steering:
+            for slot, x, sign in m.steer_joints:
+                act = m.spec.actuators[slot]
+                delta_i = math.atan((x - m.steer_ref_x) * tan_delta / m.steer_base_m)
+                lo, hi = act.limits_si if act.limits_si is not None else (-0.6, 0.6)
+                targets[slot] = max(lo, min(hi, sign * delta_i))
+                assigned[slot] = True
+
         r = max(0.1, m.spec.wheel_radius_m)
         half_track = 0.5 * m.spec.track_width_m
         w_left = (v_lin - omega * half_track) / r
         w_right = (v_lin + omega * half_track) / r
-
-        targets: list[float] = []
-        for act in m.spec.actuators:
+        for idx, act in enumerate(m.spec.actuators):
+            if assigned[idx]:
+                continue
+            name = act.joint_name.lower()
             if act.role == "wheel_l":
-                targets.append(w_left)
+                targets[idx] = w_left
             elif act.role == "wheel_r":
-                targets.append(w_right)
+                targets[idx] = w_right
             elif act.role == "arm_boom":
-                targets.append(0.72 if dig_active else arm_pitch)
+                targets[idx] = 0.72 if dig_active else arm_pitch
             elif act.role == "arm_scoop":
-                targets.append(0.35 if dig_active else scoop_pitch)
-            else:
-                targets.append(0.0)
+                targets[idx] = 0.35 if dig_active else scoop_pitch
+            elif act.mode == "position" and any(h in name for h in STICK_NAME_HINTS):
+                targets[idx] = 0.45 if dig_active else 0.5 * arm_pitch
         return targets, dig_active
 
     def _resolve_machine_controls(self, m: MachineRuntimeState) -> tuple[list[float], bool]:
@@ -579,8 +944,12 @@ class PhysicsBubble:
             m.status = "tipped" if tipped else "ok"
             return self._compute_manual_drive_targets(m)
 
-        # Default: stock_firmware
+        # Default: stock_firmware. A machine that has physically failed its goal holds where it is.
         m.status = "tipped" if tipped else "ok"
+        if m.failure_reason is not None:
+            if FAILURE_STATUS.get(m.failure_reason) == "stuck":
+                m.status = "stuck"
+            return self._compute_brake_hold_targets(m), False
         return self._compute_stock_firmware_targets(m)
 
     # ------------------------------------------------------------------
@@ -605,7 +974,15 @@ class PhysicsBubble:
         scoop_rot = self.data.xmat[m.scoop_body_id].reshape(3, 3)
         # Transform scoop cutting edge tip into world Z-up frame
         scoop_tip_zup = scoop_pos + scoop_rot @ np.array([0.36, 0.0, -0.12], dtype=np.float64)
-        ground_z = self.terrain.sample_height_zup(float(scoop_tip_zup[0]), float(scoop_tip_zup[1]))
+        tx, ty = float(scoop_tip_zup[0]), float(scoop_tip_zup[1])
+        if self.terrain.sdf_owned_zup(tx, ty):
+            # The heightfield is pushed down here; the ground is the SDF mesh under the tip, or
+            # lower where this session has already bitten it.
+            ground_z = self._sdf_ground_at(scoop_tip_zup)
+            if ground_z is None:
+                return
+        else:
+            ground_z = self.terrain.sample_height_zup(tx, ty)
         clearance = float(scoop_tip_zup[2]) - ground_z
         if clearance > 0.14:
             return
@@ -621,8 +998,10 @@ class PhysicsBubble:
 
         # machine_id names the actor whose land rights the server checks the bite against.
         edit = {"op": "dig", "spec": {"shape": "box", "min": bmin, "max": bmax}, "machine_id": m.spec.machine_id}
-        if self.terrain.carve_box_adf(bmin, bmax):
+        carved = self.terrain.carve_box_adf(bmin, bmax)
+        if carved:
             self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
+        if self._record_sdf_dig(bmin, bmax) or carved:
             self.terrain_patch_hash = self.terrain.compute_hash()
         self._pending_voxel_edits.append(edit)
         # Mars regolith bulk density ~1500 kg/m^3 -> small scoop bite ~2.5-6 kg
@@ -630,21 +1009,110 @@ class PhysicsBubble:
         m.payload_soil_kg += round(vol_m3 * 1500.0, 4)
         m.last_dig_sim_ms = self.sim_time_ms
 
+    _STATIC_GROUP = np.array([0, 1, 0, 0, 0, 0], dtype=np.uint8)
+    _RAY_NUDGES = ((0.0, 0.0), (1.3e-3, 0.7e-3), (-0.9e-3, 1.1e-3), (0.6e-3, -1.4e-3))
+
+    def _ray_ground(self, x: float, y: float, z_from: float, max_drop: float) -> float | None:
+        """Height of the first static group-1 surface (SDF piece, rock, box) below (x, y, z_from), or None.
+
+        Lattice points sit exactly on Surface Nets quad diagonals, and a ray straight down the
+        shared edge of two convex pieces can slip between them, so a miss is retried a hair
+        to the side (fixed offsets: deterministic).
+        """
+        vec = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        gid = np.zeros(1, dtype=np.int32)
+        for ox, oy in self._RAY_NUDGES:
+            pnt = np.array([x + ox, y + oy, z_from], dtype=np.float64)
+            dist = mujoco.mj_ray(self.model, self.data, pnt, vec, self._STATIC_GROUP, 1, -1, gid)
+            if 0.0 <= dist <= max_drop:
+                return float(z_from - dist)
+        return None
+
+    def _sdf_ground_at(self, tip_zup: np.ndarray) -> float | None:
+        """Ground under a point in SDF-owned columns: the mesh, lowered by bites already taken."""
+        x, y = float(tip_zup[0]), float(tip_zup[1])
+        g = self._ray_ground(x, y, float(tip_zup[2]) + 0.2, 2.2)
+        if g is None:
+            return None
+        dug = self.terrain.sdf_dug_m
+        if dug is None or not np.isfinite(dug).any():
+            return g
+        t = self.terrain
+        u, v = t._uv(x, y)
+        u = min(max(u, 0.0), t.ncol - 1.0)
+        v = min(max(v, 0.0), t.nrow - 1.0)
+        c0, r0 = int(math.floor(u)), int(math.floor(v))
+        c1, r1 = min(c0 + 1, t.ncol - 1), min(r0 + 1, t.nrow - 1)
+        fu, fv = u - c0, v - r0
+
+        def at(r: int, c: int) -> float:
+            h = dug[r, c]
+            return float(h) if math.isfinite(h) else g
+
+        bil = (1 - fu) * (1 - fv) * at(r0, c0) + fu * (1 - fv) * at(r0, c1) + (1 - fu) * fv * at(r1, c0) + fu * fv * at(r1, c1)
+        return min(g, bil)
+
+    def _record_sdf_dig(self, bmin: Sequence[float], bmax: Sequence[float]) -> bool:
+        """Lower the bitten ground of SDF-owned samples inside an ADF dig box (the mesh itself is static).
+
+        Mirrors carve_box_adf on the heightfield: each sample's ground goes down to the box
+        floor, so a second bite in the same place finds nothing left to take there.
+        """
+        t = self.terrain
+        dug = t.sdf_dug_m
+        if dug is None or t.sdf_mask is None or not t.sdf_owned_columns:
+            return False
+        masks = t._box_masks(bmin, bmax)
+        if masks is None:
+            return False
+        row_mask, col_mask = masks
+        target = float(min(bmin[1], bmax[1]))
+        top = float(max(bmin[1], bmax[1]))
+        cx, cy = t.center_zup
+        xs = np.linspace(cx - t.half_m, cx + t.half_m, t.ncol)
+        ys = np.linspace(cy - t.half_m, cy + t.half_m, t.nrow)
+        changed = False
+        for r in np.nonzero(row_mask)[0].tolist():
+            for c in np.nonzero(col_mask)[0].tolist():
+                if not t.sdf_mask[r, c]:
+                    continue
+                cur = dug[r, c]
+                if not math.isfinite(cur):
+                    g = self._ray_ground(float(xs[c]), float(ys[r]), top + 0.2, top - target + 2.5)
+                    if g is None:
+                        continue
+                    cur = g
+                new = min(cur, target)
+                if not (dug[r, c] == new):
+                    dug[r, c] = new
+                    changed = True
+        return changed
+
     def _update_contact_flags(self) -> None:
+        touching: list[set[int]] = []
         for m in self.machines:
             m.contact_flags = 0
+            m.chassis_ground_contact = False
+            touching.append(set())
         for ci in range(int(self.data.ncon)):
             con = self.data.contact[ci]
             b1 = int(self.model.geom_bodyid[con.geom1])
             b2 = int(self.model.geom_bodyid[con.geom2])
-            for m in self.machines:
+            for i, m in enumerate(self.machines):
                 if b1 in m.link_body_ids or b2 in m.link_body_ids:
                     if b1 == 0 or b2 == 0:
                         m.contact_flags |= 1  # ground/voxel contact
+                        other = b2 if b1 == 0 else b1
+                        if other == m.root_body_id:
+                            m.chassis_ground_contact = True
+                        elif other in m.wheel_body_ids:
+                            touching[i].add(other)
                     if b1 == m.scoop_body_id or b2 == m.scoop_body_id:
                         m.contact_flags |= 2  # scoop contact
                     if b1 == m.root_body_id or b2 == m.root_body_id:
                         m.contact_flags |= 4  # chassis body contact
+        for m, bodies in zip(self.machines, touching):
+            m.wheel_ground_contacts = len(bodies)
 
     def _refresh_lidar(self, *, force: bool = False) -> None:
         lidar_period_ms = 1000.0 / PHYSICS_DEFAULTS["lidar_hz"]  # 50 ms = 20 Hz
@@ -775,14 +1243,86 @@ class PhysicsBubble:
         self.tick += 1
         self.t_world_ms += int(round(self.substeps_per_tick * self.dt_s * 1000.0))
         self._update_contact_flags()
+        for m in self.machines:
+            self._update_goal_progress(m)
         self._refresh_lidar(force=False)
 
     # ------------------------------------------------------------------
     # Outputs: 20 Hz Poses, 50 Hz Binary Observations, 1 Hz Checkpoints
     # ------------------------------------------------------------------
 
+    def suspension_joints(self, m: MachineRuntimeState) -> list[tuple[int, bool]]:
+        """(qpos address, is_hinge) of the machine's suspension: passive hinge/slide joints that are
+        limited or sprung. Hinges about a near-vertical axis are passive steering, not suspension.
+        Read once from the built pose on a scratch MjData and cached."""
+        cache = self.__dict__.setdefault("_susp_cache", {})
+        hit = cache.get(m.spec.machine_id)
+        if hit is not None:
+            return hit
+        scratch = mujoco.MjData(self.model)
+        mujoco.mj_kinematics(self.model, scratch)
+        r_root = scratch.xmat[m.root_body_id].reshape(3, 3)
+        actuated = {int(self.model.actuator_trnid[a.index, 0]) for a in m.spec.actuators}
+        bodies = set(m.link_body_ids)
+        hinge, slide = int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)
+        out: list[tuple[int, bool]] = []
+        for j in range(self.model.njnt):
+            jt = int(self.model.jnt_type[j])
+            if jt not in (hinge, slide) or j in actuated or int(self.model.jnt_bodyid[j]) not in bodies:
+                continue
+            if not (bool(self.model.jnt_limited[j]) or float(self.model.jnt_stiffness[j]) > 0.0):
+                continue
+            if jt == hinge and abs(float((r_root.T @ scratch.xaxis[j])[2])) > 0.7:
+                continue
+            out.append((int(self.model.jnt_qposadr[j]), jt == hinge))
+        cache[m.spec.machine_id] = out
+        return out
+
+    def machine_telemetry(self, m: MachineRuntimeState) -> dict[str, Any]:
+        """Live proving telemetry: speed, tilt, power, per-wheel ground contact (terrain heightfield,
+        rocks and SDF pieces: every static geom is on the world body), suspension travel (deg for
+        hinges, m for slides), total wheel torque, payload and chassis ground contact."""
+        d = self.data
+        on_ground: set[int] = set()
+        belly = False
+        wheels = set(m.wheel_body_ids)
+        for ci in range(int(d.ncon)):
+            con = d.contact[ci]
+            b1 = int(self.model.geom_bodyid[con.geom1])
+            b2 = int(self.model.geom_bodyid[con.geom2])
+            if b1 != 0 and b2 != 0:
+                continue
+            other = b2 if b1 == 0 else b1
+            if other in wheels:
+                on_ground.add(other)
+            elif other == m.root_body_id:
+                belly = True
+        vel = d.qvel[m.root_qvel_adr: m.root_qvel_adr + 3]
+        tilt_cos = _tilt_cos_from_zup_quat(d.qpos[m.root_qpos_adr + 3: m.root_qpos_adr + 7])
+        susp = [round(math.degrees(float(d.qpos[adr])) if is_hinge else float(d.qpos[adr]), 3)
+                for adr, is_hinge in self.suspension_joints(m)]
+        torque = 0.0
+        for slot, *_rest in m.wheel_drives:
+            act = m.spec.actuators[slot]
+            torque += abs(float(d.actuator_force[act.index]) * float(act.gear or 1.0))
+        return {
+            "speed_mps": round(math.hypot(float(vel[0]), float(vel[1])), 3),
+            "tilt_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, tilt_cos)))), 2),
+            "power_w": round(float(m.last_power_w), 1),
+            "wheel_contacts": [1 if b in on_ground else 0 for b in m.wheel_body_ids],
+            "susp_travel": susp,
+            "torque_nm": round(torque, 1),
+            "payload_kg": round(float(m.payload_soil_kg), 3),
+            "belly_contact": belly,
+        }
+
     def get_pose_frame(self) -> dict[str, Any]:
-        """Extract 20 Hz WebGL pose frame in site ADF Y-up coordinates (`design.links[]` order)."""
+        """Extract 20 Hz WebGL pose frame in site ADF Y-up coordinates (`design.links[]` order).
+
+        Proving-ground bubbles (site `proving_*`) also carry per-machine `telemetry`; site
+        bubbles send exactly the frame they always have.
+        """
+        proving = self.site.startswith("proving_")
         machines_out = []
         for m in self.machines:
             links_poses = []
@@ -800,14 +1340,15 @@ class PhysicsBubble:
                         round(q_adf[3], 5),
                     ]
                 )
-            machines_out.append(
-                {
-                    "id": m.spec.machine_id,
-                    "link_ids": m.spec.link_ids,
-                    "links": links_poses,
-                    "status": m.status,
-                }
-            )
+            entry = {
+                "id": m.spec.machine_id,
+                "link_ids": m.spec.link_ids,
+                "links": links_poses,
+                "status": m.status,
+            }
+            if proving:
+                entry["telemetry"] = self.machine_telemetry(m)
+            machines_out.append(entry)
         return {
             "type": "pose_frame",
             "bubble_id": self.bubble_id,
@@ -887,6 +1428,13 @@ class PhysicsBubble:
                     "joint_q": joint_q,
                     "status": m.status,
                     "payload": {"soil_kg": round(m.payload_soil_kg, 4)},
+                    # The goal this second ran under, and how it stands: the server ends a
+                    # program step on goal_reached, or on failure_reason with failure_detail.
+                    "waypoint": list(m.waypoint_adf) if m.waypoint_adf is not None else None,
+                    "goal_dig": bool(m.stock_dig),
+                    "goal_reached": bool(m.goal_reached),
+                    "failure_reason": m.failure_reason,
+                    "failure_detail": dict(m.failure_detail),
                     "ext": {
                         "battery_mJ": int(round(m.battery_mj)),
                         "control_mode": m.control_mode,

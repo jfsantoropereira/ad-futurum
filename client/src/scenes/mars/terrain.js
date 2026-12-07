@@ -96,8 +96,8 @@ import { smooth, clamp } from '../../../../shared/terrain/field.js';
 import { atan, hypot } from '../../../../shared/terrain/math.js';
 import { createGround, MAX_BITE_RADIUS_M, MAX_BITE_DEPTH_M, MAX_BITE_VOLUME_M3, REPOSE_DEG as GROUND_REPOSE_DEG } from '../../../../shared/ground.js';
 import { lattice } from '../../../../shared/sim/terrain.js';
-import { createVoxelWorld, CHUNK_WORLD_M } from '../../../../shared/voxels.js';
-import { createVoxelRenderer } from './voxels.js';
+import { createVoxelWorld, CHUNK_WORLD_M, CHUNK_VOLUME, decodeChunkRLE, base64ToRle } from '../../../../shared/voxels.js';
+import { createVoxelRenderer, VOX_MASK_GLSL } from './voxels.js';
 
 const LAT = 0.25;                 // finest cell, m
 const N = 32;                     // cells per patch edge
@@ -106,7 +106,7 @@ const PN = N / 2 + 3;             // parent vertices under a patch, with one rin
 const ATLAS = 1024;
 const PER_ROW = Math.floor(ATLAS / S);
 const SLOTS = PER_ROW * PER_ROW;
-const MAX_INST = 1400;
+const MAX_INST = 2400;             // (the pins round edited ground can add several hundred level-0 quarters)
 const REPOSE_DEG = GROUND_REPOSE_DEG;   // loose soil at rest: the engine's figure (shared/ground.js)
 const MORPH_END = 0.96;           // a patch has become its parent at this share of its range
 const LEDGE_CELL = 12;            // ledges (24 m and under) are in the mesh below this cell size
@@ -173,10 +173,14 @@ export async function createTerrain(siteId, opts = {}) {
   const CONTACT = 18;
   let focusFree = 0;
   const lodU = { value: new THREE.Vector3() };
+  const pinOff = { value: 0 };
   function setLod() {
     morphFrom = (MORPH_END * 1.004 + Math.SQRT1_2 / Q.range) / 2 + 0.01;
     for (let L = 0; L <= top; L++) full[L] = MORPH_END * Q.range * sizeOf(L) * 1.004;
     focusFree = Math.max(0, CONTACT - morphFrom * Q.range * sizeOf(0));
+    // Inside a pin box the ground counts as this far away: just short of where level 0 starts to
+    // morph. The box is level 0 unmorphed; past it the levels coarsen as soon as stitching allows.
+    pinOff.value = Math.max(0, morphFrom * Q.range * sizeOf(0) - 0.5);
     lodU.value.set(Q.range * N, morphFrom, MORPH_END);
   }
   setLod();
@@ -219,11 +223,19 @@ export async function createTerrain(siteId, opts = {}) {
   // What is kept here is only a copy of its height changes in dense 32x32
   // tiles, for the fast paths that draw (compose) and answer heightAt.
   const dig = new Map();
-  let lastDigKey = NaN, lastDig = null;
+  // Beside it, the top surface of edited voxel columns (shared/voxels.js columnSurfaceY), as a
+  // height change from the virgin ground, node by node (NaN where the column has no edits).
+  // Where it is set it wins: the heightfield then has the SDF's surface, so where the SDF
+  // mesh hands an edited column back to the heightfield (beyond its LOD) a pit stays a pit.
+  const sdfDig = new Map();
+  let lastDigKey = NaN, lastDig = null, lastSdf = null;
+  const hasDelta = () => dig.size > 0 || sdfDig.size > 0;
   function delta(gx, gz) {
     const k = tkey(gx >> 5, gz >> 5);
-    if (k !== lastDigKey) { lastDigKey = k; lastDig = dig.get(k) || null; }
-    return lastDig ? lastDig[(gz & 31) * 32 + (gx & 31)] : 0;
+    if (k !== lastDigKey) { lastDigKey = k; lastDig = dig.get(k) || null; lastSdf = sdfDig.get(k) || null; }
+    const o = (gz & 31) * 32 + (gx & 31);
+    if (lastSdf) { const v = lastSdf[o]; if (v === v) return v; }
+    return lastDig ? lastDig[o] : 0;
   }
   function digTile(gx, gz) {
     const k = tkey(gx >> 5, gz >> 5);
@@ -236,7 +248,7 @@ export async function createTerrain(siteId, opts = {}) {
     const gx = x / LAT, gz = z / LAT, ix = Math.floor(gx), iz = Math.floor(gz), fx = gx - ix, fz = gz - iz;
     const t = tile(ix >> 5, iz >> 5), lx = ix & 31, lz = iz & 31, o = lz * 33 + lx;
     let h00 = t.h[o], h10 = t.h[o + 1], h01 = t.h[o + 33], h11 = t.h[o + 34];
-    if (dig.size) { h00 += delta(ix, iz); h10 += delta(ix + 1, iz); h01 += delta(ix, iz + 1); h11 += delta(ix + 1, iz + 1); }
+    if (hasDelta()) { h00 += delta(ix, iz); h10 += delta(ix + 1, iz); h01 += delta(ix, iz + 1); h11 += delta(ix + 1, iz + 1); }
     // Same diagonal as the drawn triangles: (i+1, j) to (i, j+1).
     if (fx + fz <= 1) return h00 + fx * (h10 - h00) + fz * (h01 - h00);
     return h11 + (1 - fx) * (h01 - h11) + (1 - fz) * (h10 - h11);
@@ -250,7 +262,7 @@ export async function createTerrain(siteId, opts = {}) {
     const gx = x / LAT, gz = z / LAT, ix = Math.floor(gx), iz = Math.floor(gz), fx = gx - ix, fz = gz - iz;
     if (tiles.has(tkey(ix >> 5, iz >> 5))) return heightAt(x, z);
     // (Rounded as the tiles store them, so the two agree to the last bit.)
-    const node = (i, j) => Math.fround(H(i * LAT, j * LAT, LAT)) + (dig.size ? delta(i, j) : 0);
+    const node = (i, j) => Math.fround(H(i * LAT, j * LAT, LAT)) + (hasDelta() ? delta(i, j) : 0);
     if (fx + fz <= 1) { const h00 = node(ix, iz); return h00 + fx * (node(ix + 1, iz) - h00) + fz * (node(ix, iz + 1) - h00); }
     const h11 = node(ix + 1, iz + 1);
     return h11 + (1 - fx) * (node(ix, iz + 1) - h11) + (1 - fz) * (node(ix + 1, iz) - h11);
@@ -400,7 +412,7 @@ export async function createTerrain(siteId, opts = {}) {
 
   /** Adds the dig layer, lays the parent's surface under the patch, uploads (all of it, or the texels i0..i1 x j0..j1). */
   function compose(n, i0 = -1, j0 = -1, i1 = N + 1, j1 = N + 1) {
-    const step = n.step, sd = stage.image.data, hasDig = dig.size > 0, pc = n.pc, whole = i0 === -1 && j0 === -1 && i1 === N + 1 && j1 === N + 1;
+    const step = n.step, sd = stage.image.data, hasDig = hasDelta(), pc = n.pc, whole = i0 === -1 && j0 === -1 && i1 === N + 1 && j1 === N + 1;
     if (pc) {
       if (hasDig) for (let b = 0; b < PN; b++) for (let a = 0; a < PN; a++) PG[b * PN + a] = pc[b * PN + a] + delta(n.gx0 + (2 * a - 2) * step, n.gz0 + (2 * b - 2) * step);
       else PG.set(pc);
@@ -515,6 +527,80 @@ export async function createTerrain(siteId, opts = {}) {
     materialAt: (x, z) => model.materialAt(x, z),
   };
   const voxelWorld = createVoxelWorld(voxelTerrainRef);
+  /**
+   * The paint the finest level of this heightfield gives the 0.25 m nodes of a
+   * 4 m voxel column (both ends included), worked out as stepJob() does it:
+   * virgin height, soil, ice and drift, rounded as the atlas stores them. The
+   * SDF mesh paints its untouched surface from this, so it is this ground.
+   */
+  function paintColumn(cx, cz) {
+    const c = LAT, n = Math.round(CHUNK_WORLD_M / c) + 1, E = n + 2, x0 = cx * CHUNK_WORLD_M, z0 = cz * CHUNK_WORLD_M;
+    // (the steepness tiles the ledges need, laid a few at a time; H() lays any still missing itself)
+    for (let i = 0; i < 16 && !field.steepReady(x0 - 2 * c, z0 - 2 * c, x0 + (n + 1) * c, z0 + (n + 1) * c); i++) { /* one tile a call */ }
+    const hb = new Float64Array(E * E), held2 = new Float32Array(n * n * 12), wkd = new Uint8Array(n * n);
+    for (let j = -1; j <= n; j++) for (let i = -1; i <= n; i++) {
+      hb[(j + 1) * E + i + 1] = H(x0 + i * c, z0 + j * c, c);
+      if (i < 0 || j < 0 || i >= n || j >= n) continue;
+      const o = (j * n + i) * 12;
+      held2[o] = tag.rock; held2[o + 1] = tag.talus; held2[o + 2] = tag.rim; held2[o + 3] = tag.fill; held2[o + 4] = tag.crev; held2[o + 5] = tag.apron;
+      held2[o + 6] = tag.fall; held2[o + 7] = tag.bare; held2[o + 8] = tag.idist; held2[o + 9] = tag.rockN; held2[o + 10] = tag.maskN;
+      wkd[j * n + i] = tag.wk !== 0 ? 1 : 0;
+    }
+    const out = { h: new Float32Array(n * n), soil: new Float32Array(n * n), ice: new Float32Array(n * n), aux: new Float32Array(n * n) };
+    const wx = field.cfg.wind[0], wz = field.cfg.wind[1];
+    const lee = rocks.big(x0 - 60, z0 - 60, x0 + CHUNK_WORLD_M + 60, z0 + CHUNK_WORLD_M + 60, Math.max(0.5, c * 1.2), []);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const x = x0 + i * c, z = z0 + j * c, b = (j + 1) * E + i + 1, o = (j * n + i) * 12;
+      held.rock = held2[o]; held.talus = held2[o + 1]; held.rim = held2[o + 2]; held.fill = held2[o + 3]; held.apron = held2[o + 5]; held.bare = held2[o + 7];
+      held.rockN = held2[o + 9]; held.maskN = held2[o + 10];
+      const iw = field.iceLook(x, z, c, held2[o + 8]);
+      const sx = (hb[b + 1] - hb[b - 1]) / (2 * c), sz = (hb[b + E] - hb[b - E]) / (2 * c);
+      const soil = iw > 0.99 || wkd[j * n + i] ? 1 : soilAt(x, z, atan(hypot(sx, sz)) * 57.2958, held);
+      let aux = iw > 0.5 ? Math.max(held2[o + 4], held2[o + 6]) : held2[o + 3];
+      for (let k = 0; k < lee.length; k++) {
+        const r = lee[k], dx = x - r.x, dz = z - r.z, u = dx * wx + dz * wz;
+        if (u < -r.rad || u > 8 * r.rad) continue;
+        const v = Math.abs(-dx * wz + dz * wx), wdt = r.rad * (1.15 - u / (8 * r.rad));
+        if (v < wdt) aux = Math.max(aux, (1 - v / wdt) * (u < 0 ? 0.3 : 1) * 1.4);
+      }
+      const q = j * n + i;
+      out.h[q] = Math.fround(hb[b]);
+      out.soil[q] = q8(soil) / 127.5;
+      out.ice[q] = Math.round(clamp(iw, 0, 1) * 255) / 255;
+      out.aux[q] = q4(aux) / 15;
+    }
+    return out;
+  }
+  /**
+   * The ground a seam of the SDF mesh must meet. band < 0 (or none): this heightfield at level 0,
+   * dig layer included (heightAt). band = L: the highest of the surfaces of levels L - 1 .. L + 1
+   * there (each the triangles of its own lattice, dig layer included), since ground at that distance
+   * is drawn by one of them or a morph between two. Node heights are kept for the next call.
+   */
+  const seamNodes = new Map();
+  const SEAM_TOP_LEVEL = 8;
+  function seamGround(x, z, band) {
+    let h = heightAt(x, z);
+    if (!(band >= 0)) return h;
+    if (seamNodes.size > 20000) seamNodes.clear();
+    // (No waiting on the ledges' steepness tiles here: H() lays the few a node needs itself, and
+    // only levels finer than LEDGE_CELL read them. Very coarse levels stand too far off to matter.)
+    for (let lv = Math.max(1, band - 1); lv <= Math.min(top, band + 1, SEAM_TOP_LEVEL); lv++) {
+      const st = 2 ** lv, c = LAT * st;
+      const node = (i, j) => {
+        const k = `${lv},${i},${j}`;
+        let v = seamNodes.get(k);
+        if (v === undefined) { v = Math.fround(H(i * c, j * c, c)); seamNodes.set(k, v); }
+        return v + (hasDelta() ? delta(i * st, j * st) : 0);
+      };
+      const gx = x / c, gz = z / c, ix = Math.floor(gx), iz = Math.floor(gz), fx = gx - ix, fz = gz - iz;
+      let v;
+      if (fx + fz <= 1) { const h00 = node(ix, iz); v = h00 + fx * (node(ix + 1, iz) - h00) + fz * (node(ix, iz + 1) - h00); }
+      else { const h11 = node(ix + 1, iz + 1); v = h11 + (1 - fx) * (node(ix, iz + 1) - h11) + (1 - fz) * (node(ix + 1, iz) - h11); }
+      if (v > h) h = v;
+    }
+    return h;
+  }
   const voxelRenderer = createVoxelRenderer({
     voxelWorld,
     polar: field.polar,
@@ -522,8 +608,18 @@ export async function createTerrain(siteId, opts = {}) {
     quality,
     terrainUniforms: uniforms,
     terrainRamp: terrainRamp(),
+    paintColumn,
+    groundAt: seamGround,
+    lodLevelAt: (d) => { for (let L = 0; L <= top; L++) if (d < full[L]) return L; return top; },
   });
   Object.assign(uniforms, voxelRenderer.maskUniforms);
+  // Boxes round the edited ground the SDF mesh draws (voxelRenderer.pins): the ground
+  // inside them is level 0, unmorphed, so the two share the 0.25 m lattice at their edges.
+  const MAX_PINS = 6;
+  const pinU = { value: Array.from({ length: MAX_PINS }, () => new THREE.Vector4(1e9, 1e9, 0, 0)) };
+  uniforms.uPins = pinU;
+  uniforms.uPinOff = pinOff;
+  let pinBoxes = [], pinsSeen = -1;
   // rig: a lighting rig from gfx/light.js. With one, the light, shadows and haze
   // come from the shared model; without, the ground is lit by the scene's lights.
   // reads: paint the number of texture reads instead of the ground (for measuring).
@@ -540,14 +636,19 @@ export async function createTerrain(siteId, opts = {}) {
       sh.vertexShader = sh.vertexShader
         .replace('#include <common>', `#include <common>
           attribute vec4 iNode; attribute vec4 iSub;
-          uniform sampler2D tAtlas; uniform vec4 uEye, uFocus; uniform vec3 uLod;
+          uniform sampler2D tAtlas; uniform vec4 uEye, uFocus; uniform vec3 uLod; uniform vec4 uPins[${MAX_PINS}]; uniform float uPinOff;
           varying vec3 vShade; varying vec3 vNrm; varying vec4 vMat;
           #ifdef ADF_PLAN
           varying float vWk;
           #endif
           // How far a point of the ground counts as being: from the eye (plus the lag), or from the vehicle.
           // It depends on x and z alone, so every patch gets the same answer at a shared vertex.
-          float lodDist(vec2 p) { return min(length(vec3(p - uEye.xy, uEye.z)) + uEye.w, max(length(p - uFocus.xy) - uFocus.z, 0.0) + uFocus.w); }
+          // Edited ground the SDF mesh draws counts as being right under the vehicle (pins: centre, half size).
+          float lodDist(vec2 p) {
+            float d = min(length(vec3(p - uEye.xy, uEye.z)) + uEye.w, max(length(p - uFocus.xy) - uFocus.z, 0.0) + uFocus.w);
+            for (int i = 0; i < ${MAX_PINS}; i++) d = min(d, length(max(abs(p - uPins[i].xy) - uPins[i].zw, 0.0)) + uPinOff);
+            return d;
+          }
           // Paint packed in a texel: soil, ice, fresh, drift; c = 0 this level's, 1 the parent's.
           vec4 matOf(vec4 s, float c) {
             float bq = s.b; bq -= floor(bq / 1048576.0) * 1048576.0;
@@ -597,21 +698,13 @@ export async function createTerrain(siteId, opts = {}) {
         .replace('#include <common>', `#include <common>
           ${rig ? '' : SKY_GLSL}
           uniform vec4 uLamps[8]; uniform vec4 uWork[4]; uniform float uLampOn; uniform vec3 uCam;
-          uniform sampler2D tVoxMask; uniform vec2 uVoxMaskOrigin; uniform float uVoxLod;
+          ${VOX_MASK_GLSL}
           #define LAMP_REACH ${LAMP_REACH.toFixed(1)}
           ${LAMP_GLSL}
           ${SURFACE_PARS}`)
         .replace('#include <color_fragment>', `
-          if (uVoxLod > 0.0) {
-            vec2 vCol = floor(vShade.xz / 8.0);
-            vec2 vColCtr = (vCol + 0.5) * 8.0;
-            if (length(vColCtr - uCam.xz) < uVoxLod) {
-              vec2 vIdx = vCol - uVoxMaskOrigin;
-              if (vIdx.x >= 0.0 && vIdx.x < 256.0 && vIdx.y >= 0.0 && vIdx.y < 256.0) {
-                if (texture2D(tVoxMask, (vIdx + 0.5) / 256.0).r > 0.5) discard;
-              }
-            }
-          }
+          // Columns the SDF mesh draws (voxels.js): the same test, the other way round, there.
+          if (adfVoxOwned(adfVoxColumn(vShade.xz)) > 0.5) discard;
           ${SURFACE_MAIN}
           diffuseColor.rgb *= gCol;`)
         .replace('#include <normal_fragment_maps>', `
@@ -667,7 +760,7 @@ export async function createTerrain(siteId, opts = {}) {
             gl_FragColor.rgb = mix(gl_FragColor.rgb, skyColor(normalize(vd)), 1.0 - exp(-fd * fd));
           }`);
     };
-    material.customProgramCacheKey = () => `adf-mars-ground-5-${rig ? 'lit' : 'plain'}-${field.polar ? 'p' : 'e'}-${lite ? 'lite' : 'full'}${plan ? '-plan' : ''}${reads ? '-reads' : ''}`;
+    material.customProgramCacheKey = () => `adf-mars-ground-6-${rig ? 'lit' : 'plain'}-${field.polar ? 'p' : 'e'}-${lite ? 'lite' : 'full'}${plan ? '-plan' : ''}${reads ? '-reads' : ''}`;
     return material;
   };
   let material = makeMaterial(null);
@@ -698,6 +791,17 @@ export async function createTerrain(siteId, opts = {}) {
     const dx = Math.max(x0 - foc.x, 0, foc.x - x0 - s), dz = Math.max(z0 - foc.z, 0, foc.z - z0 - s);
     return Math.max(0, Math.sqrt(dx * dx + dz * dz) - focusFree);
   }
+  /** Distance from the square (x0, z0, s) to the nearest pin box: what lodDist() gives there, at least. */
+  function pinDist(x0, z0, s) {
+    let d = Infinity;
+    for (let i = 0; i < pinBoxes.length; i++) {
+      const b = pinBoxes[i];
+      const dx = Math.max(b[0] - (x0 + s), 0, x0 - b[2]), dz = Math.max(b[1] - (z0 + s), 0, z0 - b[3]);
+      const e = Math.sqrt(dx * dx + dz * dz) + pinOff.value;
+      if (e < d) d = e;
+    }
+    return d;
+  }
   /** 1 for ground that is or may be in view, falling to 0 over the next 25 degrees outside it. */
   function viewWeight(cx, cy, cz, rad) {
     if (!view.on) return 1;
@@ -713,7 +817,7 @@ export async function createTerrain(siteId, opts = {}) {
     const T = full[n.L - 1], hs = n.size * 0.5;
     for (let k = 0; k < 4; k++) {
       const x0 = n.x0 + (k & 1) * hs, z0 = n.z0 + (k >> 1) * hs;
-      const dE = eyeDist(x0, z0, hs), dF = focDist(x0, z0, hs);
+      const dE = eyeDist(x0, z0, hs), dV = focDist(x0, z0, hs), dF = Math.min(dV, pinDist(x0, z0, hs));
       if (dE >= T && dF >= T) continue;            // the parent's quarter will do
       const kid = n.kids[k];
       if (kid) { scan(kid); continue; }
@@ -722,7 +826,7 @@ export async function createTerrain(siteId, opts = {}) {
       const req = T - dE;
       if (!near && req * w > lagNeed) lagNeed = req * w;
       if (near || w > 0) missing++;
-      if (near) missingNear++;
+      if (dV < T) missingNear++;
       if (job && job.n.parent === n && job.n.k === k) continue;
       // For a first view (warm) the order is by what holds the whole picture back
       // most: the patch whose absence sets the lag. Otherwise what is in view first.
@@ -757,7 +861,7 @@ export async function createTerrain(siteId, opts = {}) {
     let own = 0, up = 0;
     for (let k = 0; k < 4; k++) {
       const x0 = n.x0 + (k & 1) * hs, z0 = n.z0 + (k >> 1) * hs;
-      const d = Math.min(eyeDist(x0, z0, hs) + lag, focDist(x0, z0, hs));
+      const d = Math.min(eyeDist(x0, z0, hs) + lag, focDist(x0, z0, hs), pinDist(x0, z0, hs));
       if (p && d >= T1) { up |= 1 << k; continue; }
       const kid = n.L > 0 ? n.kids[k] : null;
       if (!kid || d >= T0) own |= 1 << k; else draw(kid);
@@ -829,6 +933,40 @@ export async function createTerrain(siteId, opts = {}) {
   }
   const authoritativeVoxelCols = new Set();
   const serverChunkRevs = new Map();
+  const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  /**
+   * Whether a chunk payload is the legacy v1 form (0.5 m material bytes of an 8 m chunk,
+   * cx/cy/cz in 8 m chunks): version byte 1, or raw `data` without `sdf`.
+   */
+  function legacyPayload(c) {
+    if (c.sdf) return false;
+    if (typeof c.b64 === 'string' && c.b64.length >= 2) return ((B64.indexOf(c.b64[0]) << 2) | (B64.indexOf(c.b64[1]) >> 4)) === 1;
+    if (c.rle && c.rle.length) return c.rle[0] === 1;
+    return !!c.data;
+  }
+  /** The 4 m voxel columns a chunk payload writes. */
+  function payloadColumns(c, legacy) {
+    if (!legacy) return [`${c.cx},${c.cz}`];
+    const out = [];
+    for (let k = 0; k < 2; k++) for (let i = 0; i < 2; i++) out.push(`${2 * c.cx + i},${2 * c.cz + k}`);
+    return out;
+  }
+  /** Whether a chunk payload decodes (a malformed one is left out before anything is loaded). */
+  function payloadOk(c) {
+    try {
+      if (c.sdf || c.data) {
+        if (c.sdf && c.sdf.length !== CHUNK_VOLUME) return false;
+        return !c.data || c.data.length === CHUNK_VOLUME;
+      }
+      let dec = null;
+      if (c.rle) dec = decodeChunkRLE(c.rle instanceof Uint8Array ? c.rle : Uint8Array.from(c.rle));
+      else if (typeof c.b64 === 'string') dec = decodeChunkRLE(base64ToRle(c.b64));
+      else return true;                                // no field: drops the chunk
+      return !!dec && (!dec.sdf || dec.sdf.length === CHUNK_VOLUME) && (!dec.data || dec.data.length === CHUNK_VOLUME);
+    } catch {
+      return false;
+    }
+  }
   function applyVoxelChunks(chunks, options = {}) {
     const list = Array.isArray(chunks) ? chunks : [];
     const { replaceBox = null, forceReplace = false } = options || {};
@@ -838,62 +976,118 @@ export async function createTerrain(siteId, opts = {}) {
     const touchedCols = new Set();
     for (const c of list) {
       if (!c || !Number.isFinite(c.cx) || !Number.isFinite(c.cy) || !Number.isFinite(c.cz)) continue;
-      const k = `${c.cx},${c.cy},${c.cz}`;
-      incomingKeys.add(k);
+      const legacy = legacyPayload(c);
+      // (revisions of legacy chunks are kept under their own keys: their coordinates are 8 m chunks)
+      const k = `${legacy ? 'v1:' : ''}${c.cx},${c.cy},${c.cz}`;
+      if (legacy) for (let j = 0; j < 2; j++) for (let kk = 0; kk < 2; kk++) for (let i = 0; i < 2; i++) incomingKeys.add(`${2 * c.cx + i},${2 * c.cy + j},${2 * c.cz + kk}`);
+      else incomingKeys.add(k);
+      // A resync after a gap (forceReplace) takes the server's chunk whatever revision was held:
+      // the server may have been reset, and a stale chunk kept here would never be replaced.
       const heldRev = serverChunkRevs.get(k);
-      if (Number.isFinite(c.rev) && heldRev !== undefined && c.rev < heldRev) continue;
-      toLoad.push(c);
+      if (!forceReplace && Number.isFinite(c.rev) && heldRev !== undefined && c.rev < heldRev) continue;
+      if (!payloadOk(c)) continue;
+      toLoad.push({ c, k, legacy });
     }
     if (Array.isArray(replaceBox) && replaceBox.length === 4) {
       const existing = voxelWorld.chunksInBox(replaceBox[0], replaceBox[1], replaceBox[2], replaceBox[3]);
       for (const ch of existing) {
-        if (!incomingKeys.has(ch.key)) {
-          toLoad.push({ cx: ch.cx, cy: ch.cy, cz: ch.cz, data: null });
-          if (forceReplace) serverChunkRevs.delete(ch.key);
-          touchedCols.add(`${ch.cx},${ch.cz}`);
-        }
+        if (incomingKeys.has(ch.key)) continue;
+        // (a payload with no field drops the chunk)
+        toLoad.push({ c: { cx: ch.cx, cy: ch.cy, cz: ch.cz }, k: ch.key, legacy: false, drop: true });
+        if (forceReplace) serverChunkRevs.delete(ch.key);
       }
     }
     if (!toLoad.length) return;
+    let failed = null;
     try {
-      voxelWorld.loadChunks(toLoad);
+      voxelWorld.loadChunks(toLoad.map((t) => t.c));
     } catch {
-      for (const c of toLoad) {
-        try { voxelWorld.loadChunk(c); } catch { /* skip malformed chunk */ }
+      // Part of the batch may have gone in without its change being told: load what loads one by
+      // one, then tell the drawing and the mirror about every column the batch named.
+      failed = new Set();
+      for (const t of toLoad) {
+        try { voxelWorld.loadChunk(t.c); } catch { failed.add(t); }
       }
     }
-    for (const c of toLoad) {
-      const k = `${c.cx},${c.cy},${c.cz}`;
-      const ck = `${c.cx},${c.cz}`;
-      touchedCols.add(ck);
-      if (Number.isFinite(c.rev)) {
-        serverChunkRevs.set(k, c.rev);
-      } else if (!voxelWorld.getChunk(c.cx, c.cy, c.cz)) {
-        serverChunkRevs.delete(k);
-      }
+    for (const t of toLoad) {
+      const { c, k, legacy, drop } = t;
+      for (const ck of payloadColumns(c, legacy)) touchedCols.add(ck);
+      if (failed?.has(t)) continue;
+      if (!drop && Number.isFinite(c.rev)) serverChunkRevs.set(k, c.rev);
+      else if (legacy || !voxelWorld.getChunk(c.cx, c.cy, c.cz)) serverChunkRevs.delete(k);
     }
     for (const ck of touchedCols) {
       const [cx, cz] = ck.split(',').map(Number);
       if (voxelWorld.hasEditsInColumn(cx, cz)) authoritativeVoxelCols.add(ck);
       else authoritativeVoxelCols.delete(ck);
     }
+    if (failed) {
+      const cols = [...touchedCols].map((ck) => ck.split(',').map(Number));
+      voxelRenderer.refreshColumns(cols);
+      mirrorColumns(cols);
+    }
   }
+  /**
+   * Copies the top surface of the given voxel columns ([[cx, cz], ...], 4 m) into sdfDig,
+   * then redraws them. A column without edits goes back to the dig layer.
+   */
+  const CPC = Math.round(CHUNK_WORLD_M / LAT);
+  function mirrorColumns(list) {
+    if (!list.length) return;
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    const seen = new Set();
+    for (const [cx, cz] of list) {
+      const edited = voxelWorld.hasEditsInColumn(cx, cz);
+      const gx0 = cx * CPC, gz0 = cz * CPC;
+      for (let j = 0; j < CPC; j++) for (let i = 0; i < CPC; i++) {
+        const gx = gx0 + i, gz = gz0 + j, k = tkey(gx >> 5, gz >> 5), o = (gz & 31) * 32 + (gx & 31);
+        let t = sdfDig.get(k);
+        if (!edited) { if (t) { t[o] = NaN; seen.add(k); } continue; }
+        if (!t) { t = new Float32Array(32 * 32).fill(NaN); sdfDig.set(k, t); }
+        const y = voxelWorld.columnSurfaceY(gx * LAT, gz * LAT);
+        let d = Number.isFinite(y) ? y - model.heightAt(gx * LAT, gz * LAT) : NaN;
+        // (the field is stored to half a centimetre: untouched ground is untouched)
+        if (Math.abs(d) < 0.006) d = 0;
+        t[o] = d;
+      }
+      x0 = Math.min(x0, cx * CHUNK_WORLD_M); z0 = Math.min(z0, cz * CHUNK_WORLD_M);
+      x1 = Math.max(x1, (cx + 1) * CHUNK_WORLD_M); z1 = Math.max(z1, (cz + 1) * CHUNK_WORLD_M);
+    }
+    for (const k of seen) { const t = sdfDig.get(k); if (t && t.every((v) => v !== v)) sdfDig.delete(k); }
+    lastDigKey = NaN; lastDig = null; lastSdf = null;
+    changed(x0 - LAT, z0 - LAT, x1 + LAT, z1 + LAT);
+  }
+  voxelWorld.onChange((touchedKeys) => {
+    const list = [], cols = new Set();
+    const add = (cx, cz) => { const ck = `${cx},${cz}`; if (!cols.has(ck)) { cols.add(ck); list.push([cx, cz]); } };
+    if (touchedKeys) for (const key of touchedKeys) { const [cx, , cz] = String(key).split(',').map(Number); if (Number.isFinite(cx) && Number.isFinite(cz)) add(cx, cz); }
+    else for (const c of voxelWorld.activeColumns()) add(c.cx, c.cz);
+    mirrorColumns(list);
+  });
   function syncVoxelBite(bite) {
     if (!bite) return;
     voxelWorld.applyBite(bite, ground);
+  }
+  /** Keys of the voxel columns in the square (x0, z0, w). */
+  function tileColumns(x0, z0, w) {
+    const out = [], c0 = Math.floor(x0 / CHUNK_WORLD_M + 1e-6), r0 = Math.floor(z0 / CHUNK_WORLD_M + 1e-6), n = Math.max(1, Math.round(w / CHUNK_WORLD_M));
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) out.push(`${c0 + i},${r0 + j}`);
+    return out;
   }
   function dropVoxelColumns(cols) {
     if (!Array.isArray(cols) || !cols.length) return;
     const clears = [];
     for (const col of cols) {
       if (!col) continue;
-      const cx = col.cx ?? col.tx, cz = col.cz ?? col.tz;
-      if (!Number.isFinite(cx) || !Number.isFinite(cz)) continue;
-      authoritativeVoxelCols.delete(`${cx},${cz}`);
-      const list = voxelWorld.chunksInBox(cx * CHUNK_WORLD_M, cz * CHUNK_WORLD_M, (cx + 1) * CHUNK_WORLD_M - 0.01, (cz + 1) * CHUNK_WORLD_M - 0.01);
+      // [{ cx, cz }] voxel columns, or [{ tx, tz }] the engine's 8 m ground tiles (machines.js).
+      const tile = col.cx === undefined && col.tx !== undefined;
+      const a = tile ? col.tx : col.cx, b = tile ? col.tz : col.cz, w = tile ? 32 * LAT : CHUNK_WORLD_M;
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      for (const ck of tileColumns(a * w, b * w, w)) authoritativeVoxelCols.delete(ck);
+      const list = voxelWorld.chunksInBox(a * w, b * w, (a + 1) * w - 0.01, (b + 1) * w - 0.01);
       for (const ch of list) {
         serverChunkRevs.delete(ch.key);
-        clears.push({ cx: ch.cx, cy: ch.cy, cz: ch.cz, data: null });
+        clears.push({ cx: ch.cx, cy: ch.cy, cz: ch.cz });
       }
     }
     if (clears.length) voxelWorld.loadChunks(clears);
@@ -962,7 +1156,8 @@ export async function createTerrain(siteId, opts = {}) {
       d.fill(0);
       for (let i = 0; i < t.cells.length; i += 3) d[t.cells[i]] = t.cells[i + 1];
       x0 = Math.min(x0, t.tx * w); z0 = Math.min(z0, t.tz * w); x1 = Math.max(x1, t.tx * w + w); z1 = Math.max(z1, t.tz * w + w);
-      if (!authoritativeVoxelCols.has(`${t.tx},${t.tz}`)) syncTiles.push(t);
+      // (a ground tile is 8 m, a voxel column 4 m: the server's chunks for any of its columns are the truth there)
+      if (!tileColumns(t.tx * w, t.tz * w, w).some((ck) => authoritativeVoxelCols.has(ck))) syncTiles.push(t);
     }
     if (syncTiles.length) voxelWorld.syncFromGroundTiles(syncTiles, ground);
     if (x1 > x0) changed(x0 - 1, z0 - 1, x1 + 1, z1 + 1);
@@ -977,7 +1172,7 @@ export async function createTerrain(siteId, opts = {}) {
       ground.replace({ tx: t.tx, tz: t.tz, cells: [] });
       x0 = Math.min(x0, t.tx * w); z0 = Math.min(z0, t.tz * w); x1 = Math.max(x1, t.tx * w + w); z1 = Math.max(z1, t.tz * w + w);
     }
-    lastDigKey = NaN; lastDig = null;
+    lastDigKey = NaN; lastDig = null; lastSdf = null;
     if (x1 > x0) changed(x0 - 1, z0 - 1, x1 + 1, z1 + 1);
   }
 
@@ -986,6 +1181,16 @@ export async function createTerrain(siteId, opts = {}) {
     authoritativeVoxelCols.clear();
     serverChunkRevs.clear();
     if (voxelWorld.stats().chunks > 0) voxelWorld.clear();
+    if (sdfDig.size) {
+      let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+      const w = 32 * LAT;
+      for (const k of sdfDig.keys()) {
+        const tx = Math.floor(k / 65536) - 32768, tz = (k % 65536) - 32768;
+        x0 = Math.min(x0, tx * w); z0 = Math.min(z0, tz * w); x1 = Math.max(x1, tx * w + w); z1 = Math.max(z1, tz * w + w);
+      }
+      sdfDig.clear(); lastDigKey = NaN; lastSdf = null;
+      changed(x0 - 1, z0 - 1, x1 + 1, z1 + 1);
+    }
     if (!dig.size) return;
     let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
     const w = 32 * LAT;
@@ -993,7 +1198,7 @@ export async function createTerrain(siteId, opts = {}) {
       const tx = Math.floor(k / 65536) - 32768, tz = (k % 65536) - 32768;
       x0 = Math.min(x0, tx * w); z0 = Math.min(z0, tz * w); x1 = Math.max(x1, tx * w + w); z1 = Math.max(z1, tz * w + w);
     }
-    dig.clear(); lastDigKey = NaN; lastDig = null;
+    dig.clear(); lastDigKey = NaN; lastDig = null; lastSdf = null;
     newGround();
     rocks.restore();
     changed(x0 - 1, z0 - 1, x1 + 1, z1 + 1);
@@ -1033,6 +1238,16 @@ export async function createTerrain(siteId, opts = {}) {
     // The full contact surface stays beneath the vehicle even when the chase camera zooms out.
     if (focus) { foc.x = focus.x; foc.z = focus.z; foc.on = true; uniforms.uFocus.value.set(focus.x, focus.z, focusFree, 0); }
     else { foc.on = false; uniforms.uFocus.value.set(0, 0, 0, 1e9); }
+    // The SDF mesh first: the ground it draws is pinned at level 0 before the patches are chosen.
+    voxelRenderer.update(cameraPosition, camera);
+    if (voxelRenderer.pinsVersion !== pinsSeen) {
+      pinsSeen = voxelRenderer.pinsVersion;
+      pinBoxes = voxelRenderer.pins.slice(0, MAX_PINS);
+      pinU.value.forEach((v, i) => {
+        const b = pinBoxes[i];
+        if (b) v.set((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, (b[2] - b[0]) / 2, (b[3] - b[1]) / 2); else v.set(1e9, 1e9, 0, 0);
+      });
+    }
     applyDirty();
     culling = !!camera; view.on = culling;
     if (camera) {
@@ -1069,7 +1284,6 @@ export async function createTerrain(siteId, opts = {}) {
     rocks.update(cameraPosition, eye.h, firstView);
     const t2 = performance.now();
     work(t0 + budget, budget);
-    voxelRenderer.update(cameraPosition, camera);
     if (noOverlay && frame % 20 === 1) hideOverlay();
     stats.nodes = inst; stats.verts = inst * (N / 2 + 1) * (N / 2 + 1); stats.tris = inst * N * N / 2;
     stats.pending = missing + (job ? 1 : 0) + (lag > lagNeed + 0.02 * eye.h + 0.25 ? 1 : 0) + rocks.pending;
@@ -1140,6 +1354,14 @@ export async function createTerrain(siteId, opts = {}) {
     group, meta, cell: LAT, reposeDeg: REPOSE_DEG, stats, _field: field, _uniforms: uniforms,
     model, layout: model.layout, plan,
     voxels: voxelWorld, voxelRenderer,
+    /** For checking: the paint the SDF mesh gets for a column, and what a built level-0 patch holds at a node. */
+    _paintColumn: paintColumn,
+    _patchPaint(gx, gz) {
+      const n = nodes.get(nkey(0, Math.floor(gx / N), Math.floor(gz / N)));
+      if (!n) return null;
+      const o = ((gz - n.gz0) + 1) * S + (gx - n.gx0) + 1, pa = n.pa[o];
+      return { h: n.bf[o], soil: (pa & 255) / 127.5, aux: ((pa >> 16) & 15) / 15, ice: (n.pb[o] & 255) / 255 };
+    },
     get voxelStats() { return voxelRenderer.stats; },
     size: Math.round(2 * Math.min(field.dataLim, 40000)),
     heightAt, heightOnce, normalAt, materialAt, heightApprox, rocksNear: rocks.near,

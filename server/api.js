@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { gzipSync } from 'node:zlib';
 import { MATERIALS, FLUIDS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS, MINERALS } from '../shared/materials.js';
 import { THERMAL_MATERIALS, ISRU_THERMAL } from '../shared/thermal-materials.js';
-import { ALL_COMPONENT_TYPES, CAD_OPS, DESIGN_KINDS, JOINT_TYPES, SUPPORTED_FORMATS, V3_COMPONENT_TYPES } from '../shared/v3/contract.js';
+import { ALL_COMPONENT_TYPES, CAD_OPS, DEFAULT_WHEEL_FRICTION, DESIGN_KINDS, EQUALITY_TYPES, JOINT_TYPES, SUPPORTED_FORMATS, V3_COMPONENT_TYPES } from '../shared/v3/contract.js';
 import { RAW_ORES, FEEDSTOCKS, REFINED_FLUIDS, MATERIAL_FABRICATION, APPARATUS_FABRICATION, PART_FABRICATION } from '../shared/resources.js';
 import { REFINING_RECIPES, recipeSummary } from '../shared/refining.js';
 import * as constants from '../shared/constants.js';
@@ -26,6 +26,7 @@ import { makePresence } from './presence.js';
 import { PICTURE_WAIT_MS } from './previews.js';
 import { ACCOUNT, makeReadBudget } from './read-budget.js';
 import { mountV3Api } from './v3/mount.js';
+import { PROVING_COURSE_VERSION, PROVING_ZONES } from '../shared/terrain/proving-ground.js';
 
 const catalog = {
   materials: MATERIALS, fluids: FLUIDS, battery_chem: BATTERY_CHEM,
@@ -43,6 +44,16 @@ const catalog = {
     joint_types: JOINT_TYPES,
     v3_components: V3_COMPONENT_TYPES,
     all_components: ALL_COMPONENT_TYPES,
+    equality_types: EQUALITY_TYPES,
+    suspension_joint_fields: ['joint_stiffness', 'springref', 'joint_damping', 'armature'],
+    wheel_tire_fields: ['friction', 'tire_stiffness', 'tire_damping'],
+    vehicle_format_required: 'adf/1',
+    default_wheel_friction: DEFAULT_WHEEL_FRICTION,
+    // An adf/1 vehicle ships only with a passing design_prove run of its exact content on this course.
+    proving_course_version: PROVING_COURSE_VERSION,
+    proving_required_for: ['vehicle'],
+    proving_tool: 'design_prove',
+    proving_zones: Object.keys(PROVING_ZONES),
   },
 };
 // The refining chain alone, for a client that needs no more of the catalog.
@@ -396,7 +407,7 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
 
   mountWorldApi(app, stage, { auth, optional, visitor, player, limit, parse, adminKey: env.ADF_ADMIN_KEY, reads });
   mountEconApi(app, stage, { store, auth, optional, visitor, parse, player, limit, reads });
-  mountV3Api(app, { root, store, stage, game, reads, auth, optional, visitor, player, limit, parse, parseDesign, env });
+  mountV3Api(app, { root, store, stage, game, reads, auth, optional, visitor, player, limit, parse, parseDesign, env, previewUrl, publicUrl });
   // Until the height model's code is compiled, a cold scan takes two to three times as long (up to
   // 10 ms): a few dozen scans at start-up (about 100 ms) pay for that instead of the first readers.
   if (stage.enabled) for (let k = 0; k < 12; k++) for (const site of SITES) for (const [count, spacing] of [[33, 0.25], [15, 8]]) {

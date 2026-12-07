@@ -522,26 +522,26 @@ test('a null payload leaves v3_payload as it was', async (t) => {
   assert.equal(world.v3.getMachineSnapshot('null-pay').thing.state.v3_payload.flight_state.tanks.lox_kg, 50);
 });
 
-test('getTerrainPatch returns placed voxels between its height samples as solid { pos, size } boxes', async (t) => {
+test('getTerrainPatch hands placed blocks to a bubble as smooth meshes over masked 4 m columns', async (t) => {
   const c = await setupV3(t);
   const { world, alice, clock } = c;
   world.add([make('builder', alice, c.buggy, { pos: [30, 30], time: clock.now, battery_Wh: 500 })], clock.now);
   clock.now += 1000;
-  // Two 0.5 m blocks on the flat ground at x 10.5-11, z 9.5-10 and 10.5-11: the 1 m lattice
-  // around (11, 10) samples x 9..13 and z 8..12, so no height sample lands on either.
+  // Two 0.25 m samples just over the flat ground at x 10.5, z 9.5 and 10.5 (0.25 m indices).
   world.v3.settleMachineDraw({ thingId: 'builder', voxelEdits: [
-    { op: 'place', spec: { shape: 'voxels', list: [[21, 0, 19], [21, 0, 21]] } },
+    { op: 'place', spec: { shape: 'voxels', list: [[42, 1, 38], [42, 1, 42]] } },
   ] });
-  const patch = world.v3.getTerrainPatch('jezero', 11, 10, 2, 5);
-  assert.ok(patch.heights.every((h) => h === 0), `the lattice steps over both blocks: ${patch.heights}`);
+  const patch = world.v3.getTerrainPatch('jezero', 11, 10, 2);
+  assert.equal(patch.grid, 17);
+  assert.equal(patch.step_m, 0.25);
   assert.ok(patch.edited_chunks.length > 0);
-  assert.deepEqual(patch.voxel_boxes, [
-    { pos: [10.75, 0.25, 9.75], size: [0.5, 0.5, 0.5] },
-    { pos: [10.75, 0.25, 10.75], size: [0.5, 0.5, 0.5] },
-  ]);
-  for (const box of patch.voxel_boxes) assert.deepEqual(Object.keys(box), ['pos', 'size']);
+  assert.deepEqual(patch.voxel_boxes, [], 'no boxes: the meshes carry the blocks');
+  assert.ok(patch.sdf_masked_columns.some(([cx, cz]) => cx === 2 && cz === 2), JSON.stringify(patch.sdf_masked_columns));
+  const ys = patch.sdf_meshes.flatMap((m) => m.vertices.filter((_, i) => i % 3 === 1).map((y) => y + m.origin[1]));
+  assert.ok(Math.max(...ys) > 0.1, `the blocks stand over the ground: ${Math.max(...ys)}`);
   // Outside the patch they are not colliders.
-  assert.deepEqual(world.v3.getTerrainPatch('jezero', 40, 40, 2, 5).voxel_boxes, []);
+  const far = world.v3.getTerrainPatch('jezero', 40, 40, 2);
+  assert.deepEqual([far.sdf_meshes, far.sdf_masked_columns, far.voxel_boxes], [[], [], []]);
 });
 
 // ---- Council round 3 regressions -----------------------------------------------

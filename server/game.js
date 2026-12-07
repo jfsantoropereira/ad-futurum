@@ -9,6 +9,7 @@ import { newDesign, newDesignAsync, validateIncomingDesign, validateIncomingDesi
 import { designCapabilities } from '../shared/design.js';
 import { summaryOf } from './storage.js';
 import { packLoad, PALLET_LOAD, pieceCount } from '../shared/packer.js';
+import { PROVING_COURSE_VERSION } from '../shared/terrain/proving-ground.js';
 import { worldMode } from './world-mode.js';
 import { expectedSpots, LANDING, landingSites, MAX_KEEP_OUT_M, nearestReactor, neverFitsPlot, plotAlone, plotRoom, requirePlotRoom } from './landing.js';
 
@@ -21,6 +22,17 @@ const palletSlots = Array.from({ length: PALLET.count }, (_, i) => i);
 const envelope = (slot) => slot === BAY_SLOT ? STARSHIP : PALLET_LOAD;
 const withSlot = (value, slot) => slot === BAY_SLOT ? value : { ...value, slot };
 const total = (cargo, key) => cargo.reduce((sum, item) => sum + item.qty * item[key], 0);
+// An adf/1 vehicle ships only with a passing proving-ground run of its exact content on the
+// current course (server/v3/proving.js). adf/0 designs and adf/1 structures, machines and
+// flyers are not gated, and cargo already aboard or landed is never re-checked.
+export const UNPROVED_VEHICLE = Object.freeze({
+  can_ship: false,
+  cannot_ship: Object.freeze({
+    code: 'unproved_vehicle',
+    reason: 'adf/1 vehicle requires a passing proving ground run (' + PROVING_COURSE_VERSION + '); run design_prove before manifest_add',
+  }),
+});
+export const needsProving = (design) => design?.format === 'adf/1' && design?.kind === 'vehicle';
 
 function packedLoad(cargo, slot, shipOverLimit) {
   const limit = shipOverLimit ? { ...envelope(slot), max_pieces: 0 } : envelope(slot);
@@ -271,6 +283,8 @@ export function makeGame(store, events, publicUrl, capacity = null,
   // Whether one copy of a design can ever ship: it packs into an empty bay (the
   // largest space, carrying the most: what fails it fails a pallet too) and lays out
   // on an empty plot. From the stored summary (`summaryText`, read here if not given).
+  // Only that static packing and plot verdict is cached; the proof of an adf/1 vehicle is
+  // looked up on every call (one indexed read), so a proving run flips can_ship at once.
   const shipChecks = new Map();
   function shipCheck(id, summaryText) {
     // A check made without the seeded Starship has no plot to test: it is given, not kept.
@@ -282,8 +296,25 @@ export function makeGame(store, events, publicUrl, capacity = null,
       if (verdict.kept) return verdict.check;
       unkept = verdict.check;
       return undefined;
+    }) ?? unkept;
+    return provedCheck(id, check, () => storedNeedsProving(id, summaryText));
+  }
+  /** `check` with the proving gate applied: a design that packs and plots but needs an absent proof cannot ship. */
+  function provedCheck(id, check, needs) {
+    if (!check?.can_ship || !needs()) return check;
+    return store.hasPassingDesignProof?.(id, PROVING_COURSE_VERSION) ? check : UNPROVED_VEHICLE;
+  }
+  // Whether a stored design is an adf/1 vehicle: from its summary, or for a summary stored before
+  // summaries named their format, from the design's bytes. Content-addressed, so kept.
+  const provingNeeds = new Map();
+  function storedNeedsProving(id, summaryText) {
+    return recent(provingNeeds, id, () => {
+      const summary = JSON.parse(summaryText ?? store.designSummary(id) ?? 'null');
+      if (summary?.format) return summary.format === 'adf/1' && summary.kind === 'vehicle';
+      const json = store.designJson(id);
+      if (!json || !json.includes('"format":"adf/1"')) return false;
+      try { return needsProving(JSON.parse(json)); } catch { return false; }
     });
-    return check ?? unkept;
   }
   /**
    * Whether one copy of a design can ever ship, from its summary (storage.js summaryOf):
@@ -576,13 +607,31 @@ export function makeGame(store, events, publicUrl, capacity = null,
       const { id, stats } = validateIncomingDesign(design);
       if (!stats.ok) return stats;
       const summary = summaryOf(design, stats);
-      return { ...stats, ...shipVerdict(id, summary).check, keep_out_m: keepOut(summary) };
+      return { ...stats, ...provedCheck(id, shipVerdict(id, summary).check, () => needsProving(design)), keep_out_m: keepOut(summary) };
     },
     async validateAsync(design) {
       const { id, stats } = await validateIncomingDesignAsync(design);
       if (!stats.ok) return stats;
       const summary = summaryOf(design, stats);
-      return { ...stats, ...shipVerdict(id, summary).check, keep_out_m: keepOut(summary) };
+      return { ...stats, ...provedCheck(id, shipVerdict(id, summary).check, () => needsProving(design)), keep_out_m: keepOut(summary) };
+    },
+    /** The same for a draft (`id`, `design` and its computed `stats`), as validate answers it. */
+    canShipDraft(id, design, stats) {
+      if (!stats?.ok) return null;
+      return provedCheck(id, shipVerdict(id, summaryOf(design, stats)).check, () => needsProving(design));
+    },
+    /**
+     * Whether one copy of a stored design can ship now ({ can_ship, cannot_ship? }), the proving
+     * gate included; null while its stats are being recomputed.
+     */
+    canShip(id) {
+      try { return shipCheck(id); } catch (error) {
+        if (error instanceof MissingDesignStats) {
+          refreshStats(id, (fn) => fn())?.catch?.(() => {});
+          return null;
+        }
+        throw error;
+      }
     },
     /** `req` is the request the save came in on: its address group shares in the site's room for new designs. */
     save(player, design, req) {
@@ -717,7 +766,10 @@ export function makeGame(store, events, publicUrl, capacity = null,
               ({ reason } = empty);
               detail = { ...empty.detail, adding: added, can_ship: false };
             }
-            const error = refusal(409, code, { field: 'design_id', detail, reason: /^it can never ship/.test(reason) ? reason : `it can never ship: ${reason}` });
+            // An unproved vehicle can ship once proved: it is not told it never can.
+            const told = code === 'unproved_vehicle' || /^it can never ship/.test(reason) ? reason : `it can never ship: ${reason}`;
+            if (code === 'unproved_vehicle') Object.assign(detail, { course_version: PROVING_COURSE_VERSION, tool: 'design_prove' });
+            const error = refusal(409, code, { field: 'design_id', detail, reason: told });
             error.failures = slots.map((slot) => withSlot({ design_id: id, qty: added, reason: code }, slot));
             throw error;
           }

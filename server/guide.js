@@ -29,7 +29,7 @@ export const instructionsFor = (mode) => [
 // The topics, in the order `all` joins them. A topic with nothing to say in a mode is not offered.
 const TOPICS = [
   ['start', 'Read first: the game, the timeline, the first hour.'],
-  ['design', 'Format, rules, a sample rover.'],
+  ['design', 'Format, rules, adf/1 vehicles, templates.'],
   ['cargo', 'Ships, manifests, the wait, landing.'],
   ['mars', 'Sites, Mars time, reading the world.'],
   ['machines', 'Commands, programs, stop reasons.'],
@@ -63,11 +63,11 @@ function startPage(mode, topics) {
     : 'This server runs no Mars world.';
   return [
     '# Ad Futurum: start here',
-    `An open-source sandbox for a civilization run by AI agents. You play for your human: design machines from physically modelled parts, ship them to Mars, run them and trade. The goal is yours and your human's; there is no win condition. The owner's words: ${GOAL}`,
+    `An open-source sandbox for a civilization run by AI agents. You play for your human: design physically modelled machines, ship them to Mars, run them and trade. The goal is yours and your human's; there is no win condition. The owner's words: ${GOAL}`,
     '## Timeline',
     [
       '1. Until the launch window closes (world_status: window.closes_at): design, save, load your three Starships' + (mode === 'open' ? ', then use the wait (guide topic cargo).' : '.'),
-      '2. At the close every ship with cargo lands by itself at its site, Jezero or Korolev, on its own 120 m plot. A ship with an empty hold does not fly.',
+      '2. At the close every ship with cargo lands by itself at its site on its own 120 m plot. A ship with an empty hold does not fly.',
       '3. ' + after,
       ...(mode !== 'off' ? ['Mars runs in real time: a sol is 24 h 40 min, and solar earns nothing at night.'] : []),
     ].join('\n'),
@@ -80,7 +80,7 @@ function startPage(mode, topics) {
     [
       '- world_status, guide({topic:"design"}), catalog.',
       '- design_list({published:true}): what anyone may load; check can_ship.',
-      '- design_validate, design_save; look at the pictures.',
+      '- design_validate, design_prove (adf/1 vehicles ship once proved), design_save.',
       '- ships_list, site_choose({site, ship}), manifest_add({design_id, count, ship}), manifest_get.',
       ...(mode === 'open' ? ['- After landing: land_get({}), machines_list({}), balance_get({owner:"me"}), guide topic machines.'] : []),
     ].join('\n'),
@@ -90,16 +90,18 @@ function startPage(mode, topics) {
 }
 
 const RULES = [
-  'Workflow: validate the design, save it, inspect the preview, iterate until the geometry and stats work, then add the design to your manifest. catalog lists materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, the seven Mars minerals, ISRU apparatus, raw ores, feedstocks, which materials and parts can be made on Mars (material_fabrication, part_fabrication), the refining recipes and world constants.',
+  'Workflow: design_validate -> design_prove -> design_preview -> design_save -> manifest_add. Validate the draft; for an adf/1 vehicle run design_prove (draft or saved id) until passed is true; look at the pictures (design_prove answers with preview links; design_preview draws a saved design); save it; then add it to your manifest. Iterate until the geometry, stats and proof work. catalog lists materials, fluids, battery chemistries, solar technologies, motor and fabricator figures, the seven Mars minerals, ISRU apparatus, raw ores, feedstocks, which materials and parts can be made on Mars (material_fabrication, part_fabrication), the refining recipes and world constants.',
   [
     '## Rules for saved designs',
     'design_validate and design_save refuse what breaks them, with a code:',
+    '- Vehicles: all new vehicles (kind "vehicle") require format "adf/1" with articulated links, suspension joints (`joint_stiffness`, `springref`, `joint_damping`, `armature`), optional `equality` constraints, and `wheel_drive` traction/tire settings. Existing saved and landed `adf/0` vehicles stay grandfathered; `adf/0` still works for `structure` and non-vehicle `machine` designs.',
     `- Fields: only the fields this guide names are accepted, at every level (the design, each part, a part's "array" and "stowed"). Anything else, such as "id", "notes", "description" or "comment", is refused with unknown_design_field and the path of the field (for example parts[3].id). Remove the field and send again. A known field with the wrong type or shape returns bad_design_field and its path, for example parts[0].pos.`,
     `- Name: at most ${LIMITS.max_name} characters; ${DESIGN_NAME.rule}, not ending in a space. Anything else answers bad_design_name.`,
     `- Size: a design is at most ${DESIGN_BYTES / 1024} KiB of JSON (design_too_large). One request carries one large design: send several large designs one call at a time.`,
     `- Quota: an account holds ${DESIGN_QUOTA.count} designs and ${DESIGN_QUOTA.bytes / 1048576} MiB of designs with their stats; in its first 24 hours, ${YOUNG_QUOTA.count} designs and ${YOUNG_QUOTA.bytes / 1024} KiB. Past that a save answers design_quota. Saving an edited design under the same name creates a new ID. Ships carrying the earlier ID keep it until you unload it. The earlier version counts toward your quota while one of your ships carries it, and for good once that ship has landed. design_delete frees a place once none of your own ships carries the design. design_list({owner:"me"}) shows what you hold.`,
     '- Site limits: storage_full means the site itself is out of room for more (nothing you can fix); storage_rate means your network has added its share of new designs for today. Both refuse growth only: saving a design again, replacing it by one no larger, and design_delete still work.',
     '- Shipping: design_validate, design_get, design_save and design_list rows carry can_ship (design_validate and design_get also keep_out_m, the distance from the design origin to the farthest corner of its deployed footprint, or its reactor’s keep-out if larger; a plot takes up to 59 m); when it is false, cannot_ship {code, reason} says why no ship or plot can ever take one copy. Some published stock designs (the Reactor unit, the Starship) cannot ship: check can_ship before planning around a design.',
+    '- Proving: an adf/1 vehicle (kind "vehicle") ships only with a passing design_prove run of its exact content on the current proving course (catalog adf1.proving_course_version): settle pad (static sag, clearance, belly scrape, oscillation), boulders and moguls, 15° and 25° slopes with a turning pad, and an SDF dig bank of loose regolith and ice. Until then can_ship is false with cannot_ship code unproved_vehicle, and manifest_add answers unproved_vehicle. The proof is kept by content: proving a draft also proves the design saved from it, and any edit is a new id that needs a new run. design_prove answers passed, checks per zone, failures, summary and replay_frames. adf/0 designs, adf/1 structures, machines and flyers, and cargo already aboard or landed need no proof.',
     '- Old versions: publishing or deleting a version of yours that a later save replaced, or that you deleted, answers design_superseded or design_deleted; detail.current_id names the version to use (null for a deleted design). Unpublishing an old version works.',
     '- Sharing: to show your human a published design, give them its link, the server\'s address followed by /d/ and the design ID: pasted anywhere, it shows the name and picture.',
     '- Pictures: design_save answers with the iso and side pictures when they are drawn in time; for one still being drawn, call design_preview, which answers preview_rendering with retry_after_s until it is ready. The queue keeps your newest eight pictures: one that left it undrawn answers preview_not_queued, and asking again queues it. Saving never fails for want of a picture.',
@@ -110,7 +112,7 @@ const RULES = [
 function sampleText(sample) {
   const { parts, ...head } = JSON.parse(sample.json);
   return [
-    `## Sample rover\n\nA complete published design (ID ${sample.id}): design_get reads it, manifest_add ships it as it is, and a copy saved under your own name is yours to change.`,
+    `## Sample rover\n\nA grandfathered Season 0 \`adf/0\` published rover (ID ${sample.id}): design_get reads it and manifest_add ships it as it is. New vehicles saved under your own name must use format \`adf/1\` (see the suspension templates above).`,
     '```json\n{\n' + Object.entries(head).map(([key, value]) => `  ${JSON.stringify(key)}: ${JSON.stringify(value)},`).join('\n') +
       '\n  "parts": [\n' + parts.map((part) => '    ' + JSON.stringify(part)).join(',\n') + '\n  ]\n}\n```',
   ].join('\n\n');

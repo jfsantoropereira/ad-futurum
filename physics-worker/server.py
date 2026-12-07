@@ -6,6 +6,13 @@ shares a socket with 20 Hz WebGL pose fan-out):
   - `/ctrl`   : 50 Hz 88 B binary control uplink + 380 B binary observation downlink
   - `/pose`   : 20 Hz WebGL pose stream (`design.links[]` order in ADF Y-up)
 
+`proving_run` (on `/worker`) runs a headless proving course (proving.py) in its own small pool,
+at most `proving_concurrency` at a time, and answers `proving_result` when done; the socket
+keeps serving other requests meanwhile. The pool is processes by default (ADF_PROVING_MODE=
+process): proving threads would share the GIL with the bubble step threads, and two of them
+push a live bubble's 50 Hz tick from ~1 ms to ~17 ms at p99. ADF_PROVING_MODE=thread keeps
+them in-process.
+
 Supports both x86_64 Linux and arm64 Apple Silicon with
 platform-aware pacing (`pace_deadline`) and optional multi-process bubble shards.
 """
@@ -20,10 +27,11 @@ import multiprocessing
 import os
 import queue
 import secrets
+import signal
 import sys
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -81,6 +89,8 @@ class PhysicsWorkerServer:
         capacity: int = 32,
         pool_size: int = 0,
         pace_realtime: bool = True,
+        proving_concurrency: int | None = None,
+        proving_mode: str | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -92,6 +102,11 @@ class PhysicsWorkerServer:
         self.capacity = max(1, int(capacity))
         self.pool_size = max(0, int(pool_size))
         self.pace_realtime = bool(pace_realtime)
+        if proving_concurrency is None:
+            proving_concurrency = int(os.environ.get("ADF_PROVING_CONCURRENCY", "2") or 2)
+        self.proving_concurrency = max(1, int(proving_concurrency))
+        mode = (proving_mode or os.environ.get("ADF_PROVING_MODE") or "process").strip().lower()
+        self.proving_mode = "thread" if mode == "thread" else "process"
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ws_server: Any = None
@@ -106,6 +121,15 @@ class PhysicsWorkerServer:
         self._pose_clients: dict[str, set[ServerConnection]] = {}  # site or '*' -> set[ws]
 
         self._heartbeat_task: asyncio.Task[None] | None = None
+        # Proving runs: their own pool (never the bubble step threads or the event loop),
+        # capped by a semaphore so live bubbles keep their CPU.
+        self._proving_pool: ThreadPoolExecutor | ProcessPoolExecutor | None = None
+        self._proving_sem: asyncio.Semaphore | None = None
+        self._proving_tasks: set[asyncio.Task[None]] = set()
+        self._proving_lock = threading.Lock()
+        self._proving_active = 0
+        self.proving_peak = 0
+        self.proving_runs = 0
         self._started_at_ms = int(time.time() * 1000)
         self._running = False
 
@@ -451,6 +475,10 @@ class PhysicsWorkerServer:
                         loop = asyncio.get_running_loop()
                         res = await loop.run_in_executor(self._executor, _verify_replay_in_process, msg["envelope"])
                         reply = {"type": "verify_replay_result", **res}
+                    elif mtype == "proving_run":
+                        # Answered later by its own task, so this reader goes on serving.
+                        self._spawn_proving(ws, msg, req_id)
+                        continue
                     elif mtype == "ping":
                         reply = self.heartbeat_payload()
                     else:
@@ -463,6 +491,46 @@ class PhysicsWorkerServer:
                 await ws.send(json.dumps(reply, separators=(",", ":")))
         finally:
             self._worker_clients.discard(ws)
+
+    # ------------------------------------------------------------------
+    # Headless proving runs
+    # ------------------------------------------------------------------
+
+    def _spawn_proving(self, ws: ServerConnection, msg: dict[str, Any], req_id: Any) -> None:
+        task = asyncio.get_running_loop().create_task(self._proving_rpc(ws, msg, req_id))
+        self._proving_tasks.add(task)
+        task.add_done_callback(self._proving_tasks.discard)
+
+    async def _proving_rpc(self, ws: ServerConnection, msg: dict[str, Any], req_id: Any) -> None:
+        reply: dict[str, Any]
+        try:
+            if self._proving_sem is None or self._proving_pool is None:
+                raise RuntimeError("worker not started")
+            from proving import run_proving_request
+
+            async with self._proving_sem:
+                with self._proving_lock:
+                    self._proving_active += 1
+                    self.proving_peak = max(self.proving_peak, self._proving_active)
+                try:
+                    loop = asyncio.get_running_loop()
+                    result = await loop.run_in_executor(self._proving_pool, run_proving_request, msg)
+                finally:
+                    with self._proving_lock:
+                        self._proving_active -= 1
+                        self.proving_runs += 1
+            reply = {"type": "proving_result", "req_id": req_id, **result, "worker_id": self.worker_id, "arch": self.arch}
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Not a proving_result: the server must not store a failed proof for a worker fault.
+            reply = {"type": "bubble_error", "error": f"proving_failed: {exc}"}
+        if req_id is not None:
+            reply["req_id"] = req_id
+        try:
+            await ws.send(json.dumps(reply, separators=(",", ":")))
+        except Exception:
+            pass
 
     async def _handle_ctrl_ws(self, ws: ServerConnection, machine_id: str | None) -> None:
         if machine_id:
@@ -559,6 +627,15 @@ class PhysicsWorkerServer:
         self._running = True
         if self.pool_size > 1:
             self._executor = ProcessPoolExecutor(max_workers=self.pool_size)
+        self._proving_sem = asyncio.Semaphore(self.proving_concurrency)
+        if self.proving_mode == "thread":
+            self._proving_pool = ThreadPoolExecutor(max_workers=self.proving_concurrency, thread_name_prefix="proving")
+        else:
+            import proving
+
+            self._proving_pool = ProcessPoolExecutor(max_workers=self.proving_concurrency, mp_context=multiprocessing.get_context("spawn"))
+            for _ in range(self.proving_concurrency):
+                self._proving_pool.submit(proving.warm)  # start the processes now, not on the first run
         self._ws_server = await ws_serve(
             self._route_ws,
             self.host,
@@ -581,6 +658,29 @@ class PhysicsWorkerServer:
                 await self._heartbeat_task
             except asyncio.CancelledError:
                 pass
+        for task in list(self._proving_tasks):
+            task.cancel()
+        if self._proving_tasks:
+            await asyncio.gather(*self._proving_tasks, return_exceptions=True)
+        self._proving_tasks.clear()
+        if self._proving_pool is not None:
+            pool = self._proving_pool
+            self._proving_pool = None
+            procs = list((getattr(pool, "_processes", None) or {}).values())
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in procs:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:
+                    pass
+            for p in procs:
+                try:
+                    p.join(timeout=1.5)
+                    if p.is_alive():
+                        p.kill()
+                except Exception:
+                    pass
         for bid in list(self._bubbles.keys()):
             await self.hibernate_bubble_async(bid)
         if self._ws_server is not None:
@@ -588,8 +688,23 @@ class PhysicsWorkerServer:
             await self._ws_server.wait_closed()
             self._ws_server = None
         if self._executor is not None:
-            self._executor.shutdown(wait=False, cancel_futures=True)
+            ex = self._executor
             self._executor = None
+            procs = list((getattr(ex, "_processes", None) or {}).values())
+            ex.shutdown(wait=False, cancel_futures=True)
+            for p in procs:
+                try:
+                    if p.is_alive():
+                        p.terminate()
+                except Exception:
+                    pass
+            for p in procs:
+                try:
+                    p.join(timeout=1.5)
+                    if p.is_alive():
+                        p.kill()
+                except Exception:
+                    pass
 
 
 async def _run_cli(args: argparse.Namespace) -> None:
@@ -600,6 +715,8 @@ async def _run_cli(args: argparse.Namespace) -> None:
         token=args.token,
         capacity=args.capacity,
         pool_size=args.workers,
+        proving_concurrency=args.proving_concurrency,
+        proving_mode=args.proving_mode,
     )
     bound_port = await srv.start()
     print(
@@ -617,6 +734,12 @@ async def _run_cli(args: argparse.Namespace) -> None:
         flush=True,
     )
     stop_ev = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_ev.set)
+        except (NotImplementedError, RuntimeError):
+            pass
     try:
         await stop_ev.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -633,6 +756,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=os.environ.get("ADF_PHYSICS_TOKEN", ""))
     parser.add_argument("--capacity", type=int, default=int(os.environ.get("ADF_WORKER_CAPACITY", "32")))
     parser.add_argument("--workers", type=int, default=int(os.environ.get("ADF_WORKER_POOL_SIZE", "0")))
+    parser.add_argument("--proving-concurrency", type=int, default=int(os.environ.get("ADF_PROVING_CONCURRENCY", "2")))
+    parser.add_argument("--proving-mode", choices=("process", "thread"), default=os.environ.get("ADF_PROVING_MODE", "process"))
     args = parser.parse_args(argv)
     try:
         asyncio.run(_run_cli(args))

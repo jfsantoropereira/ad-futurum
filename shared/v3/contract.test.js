@@ -17,7 +17,14 @@ import {
   actuatorMassKg,
   actuatedJoints,
   validateAdf1Structure,
+  validateAdf1Design,
   emptyV3StatsExtensions,
+  EQUALITY_TYPES,
+  DEFAULT_WHEEL_FRICTION,
+  TIRE_SOLIMP,
+  normalizeWheelFriction,
+  tireSolref,
+  TIRE_SOLREF_LIMITS,
 } from './contract.js';
 import {
   CTRL_FRAME_BYTES,
@@ -420,5 +427,202 @@ describe('V3 physics worker & ML control protocol (H2, H3, H4, M3)', () => {
     assert.equal(env.integrator, 'implicitfast');
     assert.equal(env.model_hash, 'sha256:model1');
     assert.equal(env.version, WORKER_PROTOCOL_VERSION);
+  });
+});
+
+// Rocker-bogie style suspension rover: two rockers coupled by a differential, sprung bogie,
+// a closed-loop connect link and a weld, plus compliant wheel tyres.
+function suspensionRoverAdf1() {
+  const box = (size) => ({ op: 'box', size });
+  const solid = (cad) => [{ material: 'aluminum', cad }];
+  const wheel = (id) => ({ id, solids: solid({ op: 'cylinder', radius: '$wheel_r', height: 0.2, rot: [90, 0, 0] }) });
+  return {
+    format: ADF1_FORMAT,
+    name: 'Rocker Bogie',
+    kind: 'vehicle',
+    params: { wheel_r: 0.3, k_rocker: 1500, ref_deg: 5, tire_k: 9000, mu: 0.9, ratio: -1 },
+    links: [
+      { id: 'chassis', root: true, pos: [0, 0.8, 0], solids: solid(box([1.6, 0.3, 1.0])) },
+      { id: 'rocker_l', solids: solid(box([1.2, 0.08, 0.08])) },
+      { id: 'rocker_r', solids: solid(box([1.2, 0.08, 0.08])) },
+      { id: 'bogie_l', solids: solid(box([0.8, 0.08, 0.08])) },
+      { id: 'strut_l', solids: solid(box([0.3, 0.05, 0.05])) },
+      wheel('wheel_l'),
+      wheel('wheel_r'),
+    ],
+    joints: [
+      { id: 'j_rocker_l', type: 'revolute', parent: 'chassis', child: 'rocker_l', parent_pos: [0, -0.2, -0.6], axis: [0, 0, 1], limits: [-30, 30],
+        joint_stiffness: '$k_rocker', springref: '$ref_deg', joint_damping: 40, armature: 0.05 },
+      { id: 'j_rocker_r', type: 'revolute', parent: 'chassis', child: 'rocker_r', parent_pos: [0, -0.2, 0.6], axis: [0, 0, 1], limits: [-30, 30],
+        joint_stiffness: 1500, springref: -5, joint_damping: 40, armature: 0.05 },
+      { id: 'j_bogie_l', type: 'revolute', parent: 'rocker_l', child: 'bogie_l', parent_pos: [-0.5, -0.1, 0], axis: [0, 0, 1], limits: [-25, 25] },
+      { id: 'j_strut_l', type: 'fixed', parent: 'bogie_l', child: 'strut_l', parent_pos: [0.2, 0, 0] },
+      { id: 'j_wheel_l', type: 'continuous', parent: 'bogie_l', child: 'wheel_l', parent_pos: [-0.35, -0.15, 0], axis: [0, 0, 1],
+        actuator: { mode: 'velocity', power_w: 400, damping: 30 } },
+      { id: 'j_wheel_r', type: 'continuous', parent: 'rocker_r', child: 'wheel_r', parent_pos: [0.5, -0.2, 0], axis: [0, 0, 1],
+        actuator: { mode: 'velocity', power_w: 400, damping: 30 } },
+    ],
+    equality: [
+      { type: 'joint', joint1: 'j_rocker_l', joint2: 'j_rocker_r', polycoef: [0, '$ratio', 0, 0, 0] },
+      { type: 'connect', body1: 'chassis', body2: 'strut_l', anchor: [-0.3, -0.2, -0.6], solref: [0.01, 1], solimp: [0.9, 0.95, 0.001] },
+      { type: 'weld', body1: 'rocker_r', body2: 'wheel_r', relpose: [0.5, -0.2, 0, 1, 0, 0, 0], solimp: [0.9, 0.95, 0.001, 0.5, 2] },
+    ],
+    components: [
+      { type: 'wheel_drive', link: 'wheel_l', joint: 'j_wheel_l', radius: '$wheel_r', width: 0.2, friction: '$mu', tire_stiffness: '$tire_k', tire_damping: 150 },
+      { type: 'wheel_drive', link: 'wheel_r', joint: 'j_wheel_r', radius: 0.3, width: 0.2, friction: [1.1, 0.03, 0.01] },
+    ],
+  };
+}
+
+function expectErr(mutate, re) {
+  const d = suspensionRoverAdf1();
+  mutate(d);
+  const res = validateAdf1Structure(d);
+  assert.equal(res.ok, false, `expected failure matching ${re}`);
+  assert.match(res.errors.join('\n'), re);
+}
+
+describe('Stage 2 adf/1 suspension, linkage & tyre schema (V35 2.1)', () => {
+  it('exports frozen constants and the validateAdf1Design alias', () => {
+    assert.equal(ADF1_LIMITS.max_equalities, 32);
+    assert.deepEqual([...EQUALITY_TYPES], ['connect', 'joint', 'weld']);
+    assert.deepEqual([...DEFAULT_WHEEL_FRICTION], [0.85, 0.02, 0.015]);
+    assert.equal(Object.isFrozen(EQUALITY_TYPES), true);
+    assert.equal(Object.isFrozen(DEFAULT_WHEEL_FRICTION), true);
+    assert.deepEqual([...TIRE_SOLIMP], [0.9, 0.95, 0.001, 0.5, 2]);
+    assert.equal(validateAdf1Design, validateAdf1Structure);
+  });
+
+  it('accepts a full suspension design and resolves $params in joints, equality and components', () => {
+    const res = validateAdf1Design(suspensionRoverAdf1());
+    assert.equal(res.ok, true, res.errors.join('; '));
+    const r = res.resolved;
+    assert.equal(r.joints[0].joint_stiffness, 1500);
+    assert.equal(r.joints[0].springref, 5);
+    assert.deepEqual(r.equality[0].polycoef, [0, -1, 0, 0, 0]);
+    assert.equal(r.components[0].friction, 0.9);
+    assert.equal(r.components[0].tire_stiffness, 9000);
+    assert.deepEqual(res.warnings, []);
+    assert.equal(r.components[0].radius, 0.3);
+
+    const bad = suspensionRoverAdf1();
+    bad.equality[0].polycoef[1] = '$nope';
+    const br = resolveAdf1Params(bad);
+    assert.equal(br.ok, false);
+    assert.match(br.errors.join('\n'), /equality\[0\]\.polycoef\[1\]: unknown parameter/);
+    const bad2 = suspensionRoverAdf1();
+    bad2.joints[1].armature = '$missing';
+    assert.match(resolveAdf1Params(bad2).errors.join('\n'), /joints\[1\]\.armature: unknown parameter/);
+    const bad3 = suspensionRoverAdf1();
+    bad3.components[1].tire_damping = '$missing';
+    assert.match(resolveAdf1Params(bad3).errors.join('\n'), /components\[1\]\.tire_damping: unknown parameter/);
+  });
+
+  it('jointToSI converts springref deg -> rad for rotary, keeps metres for prismatic', () => {
+    const r = validateAdf1Structure(suspensionRoverAdf1()).resolved;
+    const s = jointToSI(r.joints[0]);
+    assert.equal(s.joint_stiffness, 1500);
+    assert.ok(Math.abs(s.springref_si - 5 * DEG_TO_RAD) < 1e-12);
+    assert.equal(s.armature, 0.05);
+    assert.equal(s.joint_damping, 40);
+    const pz = jointToSI({ id: 'p', type: 'prismatic', parent: 'a', child: 'b', axis: [0, 1, 0], limits: [-0.1, 0.1], springref: 0.04, joint_stiffness: 9000 });
+    assert.equal(pz.springref_si, 0.04);
+    assert.equal(pz.joint_stiffness, 9000);
+    const bare = jointToSI({ id: 'c', type: 'continuous', parent: 'a', child: 'b', axis: [0, 0, 1] });
+    assert.equal(bare.joint_stiffness, 0);
+    assert.equal(bare.springref_si, 0);
+    assert.equal(bare.armature, 0);
+  });
+
+  it('validates joint passive suspension fields', () => {
+    expectErr((d) => { d.joints[0].joint_stiffness = -1; }, /joints\[0\]\.joint_stiffness: must be a finite number >= 0/);
+    expectErr((d) => { d.joints[0].joint_stiffness = Infinity; }, /joints\[0\]\.joint_stiffness/);
+    expectErr((d) => { d.joints[0].joint_stiffness = '12'; }, /joints\[0\]\.joint_stiffness/);
+    expectErr((d) => { d.joints[3].joint_stiffness = 100; }, /joints\[3\]\.joint_stiffness: forbidden on fixed joint/);
+    expectErr((d) => { d.joints[0].springref = NaN; }, /joints\[0\]\.springref: must be a finite number/);
+    expectErr((d) => { d.joints[0].springref = [1]; }, /joints\[0\]\.springref/);
+    expectErr((d) => { d.joints[0].armature = -0.1; }, /joints\[0\]\.armature: must be a finite number >= 0/);
+    expectErr((d) => { d.joints[0].joint_damping = -2; }, /joints\[0\]\.joint_damping: must be >= 0/);
+    expectErr((d) => { d.joints[0].joint_damping = NaN; }, /joints\[0\]\.joint_damping: must be >= 0/);
+    // zero is a legal spring rate, damping and armature; negative springref is legal
+    const ok = suspensionRoverAdf1();
+    Object.assign(ok.joints[2], { joint_stiffness: 0, joint_damping: 0, armature: 0, springref: -12 });
+    assert.equal(validateAdf1Structure(ok).ok, true);
+  });
+
+  it('validates equality entries (connect, joint, weld)', () => {
+    expectErr((d) => { d.equality = {}; }, /equality: must be an array/);
+    expectErr((d) => { d.equality = Array.from({ length: 33 }, () => ({ type: 'weld', body1: 'chassis', body2: 'rocker_l' })); }, /equality: 33 entries exceed max 32/);
+    expectErr((d) => { d.equality[0] = null; }, /equality\[0\]: object required/);
+    expectErr((d) => { d.equality[0].type = 'tendon'; }, /equality\[0\]\.type: unknown equality type "tendon"/);
+    expectErr((d) => { d.equality[0].anchor = [0, 0, 0]; }, /equality\[0\]\.anchor: unknown or disallowed field/);
+    expectErr((d) => { d.equality[1].polycoef = [0, 1, 0, 0, 0]; }, /equality\[1\]\.polycoef: unknown or disallowed field/);
+    // joint coupling
+    expectErr((d) => { d.equality[0].joint2 = 'j_ghost'; }, /equality\[0\]\.joint2: unknown joint "j_ghost"/);
+    expectErr((d) => { d.equality[0].joint1 = 'j_strut_l'; }, /equality\[0\]\.joint1: joint "j_strut_l" is fixed/);
+    expectErr((d) => { d.equality[0].joint2 = 'j_rocker_l'; }, /equality\[0\]: joint1 and joint2 must differ/);
+    expectErr((d) => { d.equality[0].polycoef = [0, -1, 0, 0]; }, /equality\[0\]\.polycoef: must be \[c0, c1, c2, c3, c4\]/);
+    expectErr((d) => { d.equality[0].polycoef = [0, -1, 0, 0, NaN]; }, /equality\[0\]\.polycoef/);
+    expectErr((d) => { delete d.equality[0].polycoef; }, /equality\[0\]\.polycoef/);
+    // connect
+    expectErr((d) => { d.equality[1].body2 = 'nowhere'; }, /equality\[1\]\.body2: unknown link "nowhere"/);
+    expectErr((d) => { delete d.equality[1].body1; }, /equality\[1\]\.body1: unknown link/);
+    expectErr((d) => { d.equality[1].body2 = 'chassis'; }, /equality\[1\]: body1 and body2 must differ/);
+    expectErr((d) => { delete d.equality[1].anchor; }, /equality\[1\]\.anchor: required/);
+    expectErr((d) => { d.equality[1].anchor = [0, 1]; }, /equality\[1\]\.anchor/);
+    expectErr((d) => { d.equality[1].solref = [0.01]; }, /equality\[1\]\.solref: must be \[a, b\]/);
+    expectErr((d) => { d.equality[1].solimp = [0.9, 0.95]; }, /equality\[1\]\.solimp: must be 3\.\.5/);
+    expectErr((d) => { d.equality[1].solimp = [0.9, 0.95, 0.001, 0.5, 2, 1]; }, /equality\[1\]\.solimp/);
+    // weld
+    expectErr((d) => { d.equality[2].relpose = [0, 0, 0, 0, 0, 0, 0]; }, /equality\[2\]\.relpose: quaternion must have non-zero norm/);
+    expectErr((d) => { d.equality[2].relpose = [0, 0, 0, 1, 0, 0]; }, /equality\[2\]\.relpose: must be \[px, py, pz, qw, qx, qy, qz\]/);
+    expectErr((d) => { d.equality[2].body1 = 'wheel_r'; }, /equality\[2\]: body1 and body2 must differ/);
+    expectErr((d) => { d.equality[2].anchor = [0, 0, 0]; }, /equality\[2\]\.anchor: unknown or disallowed field/);
+    // weld without relpose and connect without solref/solimp are valid
+    const ok = suspensionRoverAdf1();
+    delete ok.equality[2].relpose;
+    delete ok.equality[1].solref;
+    delete ok.equality[1].solimp;
+    assert.equal(validateAdf1Structure(ok).ok, true);
+    const none = suspensionRoverAdf1();
+    none.equality = [];
+    assert.equal(validateAdf1Structure(none).ok, true);
+  });
+
+  it('validates wheel_drive friction and tyre compliance', () => {
+    expectErr((d) => { d.components[0].friction = 0; }, /components\[0\]\.friction: must be > 0/);
+    expectErr((d) => { d.components[0].friction = -0.5; }, /components\[0\]\.friction: must be > 0/);
+    expectErr((d) => { d.components[0].friction = [0, 0.02, 0.01]; }, /components\[0\]\.friction: must be \[sliding > 0/);
+    expectErr((d) => { d.components[0].friction = [0.8, -0.02, 0.01]; }, /components\[0\]\.friction/);
+    expectErr((d) => { d.components[0].friction = [0.8, 0.02]; }, /components\[0\]\.friction/);
+    expectErr((d) => { d.components[0].friction = 'grippy'; }, /components\[0\]\.friction: must be a number or/);
+    expectErr((d) => { d.components[0].tire_stiffness = 0; }, /components\[0\]\.tire_stiffness: must be a finite number > 0/);
+    expectErr((d) => { d.components[0].tire_stiffness = Infinity; }, /components\[0\]\.tire_stiffness/);
+    expectErr((d) => { d.components[0].tire_damping = -1; }, /components\[0\]\.tire_damping: must be a finite number > 0/);
+    expectErr((d) => { d.components.push({ type: 'battery', link: 'chassis', size: [0.2, 0.2, 0.2], chem: 'nmc', friction: 0.8 }); },
+      /components\[2\]\.friction: only allowed on wheel_drive components/);
+    expectErr((d) => { d.components.push({ type: 'lidar', link: 'chassis', tire_stiffness: 10 }); },
+      /components\[2\]\.tire_stiffness: only allowed on wheel_drive/);
+    expectErr((d) => { d.components[0].tire_grip = 2; }, /components\[0\]\.tire_grip: unknown or disallowed field/);
+  });
+
+  it('normalizes wheel friction and maps tyre compliance to MuJoCo direct solref', () => {
+    assert.deepEqual(normalizeWheelFriction(undefined), [0.85, 0.02, 0.015]);
+    assert.deepEqual(normalizeWheelFriction(1.2), [1.2, 0.02, 0.015]);
+    assert.deepEqual(normalizeWheelFriction([1.1, 0.03, 0.01]), [1.1, 0.03, 0.01]);
+    assert.equal(tireSolref(undefined, undefined), null);
+    assert.deepEqual(tireSolref(10000, 150), [-10000, -150]);
+    assert.deepEqual(tireSolref(10000, undefined), [-10000, -200]);
+    assert.deepEqual(tireSolref(undefined, 200), [-10000, -200]);
+    // Stability caps (MuJoCo refsafe floor at dt = 4 ms); metadata callers can opt out.
+    assert.deepEqual({ ...TIRE_SOLREF_LIMITS }, { max_stiffness: 17000, max_damping: 260 });
+    assert.deepEqual(tireSolref(200000, 2000), [-17000, -260]);
+    assert.deepEqual(tireSolref(200000, undefined), [-17000, -260]);
+    assert.deepEqual(tireSolref(200000, 2000, { clamp: false }), [-200000, -2000]);
+    const d = suspensionRoverAdf1();
+    d.components[0].tire_stiffness = 200000;
+    const res = validateAdf1Structure(d);
+    assert.equal(res.ok, true);
+    assert.match(res.warnings.join('\n'), /components\[0\]: tyre solref \[-200000, -150\] capped to \[-17000, -150\]/);
   });
 });

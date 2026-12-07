@@ -358,7 +358,7 @@ const solarScout = {
 test('first rover, carrier, digger and solar scout designs get no warnings for working layouts', () => {
   for (const [design, name] of [[pioneer, 'First rover'], [utility, 'Utility carrier'],
     [learner, 'Learner digger'], [solarScout, 'Solar scout']]) {
-    const stats = validateIncomingDesign({ ...design, name, kind: 'vehicle' }).stats;
+    const stats = computeDesign({ ...design, name, kind: 'vehicle' });
     assert.equal(stats.ok, true, stats.errors.join('\n'));
     assert.deepEqual(stats.warnings, [], name);
     assert.ok(stats.perf.top_speed_mps > 0, name);

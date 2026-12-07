@@ -569,6 +569,47 @@ to the nearest node and `spacing_m` to the nearest multiple of 0.25 m, and the
 answer says where it put them. `count` is 1–33 at 0.25 m and 1–15 at wider
 spacings (400 `bad_input` beyond).
 
+### Voxels (3D ground)
+
+    GET    /api/sites/:site/voxels?x=0&z=0&radius_m=256
+                                -> { time, seq, terrain, center, radius_m, truncated?, chunks: [{ cx, cy, cz, rev, b64 }] }
+    POST   /api/sites/:site/voxels (auth) { op: "dig" | "place", spec }
+                                -> { ok, seq, time, op, removedCount | placedCount, volume_m3, materials?, slumped_m3?, bounds, chunks }
+
+The ground under and over the surface is a signed distance field sampled
+every 0.25 m (`shared/voxels.js`): sample `(vx, vy, vz)` sits at
+`(0.25 vx, 0.25 vy, 0.25 vz)` m, on the same nodes as a scan. Samples are
+grouped in chunks of 16 × 16 × 16, 4 m on a side; chunk `(cx, cy, cz)`
+covers `[4 cx, 4 cx + 4)` m on each axis. Only chunks that differ from the
+virgin ground are stored and sent. `b64` is the chunk as version 2 RLE
+bytes (first byte 2): the signed distance (Int8, ±0.5 m, below 0 is
+solid) and the material id of each sample; `decodeChunkRLE` in
+`shared/voxels.js` reads it. A chunk sent with `b64: null` is back to
+virgin ground. Changes reach `/events` followers as `voxels` lists of the
+same rows.
+
+`spec.shape` is `box` (`min`, `max`), `sphere` (`center`, `radius`),
+`cylinder` (`x`, `z`, `radius`, `y0`, `y1`), `strip` (the same plus `x2`,
+`z2`), `cone` (`x`, `z`, `baseY`, `radius`, `height`) or `voxels` (`list`
+of `[vx, vy, vz]` or `[vx, vy, vz, material]`, 0.25 m sample indices). A
+placement takes `material` (regolith unless given) and `overwrite`. Loose
+ground (dust, loose, regolith, graded) slumps after a dig; cohesive ground
+(ice, rock, concrete, paved, ores) keeps walls, overhangs and tunnels. A dig
+answers `slumped_m3`, the loose soil that ran down after it (0 if none).
+Slumping only changes ground the caller may work: it stops at a
+neighbour's plot or a closed area as the cut itself would.
+
+Limits (`VOXEL_LIMITS`, 400 `bad_input` beyond): one edit spans at most
+32 m on each axis, changes at most 32768 samples (512 m³), touches at most
+216 chunks, and stays between 64 m below and 32 m above the virgin surface;
+a read is at most 1024 m in radius and returns the 1024 chunks nearest the
+centre (`truncated: true` when there were more); a site holds at most
+32768 edited chunks (429 `rate_limit`). Edits are allowed on the caller's
+own land (FOUNDER: its areas). Chunks stored before the 0.25 m field (8 m
+chunks of 0.5 m voxels, version 1) are rewritten as 4 m version 2 chunks
+when the server starts, and the ground that bites made is laid on them
+again from the ground tiles at 0.25 m.
+
 MCP equivalents are `site_snapshot({site})`, `site_changes({site,since})`,
 `terrain_scan({site,pos,count?,spacing_m?})`,
 `site_things({site,pos,radius_m?})`, `machines_list({after?})`,
@@ -1055,11 +1096,34 @@ any route runs, so nothing prints or echoes it.
 
 **The link and logs.** The game server never logs the link: the key is taken
 out of the address before Express sees the request, and no error body carries
-it. Proxies and tunnels in front of the server are another matter: many log
-the full address of a request (for example `cloudflared` on a failed or
-cancelled request, or a tunnel's local request inspector), and with it the key. Filter
-`adfk_[A-Za-z0-9_-]+` out of their logs, turn their request inspectors off,
-or have clients send the key in the `Authorization` header instead.
+it. The tunnels in front of the server are another matter, and today the key
+is NOT fully out of the host's logs:
+
+- `cloudflared` writes the full address of a request that fails or is
+  cancelled on its way (`ERR Request failed ... dest=https://...`) to the
+  journal of the `adfuturum-tunnel` unit. This is seen for long streams and
+  for short requests alike (`/api/presence`, snapshots), so an MCP POST that
+  a client gives up on, for example while `design_save` waits for pictures,
+  lands there with its link. That journal is readable by `admin`, root and
+  the members of the `adm` and `systemd-journal` groups.
+- `LogFilterPatterns=` cannot fix this: systemd applies it to system
+  services only, and the tunnel is a per-user unit. When the tunnel is made
+  permanent (the owner's step; the transient unit must not be stopped), start
+  `cloudflared` so that its output passes a filter that redacts the key and
+  the unit still fails when `cloudflared` does (`pipefail`; a plain pipe
+  would report the filter's success and `Restart=on-failure` would never
+  fire):
+
+      ExecStart=/bin/bash -o pipefail -c '/usr/local/bin/cloudflared --no-autoupdate tunnel run 2>&1 | sed -u -E "s#adfk_[A-Za-z0-9_-]+#adfk_REDACTED#g"'
+
+  or run it with `--loglevel fatal` if its warnings are not wanted. Lines
+  already in the journal stay there until it rotates.
+- `adfuturum-ngrok` also forwards to the game, and its local inspector
+  (127.0.0.1:4040) keeps the address and the headers of recent requests
+  through it. That exposes a key sent in the header just the same. Remove
+  that tunnel, or start it with `--inspect=false`.
+- The tunnel unit holds its token in `Environment=`: `systemctl --user cat`
+  and `show` print it. Do not paste their output anywhere.
 
 A key that has been seen in a log, a screenshot or a chat is revoked or
 rotated from the account view; its link dies with it.
@@ -1497,7 +1561,7 @@ updated; nothing else breaks). `POST /api/session` answers 410.
 
 **Client address.** With `ADF_TRUST_PROXY=loopback`, the server accepts the
 rightmost address in `X-Forwarded-For` from its immediate loopback connection.
-Enable it for Tailscale Serve or a local tunnel agent when that proxy is the only
+Enable it for Tailscale Serve or ngrok when that local proxy is the only
 path to the game port and it overwrites the header or appends the verified
 client address last. If the proxies are chained, the final proxy must put the
 verified client address last. If you leave the setting unset, the server uses
@@ -1520,3 +1584,1036 @@ asks for no e-mail address.
 server. There is no rollback without that restore. The old server exits on
 the migrated database with `table players has 11 columns but 6 values were supplied`.
 Restoring discards accounts, sessions and cargo changes made since the backup.
+
+### Release: Season 0 bases and founder mode
+
+This release brings the two large founder bases (45 Season 0 designs, about
+800 placements a site, 20 ships and some 40 machines), the machine engine in
+founder mode (anyone may read; only FOUNDER's machines take orders), the
+placements feed with each design listed once, and one read budget for HTTP
+and MCP. Rehearsed on a copy of the live database (see below).
+
+**What changes in the database at first start.** Season 0 is seeded again:
+45 founder designs (three of the 24 live ones change and are retired: they
+stay resolvable by id and leave the list), the sites' placements and links are
+replaced from the new layouts, and the engine creates its tables and seeds
+1,442 things. Players, accounts, agent keys, sessions, ships, ship cargo, the
+frozen `manifest` table and every existing design row are kept as they were.
+
+**Environment** (the `adfuturum` unit; everything else stays as it is):
+
+| Variable | Value |
+| --- | --- |
+| `ADF_WORLD` | `founder` (was `off`) |
+| `ADF_TERRAIN_REBASE` | `reset` for the first start only, then removed. Left set, a later change of the terrain would silently drop the stored ground edits and plans instead of refusing to start. |
+| `ADF_ADMIN_KEY` | Optional: a long random string, to read and set FOUNDER's programs (`/api/admin/world/...`). Keep it out of the unit file (an `EnvironmentFile` readable only by `admin`). |
+| `NODE_ENV`, `PORT`, `DATA_DIR`, `PUBLIC_URL`, `ADF_TRUST_PROXY` | Unchanged (`production`, `4310`, the live `data/`, `https://adfuturum.space`, `loopback`). |
+
+**Steps.** `LIVE` is the live project folder, `TREE` the release tree,
+`B=/home/admin/adf-backups/<date>-pre-bases`.
+
+1. Build the client in the release tree: `cd $TREE && npm run build` (it writes
+   `$TREE/dist`, which nothing serves).
+2. `systemctl --user stop adfuturum`.
+3. Back up, with the server stopped: `mkdir -p $B`;
+   `node -e "new (require('node:sqlite').DatabaseSync)('$LIVE/data/adf.db').exec(\"VACUUM INTO '$B/adf.db'\")"`;
+   `tar czf $B/source-before.tgz -C $LIVE --exclude=node_modules --exclude=data .`;
+   `cp ~/.config/systemd/user/adfuturum.service $B/adfuturum.service.before`.
+   Check the copy opens: `node -e "console.log(new (require('node:sqlite').DatabaseSync)('$B/adf.db',{readOnly:true}).prepare('SELECT count(*) n FROM players').get())"`.
+4. Copy the code and content: `for d in server shared docs client tools content dist; do rsync -a --delete $TREE/$d/ $LIVE/$d/; done`.
+   `content/` must be copied with `--delete`: every design file in
+   `content/season0` is seeded as a current founder design.
+5. In the unit set `Environment=ADF_WORLD=founder` and add
+   `Environment=ADF_TERRAIN_REBASE=reset`; `systemctl --user daemon-reload && systemctl --user start adfuturum`.
+6. Check: `journalctl --user -u adfuturum -n 50` shows the listen line and no
+   `world terrain mismatch` or `season0:` warning;
+   `curl -s localhost:4310/api/sites/jezero/placements -H 'Accept-Encoding: gzip' -o /dev/null -w '%{size_download}\n'`
+   is about 12 kB; `curl -s localhost:4310/api/sites/jezero/snapshot` answers;
+   `node tools/deploy-smoke.mjs 4310 <outdir>` passes.
+7. Remove `ADF_TERRAIN_REBASE` from the unit, `daemon-reload`, restart, and
+   check the log again: a clean start, the same machines.
+
+On the rehearsal copy (live `data/adf.db` with its `-wal` and `-shm`, copied
+unchanged), the first start (founder, reset) listened in 174 ms and seeded
+both sites; the second (founder, no flag) in 211 ms; a third with
+`ADF_WORLD=off` in 70 ms, with world routes answering `world_off`. No
+warnings or errors; integrity and foreign keys clean; no row of `players`,
+`agent_keys`, `ships`, `ship_cargo`, `manifest`, `designs` or `design_stats`
+missing or changed; three founder `design_owners` and `seed_designs` rows
+retired as intended; the founder lists 45 designs under 45 names.
+
+**Rollback after this release** means restoring the database backup and the
+old code together; nothing less:
+
+1. `systemctl --user stop adfuturum`.
+2. Restore the code: `tar xzf $B/source-before.tgz -C $LIVE` (and
+   `rsync -a --delete` from an unpacked copy for `content/`, so that no new
+   design file is left behind), and the unit from `$B/adfuturum.service.before`.
+3. Restore the database: move `$LIVE/data/adf.db`, `adf.db-wal` and
+   `adf.db-shm` aside (keep them), copy `$B/adf.db` to `$LIVE/data/adf.db`.
+4. `daemon-reload`, start, check the log and the smoke test.
+
+The old server does start on the new database, and must not be left on it: it
+seeds its own 24 designs beside the 21 new ones (45 listed, retired versions
+listed again), puts the 131 old placements back while the engine's 1,442
+things and their events stay in the tables, and knows nothing of what this
+release changed. Restoring the backup discards everything written since:
+new accounts, sessions, agent keys, designs and cargo changes. To keep those,
+copy their rows (`players`, `agent_keys`, `sessions`, `identities`,
+`identity_grants`, `ships`, `ship_cargo`, and players' own `designs`,
+`design_owners` and `design_stats`) from the set-aside database into the
+restored one by hand, with both servers stopped, before starting the old one.
+
+
+### Release: public access controls
+
+What this release brings: drafts are private; a design has a strict schema, a
+size cap and an account a quota; moderation (hide, hold, suspend) behind an
+admin key; limits that are shared out fairly (Limits: fair before tight);
+pictures drawn in a fair queue; a ceiling on the design store and a floor on
+the disk. Rehearsed on a copy of the hourly backup `adf-20261128T0000Z.db`
+with `node tools/harden/rehearse2.mjs <dir>` (upgrade, rollback, forward
+again: see the end of this section).
+
+**What changes in the database at first start.** Three small tables are
+added (`hidden_designs`, `suspended_accounts`, `publish_holds`) and two
+indexes on `design_owners` (`recent_designs`, `recent_owner_designs`).
+Nothing else: no row of `players`, `agent_keys`, `sessions`, `ships`,
+`ship_cargo`, `designs` or `design_stats` is changed, Season 0 is the same 45
+designs (`shared/` and `content/` are the same files as live), and the
+engine's tables and terrain are untouched. There is no migration to wait for.
+
+**Environment** (the `adfuturum` unit):
+
+| Variable | Value |
+| --- | --- |
+| `ADF_TERRAIN_REBASE` | **Must NOT be set for this release.** The terrain does not change. Set, it would silently drop the stored ground edits and plans. Step 6 checks that it is absent. |
+| `ADF_ADMIN_KEY` | New, optional, and only with the owner's approval: a long random string for moderation and the owner's counters. In an `EnvironmentFile` readable only by `admin`, never in the unit (step 2). The live unit has no such file today. Without the key those routes answer 404 and everything else works. |
+| `ADF_DESIGN_STORE_MB`, `ADF_DISK_FLOOR_MB` | New, optional. Leave unset: 1,024 MiB of designs, and a floor of 50 GiB free (the host has about 1.1 TB free). |
+| `NODE_ENV`, `PORT`, `DATA_DIR`, `PUBLIC_URL`, `ADF_WORLD`, `ADF_TRUST_PROXY`, `WINDOW_DAYS` | Unchanged (`production`, `4310`, the live `data/`, `https://adfuturum.space`, `founder`, `loopback`, `14`). |
+
+**Steps.** `LIVE` is the live project folder, `TREE` the release tree,
+`B=/home/admin/adf-backups/<date>-pre-access`. The server and the client go
+out together: the client's stream fallback and its handling of the new
+answers are part of the release.
+
+1. Build the client in the release tree: `cd $TREE && npm run build` (it
+   writes `$TREE/dist`, which nothing serves). Check that this release brings
+   no content and no dependency:
+   `rsync -an --delete --itemize-changes $TREE/content/ $LIVE/content/` and
+   `rsync -an --delete --itemize-changes $TREE/shared/ $LIVE/shared/` print
+   nothing, and `diff $TREE/package.json $LIVE/package.json` prints nothing.
+   If either `rsync` prints a line, stop: a content change reseeds the
+   founder's designs and is a different release.
+2. The admin key. Do exactly one of these.
+   - **(a) The owner has approved a key.** Make the file, readable by `admin`
+     alone, and point the unit at it with a drop-in:
+
+         (umask 077; printf 'ADF_ADMIN_KEY=%s\n' "$(node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))")" > /home/admin/.config/adfuturum.env)
+         stat -c '%a %U' /home/admin/.config/adfuturum.env        # must print: 600 admin
+         mkdir -p ~/.config/systemd/user/adfuturum.service.d
+         printf '[Service]\nEnvironmentFile=/home/admin/.config/adfuturum.env\n' > ~/.config/systemd/user/adfuturum.service.d/admin-key.conf
+
+     The key is never printed, pasted into a chat or put in the unit file.
+     Read it when needed with `. /home/admin/.config/adfuturum.env` in a
+     shell, which leaves it in `$ADF_ADMIN_KEY`.
+   - **(b) No approval yet.** Do nothing here: no file, no drop-in. The
+     release deploys the same. `/api/admin/*` answers 404, so there is no
+     moderation and no counters until the key is added: to add it later, do
+     (a) and then `systemctl --user daemon-reload && systemctl --user restart adfuturum`
+     (a restart: see step 8).
+3. `systemctl --user stop adfuturum`.
+4. Back up, with the server stopped: `mkdir -p $B`;
+   `node -e "new (require('node:sqlite').DatabaseSync)('$LIVE/data/adf.db').exec(\"VACUUM INTO '$B/adf.db'\")"`;
+   `tar czf $B/source-before.tgz -C $LIVE --exclude=node_modules --exclude=data .`;
+   `cp ~/.config/systemd/user/adfuturum.service $B/adfuturum.service.before`.
+   Check the copy opens and holds the players:
+   `node -e "const d=new (require('node:sqlite').DatabaseSync)('$B/adf.db',{readOnly:true});console.log(d.prepare('PRAGMA integrity_check').get(), d.prepare('SELECT count(*) n FROM players').get())"`
+   prints `integrity_check: 'ok'` and `n`, the number of players (4 at the time of writing).
+5. Copy the code and the build:
+   `for d in server shared docs client tools content dist; do rsync -a --delete $TREE/$d/ $LIVE/$d/; done`.
+   (`content/` and `shared/` are in the list so that the list is the same every
+   release; step 1 showed they do not change. `data/` and `node_modules/` are
+   not in it and are not touched.)
+6. `ADF_TERRAIN_REBASE` must not be set, anywhere:
+   `grep -c ADF_TERRAIN_REBASE ~/.config/systemd/user/adfuturum.service` prints `0`, and
+   `grep -rc ADF_TERRAIN_REBASE ~/.config/systemd/user/adfuturum.service.d/ /home/admin/.config/adfuturum.env 2>/dev/null`
+   prints `0` for each file it names (or nothing, in case (b)). If it is
+   there, remove the line before going on.
+7. `systemctl --user daemon-reload && systemctl --user start adfuturum`.
+8. Check, in this order.
+   - The log: `journalctl --user -u adfuturum -n 50 --no-pager` shows the
+     listen line (`ad-futurum prod on http://127.0.0.1:4310`) and no
+     `world terrain mismatch`, no `season0:` warning and no `storage:` line
+     (a `storage:` line means a bound is near: read it).
+   - Public reads: `curl -s 'localhost:4310/api/designs?published=1&limit=100' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).designs.length))"`
+     prints `45` or more (45 founder designs plus whatever players have published);
+     `curl -s -o /dev/null -w '%{http_code}\n' 'localhost:4310/api/sites/jezero/snapshot?kind=machine&x=-768&z=-1408&radius_m=1024'`
+     prints `200`;
+     `curl -s localhost:4310/api/sites/jezero/placements -H 'Accept-Encoding: gzip' -o /dev/null -w '%{size_download}\n'`
+     is about 17 kB.
+   - Drafts are private. With a session token of your own in `$T`
+     (sign in at the site, or `POST /api/auth/signin`):
+
+         ID=$(curl -s localhost:4310/api/designs -H "Authorization: Bearer $T" -H 'Content-Type: application/json' -d '{"design":{"name":"Deploy check","parts":[{"type":"box","material":"aluminum","size":[1,1,1]}]}}' | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).id))")
+         curl -s -o /dev/null -w '%{http_code}\n' localhost:4310/api/designs/$ID                                 # 404: a visitor
+         curl -s -o /dev/null -w '%{http_code}\n' localhost:4310/api/designs/$ID -H "Authorization: Bearer $T"   # 200: its owner
+         curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:4310/api/designs/$ID -H "Authorization: Bearer $T"   # 204
+
+   - Reserved names: `curl -s localhost:4310/api/auth/signup -H 'Content-Type: application/json' -d '{"name":"Founder","password":"0123456789"}'`
+     prints `{"error":"name_reserved"}` (no account is made).
+   - Moderation, case (a): `. /home/admin/.config/adfuturum.env; curl -s localhost:4310/api/admin/stats -H "Authorization: Bearer $ADF_ADMIN_KEY" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log(j.storage,j.caller)})"`
+     prints the storage figures (`design_bytes`, `design_bytes_max: 1073741824`, ...)
+     and `{ address: '127.0.0.1', group: '127.0.0.1' }`; the same `curl`
+     without the header prints `{"error":"auth_required"}`. Case (b): both
+     print `{"error":"Endpoint not found"}`.
+   - The journey: `node tools/deploy-smoke.mjs 4310 <a folder on disk, not /tmp>` ends with `no errors`.
+   - Visitors' addresses, case (a): every limit that is shared out depends on
+     the server seeing each visitor's own address through the tunnel. Ask the
+     counters through the public address, from two networks, and read `caller`
+     (the asker's own address as the server sees it, and its group):
+
+         curl -s https://adfuturum.space/api/admin/stats -H "Authorization: Bearer $ADF_ADMIN_KEY" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).caller))"
+
+     From the host this must print the host's public address, the one
+     `curl -s https://adfuturum.space/cdn-cgi/trace | grep ip=` prints, and not
+     `127.0.0.1` or `::1`. From a phone on mobile data (any app that can send
+     a header: Shortcuts' "Get Contents of URL", or `curl` in a terminal app;
+     the route takes the key in the `Authorization` header only) it must print
+     the phone's address, with a `group` different from the host's: for IPv4
+     the address itself, for IPv6 its /48. If both print the same address, or
+     a loopback one, every visitor is one group and shares one group's limits
+     (two regional streams, 30 sign-up attempts a minute, one read budget of
+     50 ms a second, 32 MiB a day): fix the proxy header handling (`ADF_TRUST_PROXY`, Client
+     address) before announcing the site. Without a phone that can send the
+     header: open the public site on the phone, and `reads.groups` in the same
+     answer (the address groups the read budget has seen since the start)
+     must then be one more than before. Case (b): this check cannot be made
+     until the key is set.
+   - The players: the same count as in step 4 from
+     `node -e "console.log(new (require('node:sqlite').DatabaseSync)('$LIVE/data/adf.db',{readOnly:true}).prepare('SELECT count(*) n FROM players').get())"`.
+
+   The restart ended every open stream (browsers reconnect by themselves) and
+   reset what the server keeps in memory: the hour's sign-up count, read
+   budgets, lockouts, the day's storage shares and the render queue. The
+   picture cache trims itself at start. Sessions and agent keys are in the
+   database and are not affected.
+
+**If something is wrong after the deploy: roll forward, do not roll back.**
+A rollback is for a server that does not start or does not serve. When one
+thing is wrong and the rest works, fix that thing:
+
+- A limit is too tight or wrong: the numbers are constants at the top of
+  `server/limits.js`, `server/read-budget.js`, `server/capacity.js`,
+  `server/previews.js`, `server/input.js`, `server/events.js` and
+  `server/world-stream.js`. Change
+  the number in `$TREE`, `rsync -a $TREE/server/ $LIVE/server/`, restart.
+- Saves answer `storage_full`: read `storage` in `/api/admin/stats` or the
+  `storage:` line in the log; raise `ADF_DESIGN_STORE_MB` or lower
+  `ADF_DISK_FLOOR_MB` in the unit (`0` turns the floor off), restart.
+- A name is wrongly reserved: edit the lists in `server/input.js`, copy that
+  file, restart. Accounts already made are never affected.
+- Moderation misbehaves: remove the drop-in from step 2 and restart; the
+  routes answer 404 and what is already hidden or suspended stays so.
+- The client is wrong and the server is right: rebuild and copy `dist/` and
+  `client/` alone; no restart is needed.
+
+**Rollback.** The old code does start and serve on the database this
+release leaves (rehearsed: every row of the tables above the same before and
+after), so the database is not restored. Say plainly what going back gives up,
+because players will have been told otherwise by then:
+
+- **Drafts become public again.** Every unpublished design is readable by
+  anyone by its id and appears in the open list, including drafts saved
+  after this release, under its promise that they were private.
+- **Hidden designs are restored** to public view, and an owner held by a
+  hide can publish again.
+- **Suspended accounts are restored**: they sign in, and their agent keys work.
+- Reserved callsigns can be registered, and stay registered afterwards.
+- The round 1 blockers are open again: no size cap, quota or store ceiling
+  on designs (one account can fill the disk), previews of any size without
+  an account, and four addresses can close sign-up for the hour.
+
+The old code ignores `hidden_designs`, `suspended_accounts` and
+`publish_holds` and leaves them as they are, so rolling forward again puts
+every hide, hold and suspension back in force (rehearsed). What was done
+while the old code ran is not undone by that: a design a held owner
+published stays published until someone withdraws it, an account made under
+a reserved name keeps it, an oversized design stays stored.
+
+For that reason a rollback is kept as short as it can be, and the release
+goes back as soon as the fault is fixed.
+
+Never stop `adfuturum-tunnel` or `adfuturum-ngrok` while they are transient
+units (they are today: `systemctl --user show adfuturum-tunnel -p Transient`):
+a stopped transient unit is deleted, cannot be started again by name, and the
+site stays offline until someone recreates it with its token. While the game
+server is stopped the public address answers with the tunnel's own error
+page, which is the closed entrance this procedure needs.
+
+1. Nothing to do at the entrance: leave both tunnel units running.
+2. `systemctl --user stop adfuturum`.
+3. Keep what is there: `mkdir -p $B/after`;
+   `node -e "new (require('node:sqlite').DatabaseSync)('$LIVE/data/adf.db').exec(\"VACUUM INTO '$B/after/adf.db'\")"`.
+4. Restore the code and the build: `mkdir -p $B/before && tar xzf $B/source-before.tgz -C $B/before`;
+   `for d in server shared docs client tools content dist; do rsync -a --delete $B/before/$d/ $LIVE/$d/; done`.
+   The database stays where it is. (Restore `$B/adf.db` over it only if the
+   data itself is damaged: that discards every account, design and cargo
+   change made since step 4 of the deploy.)
+5. The unit is as it was: the drop-in from step 2, if any, may stay (the old
+   code reads `ADF_ADMIN_KEY` for the founder's machines only).
+   `ADF_TERRAIN_REBASE` stays unset.
+6. `systemctl --user daemon-reload && systemctl --user start adfuturum`, then
+   the log, the public reads and the journey from step 8 of the deploy. The
+   draft, reserved-name and moderation checks will fail: that is what was
+   given up.
+7. Fix what was wrong in `$TREE` and deploy again from step 3 of the deploy
+   with a new backup folder (`B=...-2`: `VACUUM INTO` refuses to overwrite the
+   first one), then run all of step 8. Check the entrance is still up:
+   `systemctl --user is-active adfuturum-tunnel` and
+   `curl -s -o /dev/null -w '%{http_code}\n' https://adfuturum.space/api/world` prints `200`.
+
+**Rehearsal** (`tools/harden/rehearse2.mjs`, newest hourly backup, live code
+then this tree then live code then this tree, one server on the file at a
+time). The live code added four accounts (three of them under names the old
+round 2 filter refused or the new one reserves: Space Cadet, Leon,
+Moderator), an agent key, a draft with a field the new schema refuses, a
+published design, a design deleted while another ship carried it, and cargo
+of five designs. On upgrade: every row of `players`, `agent_keys`, `ships`,
+`ship_cargo`, `designs`, `sessions`, `identities`, `identity_grants`,
+`manifest` and `design_stats` identical before any write; integrity and
+foreign keys clean; old sessions and the old key work; all three names sign
+in; all 52 designs read by their owners (founder designs by anyone); the
+four retired founder designs resolve by id, are not listed and are refused
+for new cargo (404, as on live), and the ship that holds one adds and removes
+copies; the deleted design is 404 for others and stays on the ship that
+held it; an MCP save with the old key came back with both pictures.
+On rollback: the same tables identical, and the five losses above measured
+(200, 200, 200, 200 and 201 where this release answers 404, 404, 403, 401 and
+409). Forward again: identical, and the hide, hold and suspension in force.
+
+### Release: onboarding and the MCP link
+
+These release steps describe Round 4 by itself. A combined release with the
+Mars economy also includes the economy and landing schemas, design stats v4
+and changes under `content/` and `shared/`.
+
+After sign-up, the game shows an MCP link the player can give to their agent.
+The screen is also available from the account view. The link uses the same
+agent key as the bearer header and is disabled when that key is rotated or
+revoked.
+
+**Database.** No schema change or migration. The link is built from the
+existing agent key when the server returns it. The database still stores
+the key's hash in `agent_keys`.
+
+**Environment.** No new variables or values for the game or the tunnel.
+`PUBLIC_URL` is already set to the public address. Keep
+`ADF_TERRAIN_REBASE` unset and leave the tunnel units running.
+
+**Steps.** `LIVE` is the live project folder, `TREE` the release tree and
+`B=/home/admin/adf-backups/<date>-pre-onboarding`.
+
+1. Run the tests with `DATA_DIR` set to a test directory on disk. Build
+   the client in the release tree with `cd "$TREE" && npm run build`.
+   Compare `content/` and `shared/` to live with
+   `rsync -an --delete --itemize-changes "$TREE/$d/" "$LIVE/$d/"` for each
+   directory. Expect no changes there or in `package.json` and
+   `package-lock.json`.
+2. Stop the game with `systemctl --user stop adfuturum`. Back up the
+   database and code before copying anything:
+
+       mkdir -p "$B"
+       node -e 'const [src, dest] = process.argv.slice(1); new (require("node:sqlite").DatabaseSync)(src).prepare("VACUUM INTO ?").run(dest)' "$LIVE/data/adf.db" "$B/adf.db"
+       tar czf "$B/source-before.tgz" -C "$LIVE" --exclude=node_modules --exclude=data .
+
+   Check the copy opens and note the number of players:
+
+       node -e 'const d = new (require("node:sqlite").DatabaseSync)(process.argv[1], { readOnly: true }); console.log(d.prepare("PRAGMA integrity_check").get(), d.prepare("SELECT count(*) n FROM players").get())' "$B/adf.db"
+
+   It prints `integrity_check: 'ok'` and `n`. Also keep the unit:
+   `cp ~/.config/systemd/user/adfuturum.service "$B/adfuturum.service.before"`.
+3. Copy the code and the build. `dist` is copied WITHOUT `--delete`: a
+   browser that has the site open holds the old page, and that page still
+   asks for the old hashed files in `dist/assets` (lazy chunks, scenes it has
+   not opened yet). Deleting them breaks every such visitor until they
+   reload; leaving them costs a few megabytes.
+
+       for d in server shared docs client tools content; do rsync -a --delete "$TREE/$d/" "$LIVE/$d/"; done
+       rsync -a "$TREE/dist/" "$LIVE/dist/"
+4. Run `systemctl --user start adfuturum`. Check the listen line and errors
+   in `journalctl --user -u adfuturum -n 50 --no-pager`. Check the player
+   count (the same command on `$LIVE/data/adf.db` prints the `n` of step 2)
+   and public reads for `/api/world` and
+   `/api/designs?published=1&limit=100`. With no OAuth credentials set,
+   `/api/auth/providers` should report every provider off. The journey:
+   `node tools/deploy-smoke.mjs 4310 <a folder on disk, not /tmp>` ends with
+   `no errors`.
+5. The link, without making an account (an account cannot be deleted, and
+   each one is given a ship). A dead key must be refused, the plain address
+   must still serve visitors, and no answer may repeat the key:
+
+       K=adfk_$(printf 'A%.0s' $(seq 43))
+       curl -s -X POST localhost:4310/mcp/$K -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'          # {"error":"auth_required"}
+       curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:4310/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'   # 200
+       curl -s -o /dev/null -w '%{http_code}\n' localhost:4310/mcp/$K                                           # 405
+       curl -s localhost:4310/.well-known/oauth-protected-resource/mcp/$K                                       # {"error":"Endpoint not found"}
+
+   Then, with an account that already exists (the owner's): sign in on a
+   phone, open the callsign, AGENT, COPY, give the link to an MCP client and
+   call `ships_list`; revoke the key under KEYS and see the next call
+   refused. The whole browser flow with throwaway accounts is
+   `node tools/onboard/flow.mjs <port> <folder on disk> <public origin>`: run
+   it on staging, not on live, since it makes four accounts.
+
+**Rollback.** Previously copied links stop working. Existing bearer keys
+still work on `/mcp`. Stop the game, unpack the old code beside the backup
+(`mkdir -p "$B/before" && tar xzf "$B/source-before.tgz" -C "$B/before"`),
+copy it back with the two commands of step 3 and `$B/before` in the place of
+`$TREE` (again without `--delete` on `dist`: browsers opened since the deploy
+hold the new page), then start the game and check the log and public reads. The old
+client has its Factory AGENT view again and shows the header command. Keep the current database so
+accounts and game changes made after deploy are preserved. Leave the
+tunnel units running.
+
+### Release: the economy
+
+This release takes live from commit `896216f` (founder mode, Round 3) to the
+market tree: Round 4's onboarding and MCP link (merged in), the economy
+(meter, accounts, pay and give, the market, materials, the fabricator),
+landing with three ships a login and plots, open mode with the exhibit fenced
+off, the public reactors, design stats v5 (shipping energy in no number) with
+22 corrected Season 0 designs, new site layouts and programs, the site grid on
+which players' generators, banks and fabricators trade power by posted offers
+and redeem title at par, an audit of the books at every sol boundary with a
+public read, and every battery landing at 30%. It replaces "Release: onboarding and the
+MCP link" above: do not run that one first.
+
+Stamped at `f0c6869`. Every phase ran at `8f7f562` on copies of
+`adf-20261130T2000Z.db`, with `node tools/deploy/rehearse.mjs <phase>`
+through `server/index.js` with production's environment, and no test cargo
+unless a phase says so. The tamper check ran at `f0c6869`.
+- **Code:** `8f7f562` runs the server code of `3f227e3`. Since `3f227e3`,
+  `git diff --stat 3f227e3 f0c6869 -- server shared content client` shows
+  only the three client files of `d48b8f6`, the owner's approved intro text:
+  `client/src/ui/account.js`, `client/src/ui/play-text.js` and
+  `client/src/ui/style.css`. Every other commit since touches only PLAN.md,
+  docs and tools; after `8f7f562`, only PLAN.md and `tools/econ`.
+- **Suite:** `npm test` in a clean export of `48f60b9`, which has the same
+  code as `8f7f562`, gave 511 tests, 510 pass, 0 fail, 1 skipped, at load
+  average 3.
+
+Two earlier passes, at `441f2ed` and `d1e5fb9`, gave the same migration. The
+outputs are in `tools/deploy/rehearsal/`.
+
+**Decisions for a person, before step 1.**
+
+1. The owner's go for the deploy itself.
+2. `ADF_LANDING=on` from this deploy.
+   - With the switch on before the close, the landing time is the close
+     itself (10 Dec 01:21:13 UTC), fixed at the first start. The ships land
+     by themselves then; nothing lands on the day of the deploy.
+   - Left off, ships wait in transit.
+   - Switched on after the close, they land a minute after that start. This
+     also holds when a time was reserved earlier and the switch was then off
+     across the close. A reserved time behind the world's last write is
+     reserved again, a minute after the start that turns the switch on, and
+     the world is held at the new time only. Before this release that order
+     froze the world (council finding 1).
+   - Turning the switch off is safe at any time and lands nothing.
+   - At the close, ships are taken in rounds: every login's first ship with
+     cargo, in sign-up order, then every second ship, then every third.
+     Ships beyond the spots (53 at Jezero, 66 at Korolev) wait in transit.
+   - A ship the world refuses stays in transit, with its reason in the log
+     and in the window's record, and the others land. One refused ship no
+     longer holds the landing or the world.
+   - A landing interrupted after the world landed a ship and before its
+     record was written (a failure or a kill) is put right by the next run
+     from what the world holds. The ship counts as landed, with the plot,
+     things and time the world gave it, and the other ships are planned
+     around it. The log says `landing: N ship(s) the world had landed
+     without a record, recorded from the world`, and the window's record
+     lists them under `restored`. Each ship's record keeps the pieces left
+     aboard it. After any restart, the window's summary lists every piece
+     left aboard, and only this window's ships. Before this release, the retry
+     re-planned such a ship: with a spare spot it recorded the wrong place,
+     and with the field full it counted the landed ship as waiting
+     (council round 2).
+3. The three legacy accounts (bia, test, Prime) hold `players.balance_J =
+   1e13` from before accounts. The first start sets it to zero. Under
+   MARKET.md money is the energy in a player's banks, and that column is not
+   read. Nobody loses anything they could spend.
+4. The callsign PUBLIC is taken for the public reactors' owner. The first
+   start refuses to place them if an account holds it. Live has none.
+5. Admin key: none, as before.
+6. `ADF_GRID` is read at start and defaults to on. Player generators, banks
+   and fabricators at a site trade power by posted offers and redeem title
+   at par. The exhibit and public reactors stay off the grid. Set
+   `ADF_GRID=off` and restart to settle and close open power offers and links.
+   New offers and redemptions then return `grid_off`. Priced sockets still
+   work. Unset the switch and restart to resume grid trading.
+
+   On deploy day nobody has a plot, so nothing is on the grid until the
+   landing.
+7. Every battery lands at 30% (`LANDING.charge_fraction` 0.3 in
+   `server/landing.js`), machines included. A stock bank opens its owner's
+   account at 1.769 GJ instead of 5.897 GJ. This is read only when ships land,
+   never at the deploy.
+8. Known and accepted. A browser with the old page open keeps working until
+   reloaded. It shows ships 1 and 2 only and no economy line. (The intro
+   text is no longer Round 4's draft: the owner approved new wording on 30
+   Nov, and it is in this release.)
+9. Who reads the books after the deploy, and how often (step 8). The read
+   is public: `curl -s localhost:4310/api/sites/jezero/books`, and the same
+   for `korolev`. It says `pending` until the first sol boundary after the
+   start, up to 24.7 hours later. After that it should say `clean`.
+10. Who rehearses the close on 9 December and watches it (step 9). The
+    close is 10 Dec 01:21:13 UTC, which is 9 Dec 22:21 in Brasília.
+11. The tunnel, the owner's to decide. Until the tunnel is redone, every
+    agent link (`/mcp/<key>`) a player's agent calls is written into the
+    cloudflared journal and the ngrok inspector, so anyone who reads those
+    can act as that player until the key is revoked. Either the tunnel is
+    redone before the deploy, or the deploy goes ahead with that known.
+    Not decided.
+
+**What the first start does, in this order** (measured on the copy):
+
+1. Accounts (`server/account-store.js`):
+   - `ships` is rebuilt so a login can hold three ships. The five existing
+     rows are kept as they were, and each of the five accounts gets ships 2
+     and 3 (`created_via` `grant`, bay mode, empty).
+   - Tables `landings`, `landing_windows` and `landing_times` are created.
+2. The engine's tables `world_site_planning` and `world_deadline_failures`,
+   then the economy's 28 `econ_*` tables, all empty:
+   - the meter;
+   - titles and the ledger;
+   - gifts and charges, with the archive of the recharge log;
+   - the market, with the grid's offers, links and redemptions;
+   - the grid's round, clock, payments and stopped links;
+   - the books' audits and where each is up to (`econ_books`,
+     `econ_book_progress`, `econ_book_invoices`, `econ_book_meter`,
+     `econ_book_titles`);
+   - deliveries, with their archive, carry and cut;
+   - trades, holds, sockets, soil costs, and asset and bank moves.
+
+
+   The grid's settings are environment and code, not rows. No economy row
+   is migrated: the backup has no economy table at all (`check.mjs` prints
+   `economy tables 0`). Only the meter writes at once. The rehearsal's copy
+   was 43 minutes old, and the start wrote 590 meter rows covering that gap.
+   After 32 minutes there were 713 meter rows and 796 recharge rows.
+3. `players.balance_J` is set to zero for the three legacy accounts.
+4. Season 0 is seeded again:
+   - 23 new founder designs are added and 22 retired. Retired versions stay
+     readable by ID under `file@id`, so 72 designs in all.
+   - The player PUBLIC is added.
+   - The landing time is reserved: one `landing_times` row with the close.
+5. The world starts:
+   - 104 placements adopt their corrected designs, with their battery energy
+     unchanged. No machine changes design: the 80 FOUNDER machines keep their
+     IDs, state and plans.
+   - Programs: 26 changed (the quarry teams, carriers and others), 3 added
+     (Korolev excavator-3, excavator-4, hauler-1) and 1 removed (Korolev
+     grader-4). The four fill-stock graders stand parked as `cancelled`.
+   - The six public reactors are placed (`public-<site>-reactor-<n>`).
+   - The meter starts. Plans made under the old physics are closed on the old
+     model and replanned. The time since the last backup is recorded as a
+     pause.
+   - Stored design stats: the 49 old rows stay at v2, and the 23 new
+     founder designs are stored at v5. A reader of a design whose row is
+     older gets v5 stats, computed on the read, and the row is rewritten
+     at v5. In the rehearsal, `GET /api/designs/b202dfe7811c` (v2) answered
+     200 with `cost_J` and no `shipping_J` or `landed_cost_J`, and its row
+     became v5. The engine computes v5 itself meanwhile.
+6. Unchanged: every session, agent key, identity, ship's cargo, the
+   `manifest` table, every player's design row, the window
+   (`closes_at` 2026-12-10T01:21:13.042Z) and the 1,369 placement rows.
+   There is no terrain mismatch, so `ADF_TERRAIN_REBASE` stays unset.
+
+At `8f7f562` the first start answered after 1.62 s, a second start after
+0.88 s, and restarts after three `SIGKILL`s while the world ran after 0.57
+to 0.62 s. Earlier passes measured 0.63 to 1.49 s across nine first
+starts. On a host loaded by other work (load average about 30), one
+first start took 3.81 s, and its first public reads answered 429
+`read_budget`. Asked again a few seconds later, they answer. Integrity and foreign keys passed every time. Accounts, designs,
+ships, holds, placements and the landing tables were unchanged across
+restarts. Straight after the start, the books read answered `pending` at
+both sites with nothing listed.
+
+**Environment** (the `adfuturum` unit; described here, not printed):
+
+| Variable | Value |
+| --- | --- |
+| `ADF_WORLD` | `open` (was `founder`) |
+| `ADF_LANDING` | `on` (new) |
+| `ADF_GRID` | unset (the grid on). See decision 6. |
+| `ADF_TERRAIN_REBASE` | stays unset |
+| `ADF_DEV_PLACE` | must be unset. Set to `1`, it opens a route that makes plots and places things anywhere. `grep -c ADF_DEV_PLACE ~/.config/systemd/user/adfuturum.service` prints `0` (it counts lines, printing nothing of the unit). |
+| `NODE_ENV`, `PORT`, `DATA_DIR`, `PUBLIC_URL`, `ADF_TRUST_PROXY` | unchanged (`production`, `4310`, the live `data/`, `https://adfuturum.space`, `loopback`) |
+
+Do not run `systemctl --user cat` or `show` on the `adfuturum*` units, and do
+not print the tunnel unit: it holds a token. Edit only the `adfuturum` unit,
+with an editor, and leave the tunnel units running.
+
+**Before the go** (none of these touches live):
+
+- The audit still reports a planted fault (`tools/econ/audit-tamper.mjs`,
+  the independent reviewer's tool). Run it from an export of the tree being
+  deployed, with a scratch folder outside the tree:
+
+      node tools/econ/sim.mjs --sols 4 --seed 1 --switch sockets,delivery,fabricator,grid --data <scratch>/tamper-sim4 && node tools/econ/audit-tamper.mjs <scratch>/tamper-sim4 <scratch>
+
+  It needs the 4 sols and the grid switch: with fewer sols or no `grid`
+  there is no grid buy receipt to edit. On a quiet host the simulation
+  takes about 7 minutes and the check about 20 s, with about 5 GB of
+  scratch at its peak. Delete `<scratch>/tamper-sim4` afterwards.
+  - A pass prints `baseline` as `clean`, each planted case (`A-overpay`,
+    `A2-overpay-progress`, `B-installments`, `B2-installments-progress`,
+    `C-stored-totals`) as `reported` with the checks that caught it, and
+    `PASSED: the baseline is clean and every planted fault is reported`.
+    It exits 0.
+  - Exit 1 (a `MISSED` case or a baseline `NOT CLEAN`) stops the deploy.
+  - Exit 2 with `NOTHING TO EDIT` means the simulation made no grid buy
+    receipt or open buy order. Check the arguments.
+
+  At `f0c6869` on the rehearsal's database it passed in 20.9 s, with exit 0,
+  and again on a second database from the same command. (Before that
+  commit the tool audited without the world. It reported a spurious
+  `charge` fault in the unfinished last sol when the simulation stopped
+  with a machine mid-charge; the reviewer proved it an artifact.)
+- Round 4's conditions, on staging (never on live: the flow makes four
+  accounts):
+  - `node tools/onboard/flow.mjs <staging port> <a folder on disk> <staging's public origin>`
+    passes 110 of 110 checks and ends with `no errors`;
+  - `node tools/deploy-smoke.mjs <staging port> <a folder on disk>` ends
+    with `no errors`.
+
+**Steps.** `LIVE` is the live project folder, `TREE` the release tree,
+`B=/home/admin/adf-backups/<date>-pre-economy`.
+
+1. In the release tree: `DATA_DIR=<a test folder on disk> npm test` passes, and
+   `npm run build` writes `dist` (about 1.5 s). Run the suite on a quiet
+   host. One test depends on host load: `server/test/hardening.test.js`
+   ("drafts are private across HTTP, MCP, cached previews and packing")
+   once answered `read_budget` in a full run at load average 30, and passes
+   alone. If it fails in a full run on a busy host, re-run it alone
+   (`DATA_DIR=<the same folder> node --test server/test/hardening.test.js`)
+   and go on only if it passes. Any other failure stops the deploy.
+
+   Check that live is still `896216f` and that nobody changed it by hand:
+
+       mkdir -p "$B/expected" && git -C "$TREE" archive 896216f | tar -x -C "$B/expected"
+       for d in server shared content; do rsync -anc --delete --itemize-changes "$B/expected/$d/" "$LIVE/$d/"; done
+
+   It should print nothing. Anything it prints is a change made on live. It
+   must be taken into the tree, or the deploy stops here.
+2. Read the newest hourly backup and keep its output:
+   `node "$TREE/tools/deploy/check.mjs" "$(ls /home/admin/adf-backups/hourly/adf-*.db | sort | tail -1)"`.
+   On 30 Nov it printed `players 6 ... bia balance_J=10000000000000 ...`,
+   `ships 5 (#1: 5); limit 2`, `designs 49`, `things 1449: FOUNDER 80 machines,
+   FOUNDER 1369 placements; programs 40`, `economy tables 0`.
+
+   Stop here if `economy tables` is not 0. Live has never run the economy,
+   so it should have no `econ_*` table. This release makes those tables
+   from nothing, and it no longer carries the migrations that rewrote
+   tables from the economy's own development. If an `econ_*` table is
+   there (someone ran a development build on live), the first start would
+   fail on its old shape. Find out where it came from before going on.
+3. `systemctl --user stop adfuturum`. It took 0.04 s on the copy.
+4. Back up with the command the backup unit uses
+   (`/home/admin/adf-backups/hourly.sh`), writing to `$B`:
+
+       mkdir -p "$B"
+       /usr/local/bin/node -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true});d.exec('PRAGMA busy_timeout=5000');d.exec(\"VACUUM INTO '\"+process.argv[2]+\"'\");d.close();const c=new (require('node:sqlite').DatabaseSync)(process.argv[2],{readOnly:true});const r=c.prepare('PRAGMA integrity_check').get();if(r.integrity_check!=='ok')process.exit(2);console.log('ok',c.prepare('SELECT count(*) n FROM players').get().n,'players')" "$LIVE/data/adf.db" "$B/adf.db"
+       tar czf "$B/source-before.tgz" -C "$LIVE" --exclude=node_modules --exclude=data .
+       cp ~/.config/systemd/user/adfuturum.service "$B/adfuturum.service.before"
+
+   It prints `ok 6 players` (0.04 s on the copy). If it prints anything
+   else, start the old server again and stop.
+5. Copy the code, the content and the build. `content/` is copied with
+   `--delete`: every design file in `content/season0` is seeded. `dist` is
+   copied WITHOUT `--delete`, because open pages still ask for the old hashed
+   files. In the rehearsal 18 old assets stayed beside the 43 new ones.
+
+       for d in server shared docs client tools content; do rsync -a --delete "$TREE/$d/" "$LIVE/$d/"; done
+       rsync -a "$TREE/dist/" "$LIVE/dist/"
+
+   The rehearsal copied it in 0.39 s. `package.json` and `package-lock.json`
+   are unchanged since `896216f`, so `node_modules` stays as it is.
+6. Check `grep -c ADF_DEV_PLACE ~/.config/systemd/user/adfuturum.service`
+   prints `0`. In the `adfuturum` unit, change `ADF_WORLD` from `founder` to `open` and
+   add `ADF_LANDING=on`. Then
+   `systemctl --user daemon-reload && systemctl --user start adfuturum`.
+7. Checks, with the output the rehearsal gave:
+   - `journalctl --user -u adfuturum -n 50 --no-pager`: the line
+     `ad-futurum prod on http://127.0.0.1:4310  data=...`. No
+     `world terrain mismatch`, `season0:`, `landing:` or `startup:` lines;
+     "slow scheduler step" lines are normal.
+   - `curl -s localhost:4310/api/world`: `closes_at` `2026-12-10T01:21:13.042Z`,
+     `players` 5, ships `{"jezero":0,"korolev":0}`.
+   - `node "$TREE/tools/deploy/check.mjs" "$LIVE/data/adf.db"` (read-only, as the
+     backup unit reads it). Expected, beside step 2's numbers:
+     - integrity ok;
+     - `players 7`: the same six, PUBLIC added, no `balance_J`;
+     - `sessions` and `agent_keys` as in step 2;
+     - `ships 15 (#1: 5, #2: 5, #3: 5); limit 3; cargo rows 0`;
+     - `designs 72, founder seeds 46 current and 26 retired; design_stats v2: 49, v5: 23`
+       (v5 grows as designs are read);
+     - `things 1455: FOUNDER 80 machines, FOUNDER 1369 placements, PUBLIC 6 placements; programs 42`;
+     - `economy tables 28`;
+     - `landing_times [{"closes_at":"2026-12-10T01:21:13.042Z","at":"2026-12-10T01:21:13.042Z"}]; landings 0`.
+   - Public reads: `/api/sites/jezero/balances` gives `count` 0,
+     `/api/sites/jezero/energy` gives 200 with generation,
+     `/api/designs?published=1&limit=100` lists the founder's designs.
+   - The exhibit: `node "$TREE/tools/deploy/exhibit.mjs" "$LIVE/data/adf.db" 10`.
+     Expect 12 stopped by design (`at_grade` 6, `cancelled` 4,
+     `no_soil` 2), 26 standing by with no program, no machine under 6%, and
+     a few dozen changed in the ten minutes (27 to 33 in the rehearsals).
+   - The MCP link checks of "Release: onboarding and the MCP link", step 5.
+   - The smoke journey:
+     `node "$TREE/tools/deploy-smoke.mjs" 4310 <a folder on disk>` ends with
+     `no errors`.
+   - On a phone, signed in as the owner, check each of these:
+     - three ships;
+     - an empty manifest showing `plot` fits, 0 placed;
+     - no plot;
+     - a balance of 0 J;
+     - the economy line on Jezero;
+     - AGENT, COPY, and `ships_list` through the link.
+8. Two holds need a person after the deploy:
+   - **A `books_error` hold.** When the economy cannot write a settlement in
+     the same transaction as the world, the world stops the machines
+     involved instead of letting the books and the world disagree.
+     - Where to see it: they show `stopped` with reason `books_error`, and the
+       journal has a line `world books_error {site, things, time, error}`.
+       The books read below lists them under `books_errors`.
+     - It is retried only at a restart. Live has no admin key, so a restart
+       (`systemctl --user restart adfuturum`) is the only remedy. Check the
+       journal afterwards; a hold that comes back after a restart is a fault
+       to report, not something to repeat.
+   - **The books read**, once after the deploy and then once a day. Only
+     the server's own books read is a valid sol audit. A sol-range audit
+     run by hand without the journal reports spurious `grid_meter` and
+     `recharge_total` faults. The read:
+     `curl -s localhost:4310/api/sites/jezero/books` and the same for
+     `korolev`. Straight after the deploy each says `"last_audit":null,
+     "verdict":"pending"`, with `books_errors`, `deadlines_deferred` and
+     `grid_links_stopped` empty. From the first sol boundary after the start
+     (up to 24.7 hours later), `verdict` should be `clean` with
+     `violations: []`.
+     - `violations` means the audit found the books and the world
+       disagreeing. Keep the output and report it; nothing needs to be
+       stopped for it.
+     - `ledger_progress` shows the cursor while a new audit is running.
+     - Anything in `books_errors` is the hold above.
+     - A link in `grid_links_stopped` failed on its own and was stopped. The
+       others keep running.
+   - **A landing that misbehaves at the close.** Watch the journal at
+     01:21 UTC on 10 Dec for these lines:
+     - `landing: N landed, M waiting, E empty, K pieces kept`;
+     - any `refused by the world and left in transit`.
+
+     At the close the site may not answer for a while. The landing job lays
+     out every ship in one go, and the server waits for it. With a first
+     player's hold (a bank, four Fold arrays and a Pup) a ship takes about
+     half a second. Measured with `tools/landing/close-cost.mjs` on a copy
+     of the 16:00 UTC backup, at load average about 25 (the landing job's
+     code is the same at `8f7f562`):
+     - the five real accounts: 2.7 s;
+     - 20 ships: 10.0 s;
+     - 53 ships (all of Jezero's spots): 22.4 s;
+     - both sites full (119 ships, the home rehearsal): 43 s.
+
+     Holds with many machines take longer. Requests that arrive meanwhile
+     wait, and answer once the landing is done. It is left in one go on
+     purpose. If the server answered between ships, the world would run on
+     while the job plans. It holds the landing time for one minute, and a
+     plan longer than that (a full field on a busy host) would lose it and
+     start again from the top.
+
+     Switching `ADF_LANDING` off and restarting stops the landing safely. On
+     again, it lands a minute after that start.
+   - **A refused ship.** It stays in transit at its site with its hold, and
+     its reason is in the log and in the window's record (`refused` in the
+     `landing_windows` row). The others land.
+     - In this window it gets no second chance. The job lands a window once,
+       and once its record is written, neither a restart nor clearing the
+       cause lands that ship. A restart before the record is written (the
+       job fails and retries every minute) does land it, if the cause has
+       gone by then.
+     - The next chance is a later window. On 30 Nov the owner decided that
+       a window closes every two weeks: the second landing is 24 Dec 01:21
+       UTC, and how many ships land then depends on how many players have
+       signed up. It is not built and not in this release. This release
+       lands only the 10 December window. The same holds for a ship that
+       was empty at the close, or that waited because the spots ran out: it
+       stays in transit with its hold until a later window is built and
+       closes.
+     - What the operator does: tell the player their ship stayed in orbit
+       and why, in plain words, and that the next landing is planned for
+       24 December, once it is built. `landing_occupied` means a machine stood on
+       the spot the plan gave it (the plan cannot see machines). `landing_`
+       with another reason means the land rules refused the plot, and
+       `landing_thing_exists` means a piece's ID was already taken. Report
+       anything but `landing_occupied` as a fault. Landing it within this
+       window would take a code change, which is not in this release.
+9. On 9 December, rehearse the close once more on that day's backup, with
+   the real holds untouched. In the release tree:
+
+       node tools/deploy/rehearse.mjs trees        # only if the tree changed since the deploy
+       B="$(ls /home/admin/adf-backups/hourly/adf-*.db | sort | tail -1)"
+       node tools/deploy/rehearse.mjs window --backup "$B" --hold real
+       node tools/deploy/rehearse.mjs home --backup "$B" --hold real
+
+   Each runs on its own copy (`data/deploy/window-real/`,
+   `data/deploy/home-real/`) with only that copy's close moved. They write
+   `data/deploy/window-real-report.txt` and `data/deploy/home-real-report.txt`.
+   The second lands the real holds the same way, then tells every landed
+   machine that drives to charge from, then discharge into, each bank on
+   its own plot, from where it landed. Expect:
+   - every ship with cargo landed, or waiting with a reason;
+   - in the window's record, no `unreached` and no piece kept for
+     `no_way_out` (home-real prints both);
+   - every machine and bank pair `ok` for charge and discharge;
+   - `integrity ok, foreign keys 0`;
+   - the books read answering (the server's own read, as in step 8).
+
+   On 30 Nov every hold was empty, so the close landed nothing and recorded
+   15 empty ships. That was still so on the 20:00 UTC copy at `8f7f562`.
+   The home check was also tried on a copy of the 16:00 UTC backup with
+   test holds for three accounts:
+   - a first player's hold;
+   - two banks, two Pups and a truck;
+   - an excavator, a hauler, a fabricator and a bank.
+
+   It found nothing unreached, nothing kept for `no_way_out`, and all 9
+   machine and bank pairs charged and discharged.
+
+   If the report shows a refusal or an error, decide before
+   the close whether to turn `ADF_LANDING` off (decision 2). Then watch the
+   journal at the close: 10 Dec 01:21 UTC, 9 Dec 22:21 in Brasília.
+10. Roll back (below) if any of these happen:
+   - the server does not answer within a minute, or restarts in a loop;
+   - integrity is not ok;
+   - `check.mjs` shows fewer sessions, keys, ships or designs than step 2;
+   - the smoke journey reports page errors;
+   - the exhibit shows machines stopped beyond the 12 expected, or under 6%.
+
+   The decision is the person's. After about an hour, the next hourly backup
+   is the first of the new release.
+
+**Downtime.** On the copy, these steps took about 2 s of machine time:
+
+| Step | Time |
+| --- | --- |
+| Stop | 0.04 s |
+| Backup and its check | 0.04 to 0.07 s (2.91 s at `8f7f562`, the host busy with the other phases) |
+| Code copy | 0.34 to 0.39 s |
+| First start | 0.63 to 1.62 s (1.62 s at `8f7f562`; 3.81 s once on a busy host) |
+
+The game is down while a person works through steps 3 to 6, usually 3 to 5
+minutes.
+
+**Rollback.** The old code cannot read the new plans. Started on the new
+database, `896216f` answers, but it stops 7 excavators with
+`invalid stored program or plan`. It also puts the 104 placements and 45
+founder design rows back to the old designs, beside tables it does not know.
+Never leave it on the new database. Rollback means restoring the backup, the
+code and the build together:
+
+1. `systemctl --user stop adfuturum`.
+2. Database: move `$LIVE/data/adf.db`, `adf.db-wal` and `adf.db-shm` aside
+   (keep them), then `cp "$B/adf.db" "$LIVE/data/adf.db"`.
+3. Code: `mkdir -p "$B/before" && tar xzf "$B/source-before.tgz" -C "$B/before"`, then
+   `for d in server shared docs client tools content; do rsync -a --delete "$B/before/$d/" "$LIVE/$d/"; done`
+   and `rsync -a "$B/before/dist/" "$LIVE/dist/"` (no `--delete`: pages opened
+   since the deploy hold the new build).
+4. Unit: `cp "$B/adfuturum.service.before" ~/.config/systemd/user/adfuturum.service`,
+   `systemctl --user daemon-reload && systemctl --user start adfuturum`.
+5. Check:
+   - `check.mjs` on the live database prints step 2's numbers again;
+   - the log shows the listen line;
+   - `/api/world` answers.
+
+Rehearsed, the database took 0.02 to 0.07 s, the code 0.39 to 0.55 s, and the
+old server answered after 0.56 to 1.83 s (0.01 s, 0.32 s and 0.56 s at
+`8f7f562`). Players, sessions, keys, ships, cargo, designs and
+design owners were equal to the backup.
+
+What is lost is everything written after the backup, now only in the
+set-aside database:
+- new accounts, sessions and keys;
+- design and cargo changes;
+- the economy's meter, ledger and trades;
+- any landing;
+- grid trades, their links and redemptions;
+- the books' audits.
+
+To keep some of it, copy those rows by hand from the set-aside database, with
+both servers stopped, as described under "Release: Season 0 bases and
+founder mode".
+
+**What the rehearsal showed besides.**
+
+- A real player, signed in, the moment the server is up:
+  - three ships, all at Jezero;
+  - `plot: {fits: true, placed: 0}` in the manifest, and after one Fold
+    array, room for 79 more;
+  - no plot, no machines, a balance of 0 J at both sites;
+  - empty market books;
+  - pay and buy offers refused `no_plot`.
+- Their agent on the Round 4 link lists 46 tools, `site_books` and `redeem`
+  among them. `ships_list`, `manifest_get`, `balance_get({owner: "me"})`,
+  `market_list`, `machines_list`, `land_get`, `site_balances` and
+  `world_status` all answer. A dead link gets 401 `auth_required`. The plain
+  `/mcp` lists the 30 public tools.
+- The close, on a second copy with only that copy's close moved and one honest
+  hold (a bank, four Fold arrays, a Pup):
+  - the ship landed at the close on Jezero's first spot;
+  - the bank opened at 1.7691 GJ, which became the player's balance. That is
+    30% of 5.8968 GJ, plus 0.1 MJ its arrays made in the first seconds;
+  - the Pup landed at 4,586 of 15,288 Wh, 30.0%;
+  - loading after the close is refused `window_closed`;
+  - the Pup drove off the plot and back;
+  - the books read answered `pending`, with nothing listed;
+  - a restart changed nothing.
+- The close with the real holds (`--hold real`, the 9 December check):
+  every hold was empty, so 15 ships were recorded empty and nothing landed.
+  Integrity was ok. `home --hold real` landed nothing to try either. The
+  window's record had no `unreached` and nothing kept for `no_way_out`.
+- A landing interrupted on the real server (`tools/landing/rehearse-world.mjs`):
+  - The server was `SIGKILL`ed at the moment it wrote the landing record,
+    with six test holds. That write is now inside the world's own
+    transaction, so the kill left nothing behind: no plot, thing, record or
+    window.
+  - The next start landed all six ships, with nothing kept aboard. A
+    further restart changed nothing.
+  - Every landed machine drove off its plot and back, a payment and a gift
+    went through, and the economy audit found 0 violations.
+  - The six recovery cases (a failure and a kill after the world landed,
+    before the record) are `server/test/landing-interrupted.test.js`. The 32
+    switch orders are `server/test/landing-switch.test.js`. Both are in the
+    suite's count above.
+- Three players trading over the grid, on a third copy:
+  - The holds were one bank and 60 Fold arrays (iohollow), one bank and
+    a fabricator (CenatoPork), and one bank (bia).
+  - The grid switch across the close: the server ran with `ADF_GRID=off`
+    when the window closed. Both ships landed, each bank at 30% (1.769 GJ).
+    A sell offer and a redemption were refused `grid_off`. Restarted with
+    the switch unset, everything below was accepted.
+  - Through the real routes:
+    - iohollow posted a sell offer of surplus (3 GJ at 400 mJ per joule),
+      and CenatoPork linked its bank for 2 GJ;
+    - CenatoPork posted a buy offer into its bank (1 GJ at 500), and
+      iohollow linked its bank to it;
+    - CenatoPork posted a second buy offer (400 MJ at 600), and both
+      iohollow's and bia's banks linked to it for 200 MJ each: two sellers
+      on one order.
+
+    CenatoPork had no title and paid nothing first: a bank purchase at or
+    below 900 mJ per joule needs no money.
+  - Over a simulated day and night (26 h on the server's own world and
+    market wiring, `tools/deploy/grid-run.mjs`):
+    - in the first hour the bank-to-bank link delivered its 1 GJ (555.6 MJ
+      of title), and both sellers' links on the shared order settled in the
+      same hourly batch. That order's receipt paid 266.7 MJ: 133.3 MJ to
+      each seller for 222.2 MJ sent each, 400 MJ arrived;
+    - the run was killed with `SIGKILL` four hours in, and the audit was
+      clean;
+    - in the night, iohollow redeemed all it was owed (688.9 MJ) from
+      CenatoPork's bank into its own (`redeem`, as `POST /api/redeem`
+      does). Asking again returned the same redemption, not a second one;
+    - the run was killed an hour into that flow. The redemption had settled
+      all 688.9 MJ at par, receipt `par: true`, and the audit was clean;
+    - surplus flowed only once the seller's bank was full, in sunlight
+      (800 MJ paid for 2 GJ). The sell offer kept its last 1 GJ open.
+    - Payments are grouped into hourly invoices: the whole day wrote 6
+      ledger rows, one per order and hour that moved power.
+  - At the end, the balances were:
+    - iohollow 6.697 GJ (title +0.800 GJ);
+    - bia 1.680 GJ (title +0.133 GJ);
+    - CenatoPork 3.347 GJ (title −0.933 GJ).
+
+    Titles summed to 0 mJ.
+    - Meter: 4,244 MJ sent, 3,820 MJ arrived, 424 MJ lost (a tenth), 2,000
+      MJ of it sold surplus.
+    - The audit was clean before the day, after each kill and at the end.
+      The books read: last audit at the sol boundary, verdict `clean`, no
+      violations. No `books_errors`, deferred deadlines or stopped links.
+  - `ADF_GRID=off` with that sell offer open: on the restart the offer was
+    closed and a new buy offer was refused `grid_off`. The books stayed
+    clean. On again, a new buy offer was accepted and could be cancelled.
+    Balances did not change across either switch.
+- From where it lands, a rover reaches its own bank, on every spot and
+  facing (`node tools/deploy/rehearse.mjs home`, which runs
+  `tools/landing/home-charge.mjs`). A
+  first player's hold (a bank, four Fold arrays and a Pup) landed on each of
+  Jezero's 53 spots and Korolev's 66 at once, on the real ground. Each Pup
+  was told to `charge` from its own bank, then to `discharge` into it.
+  - Before the fix (at `ff48bfa`, on the 15:00 UTC backup), 3 of 119
+    failed, all east-facing: Jezero spot 2 (iohollow's plot, as council
+    round 2 found) and Korolev spots 9 and 33, stopped `no_path` without
+    moving.
+  - At `8f7f562`, all 119 charged and discharged. By site and facing, Jezero
+    has 21 east, 16 north, 8 south and 8 west plots; Korolev has 22 east,
+    7 north, 6 south and 31 west.
+  - The cause: the Pup landed on the far side of the Starship from the
+    bank. The engine's charge drive aims first at a point on the straight
+    line to the bank, and on those plots that point lay inside the
+    Starship's keep-out (10.8 m from its centre, inside 14.0 m). When no
+    straight leg to the other points round the bank passed the ground
+    there, the route search went only to that first point, and failed.
+  - The layout now lands each machine where its straight line to every bank
+    and hopper of its hold passes no keep-out (beside the bank, past it).
+    Before a machine is placed, the planner runs the engine's own approach
+    from the landing position to each of them: the straight legs, then the
+    local route search. If an edge fails, it tries the next edge. On 1 of
+    the 53 Jezero spots (spot 6) this changed the plot's facing from north
+    to west.
+  - Plans of ships already landed are not changed: a landing is laid out
+    once.
+- A close with one bad ship among good ones, on a fourth copy:
+  - Prime's Pup was parked on the first spot. On that copy only, the server
+    ran with `ADF_DEV_PLACE=1` to park it.
+  - bia's ship, planned for that spot, was refused `landing_occupied`. It
+    stayed in transit with its hold.
+  - CenatoPork's and iohollow's ships landed on spots 1 and 2.
+  - The exhibit kept working, and a restart changed nothing.
+- The exhibit:
+  - At `8f7f562`, 30 minutes on the real clock: 28 to 33 of the 80 machines
+    changed in every ten minutes. Carriers, haulers, excavators, pavers and
+    scouts at both sites worked, the same 12 stood stopped by design, and none
+    fell under 6%. Both formerly boxed Jezero excavators worked between
+    their cut and the road's end. Earlier passes gave 24 to 33.
+  - Two sols of `tools/econ/soak.mjs` on the migrated copy passed (1.73
+    sols of world time at `8f7f562`), with a random kill, a kill inside a
+    meter write and a clean stop.
+    - Every audit was clean and exact to the millijoule: 22 in all, each
+      checked against the child's own start and against the first boot.
+    - No machine slept, stopped for want of charge or ran empty.
+    - Both formerly boxed Jezero excavators worked to the end, between their
+      cut and the road's end.
+    - The worst turn was 78.3 ms.
+  - `tools/machines/check.mjs` (a fresh Season 0 world over one sol)
+    reports the 4 expected findings, all at Korolev: excavator-3 and
+    excavator-4, and graders 1 and 2. All four stand idle; grader-1 is
+    reported as `stopped, no_charge` at hour 11.3. Jezero excavator-2's
+    longest idle is 30 minutes.
+  - Jezero paver-2, which spent about 5% of the earlier soaks stopped
+    `no_path` on its way back to its charger, did not stop at all in this
+    one. Its stored events mention `no_path` nowhere.
+- The client: the new page, and an old page held open since before the deploy,
+  both walk the smoke journey against the new server with no console or page
+  errors and no failed request.
+
+**Not rehearsed.**
+
+- systemd itself and the real unit;
+- the Cloudflare tunnel and Tailscale paths;
+- visitors connected during the stop;
+- the hourly backup firing during the stop. It would copy the stopped
+  database, which is harmless.
+- real phones;
+- Korolev with a landed player;
+- OAuth providers, which are off;
+- live's own files, which step 1 checks against `896216f`.
