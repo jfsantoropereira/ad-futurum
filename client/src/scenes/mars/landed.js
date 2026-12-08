@@ -38,7 +38,7 @@ import { stateAt } from '@shared/sim/index.js';
 import { isAdf1 } from '@shared/v3/contract.js';
 import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
 import { kitFor, soupGeometry } from './baseKits.js';
-import { shipKits } from './baseShip.js';
+import { shipKits, createShipCraneRig } from './baseShip.js';
 import { reactorQueries } from './reactorReads.js';
 
 const D2R = Math.PI / 180;
@@ -47,11 +47,21 @@ const noRaycast = () => {};
 const QUALITY = { full: 1, phone: 0.75 };
 const NEAR_M = 420, NEAR_MOST = 24, FAR_M = 3200, FAR_MOST = 200;
 const ARTICULATED_M = 800, ARTICULATED_MOST = 32;
+const MAX_OPEN_LANDED_SHIPS = 2;
+const OPEN_SHIP_ENTER_M = 280, OPEN_SHIP_EXIT_M = 300, OPEN_SHIP_CYCLE_S = 36;
 const LOAD_M = 2200, READ_GAP_MS = 1500, BURST_GAP_MS = 150, REREAD_MS = 300000, CHECK_S = 0.25;
 const MAX_LEAN = { machine: Math.tan(22 * D2R), building: Math.tan(5 * D2R) };
 const SLICE_INITIAL_MS = 24, SLICE_IDLE_MS = 4;
 const DESIGN_BATCH_SIZE = 48, DESIGN_COALESCE_MS = 16;
 const SOLAR_CLEARANCE_M = 0.28, FLAT_CLEARANCE_M = 0.10;
+
+const isStarshipName = (name) => name === 'Starship' || name === 'Starship V3';
+function hashId(id) {
+  const s = String(id || '');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
 
 const _seatTilt = new THREE.Quaternion();
 const _seatLean = new THREE.Vector3();
@@ -223,6 +233,75 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     for (const t of things.values()) if (t.adf1) dressArticulated(t.adf1);
   }
 
+  let shipAnimTime = 0, lastOpenShipShadowMs = 0, landedCranePhase = null;
+
+  function openShipScore(t) {
+    const st = t.row?.state;
+    const hasCargo = Boolean(
+      st?.unloading
+      || st?.cargo
+      || (Number.isFinite(st?.pallets) && st.pallets > 0)
+      || (Array.isArray(st?.manifest) && st.manifest.length > 0),
+    );
+    const landedAt = Date.parse(st?.landed_at || t.row?.created_at || '') || 0;
+    const recentBoost = landedAt && (Date.now() - landedAt) < 3600_000 ? -60 : 0;
+    const cargoBoost = hasCargo ? -120 : 0;
+    const keepBoost = t.openShip ? -25 : 0;
+    return t.dist + cargoBoost + recentBoost + keepBoost;
+  }
+
+  function applyOpenShipPhase(t) {
+    const os = t?.openShip;
+    if (!os) return;
+    const u = landedCranePhase !== null
+      ? landedCranePhase
+      : ((shipAnimTime / OPEN_SHIP_CYCLE_S + os.phaseOffset) % 1 + 1) % 1;
+    os.rig.setPhase(u, {
+      keepDoorsOpen: landedCranePhase === null,
+      dropY: os.apronDropY,
+      forceDropY: landedCranePhase !== null,
+    });
+  }
+
+  function ensureOpenShip(t, d) {
+    if (t.openShip) return t.openShip;
+    if (!d?.shipKits?.openBase || disposed || !base?.adopt) return null;
+    if (!d.openGeo) d.openGeo = soupGeometry(d.shipKits.openBase.lit);
+    const root = new THREE.Group();
+    root.name = `landed-starship-open-${t.id}`;
+    const hullMesh = new THREE.Mesh(d.openGeo);
+    hullMesh.name = 'landed-starship-open-hull';
+    hullMesh.raycast = noRaycast;
+    const h = hashId(t.id);
+    const rig = createShipCraneRig({ seed: (h % 97) + 11, keepDoorsOpen: true });
+    root.add(hullMesh, rig.group);
+    let apronDropY = 0;
+    if (Number.isFinite(t.x) && Number.isFinite(t.z)) {
+      root.position.set(t.x, t.y, t.z);
+      root.quaternion.copy(t.turn);
+      const reach = d.shipKits.bay?.reach ?? 9.3;
+      const dropX = t.x + Math.cos(t.yaw || 0) * reach;
+      const dropZ = t.z - Math.sin(t.yaw || 0) * reach;
+      const dh = read(dropX, dropZ) - t.y;
+      if (Number.isFinite(dh)) apronDropY = Math.max(-2.5, Math.min(2.5, dh));
+    }
+    const release = base.adopt(root, 'object', true);
+    const os = { root, hullMesh, rig, release, apronDropY, phaseOffset: ((h % 1000) / 1000) };
+    t.openShip = os;
+    applyOpenShipPhase(t);
+    (currentRig ?? light?.())?.invalidate(true);
+    return os;
+  }
+
+  function detachOpenShip(t) {
+    const os = t?.openShip;
+    if (!os) return;
+    t.openShip = null;
+    os.release();
+    os.rig.dispose();
+    (currentRig ?? light?.())?.invalidate(true);
+  }
+
   function checkSettled() {
     if (!initialSettled && landedState !== 'loading' && pendingFetch.size === 0 && inFlightBatches === 0 && buildQueue.length === 0 && !building) {
       initialSettled = true;
@@ -244,13 +323,14 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     let t = things.get(row.id);
     const isNew = !t;
     if (!t) {
-      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, turn: new THREE.Quaternion(), matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity, adf1: null };
+      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, turn: new THREE.Quaternion(), matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity, adf1: null, openShip: null };
       things.set(row.id, t);
       version++;
     }
     const designChanged = t.design_id !== row.design_id;
     if (designChanged) {
       detachArticulated(t);
+      detachOpenShip(t);
       designOf(t.design_id)?.members.delete(t);
       t.design_id = row.design_id;
       t.as = null;
@@ -271,6 +351,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     const t = things.get(id);
     if (!t) return;
     detachArticulated(t);
+    detachOpenShip(t);
     designs.get(t.design_id)?.members.delete(t);
     things.delete(id);
     version++;
@@ -280,10 +361,10 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
 
   // ---- designs and their kits (batched + prioritized: Starships first, then nearest to camera)
   function designPriority(d, design) {
-    if (design?.name === 'Starship') return -1e9;
+    if (isStarshipName(design?.name)) return -1e9;
     let best = Infinity;
     for (const t of d.members) {
-      if (t.name === 'Starship' || t.row?.name === 'Starship') return -1e9;
+      if (isStarshipName(t.name) || isStarshipName(t.row?.name)) return -1e9;
       const p = Number.isFinite(t.x) ? [t.x, t.z] : (t.now?.pos ?? t.row?.state?.pos);
       if (p && Number.isFinite(camHint.x)) {
         const dist = Math.hypot(p[0] - camHint.x, p[1] - camHint.z);
@@ -322,9 +403,9 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
           const minPartY = (design?.parts ?? []).reduce((m, p) => Math.min(m, p.pos?.[1] ?? Infinity), Infinity);
           const minSolarY = solarParts.reduce((m, p) => Math.min(m, p.pos?.[1] ?? Infinity), Infinity);
           d.hasSolar = !d.machine && (solarParts.length >= 4 || solarArea >= 20) && (minSolarY - minPartY <= 2.5);
-          if (design?.name === 'Starship') {
+          if (isStarshipName(design?.name)) {
             const ship = await shipKits(design, pause);
-            if (ship) { d.kit = ship.closed.lit; d.far = ship.far.lit; d.box = ship.closed.box; d.ship = true; }
+            if (ship) { d.kit = ship.closed.lit; d.far = ship.far.lit; d.box = ship.closed.box; d.ship = true; d.shipKits = ship; }
           }
           if (!d.kit && !disposed) {
             const solarStanchions = !d.machine && d.hasSolar;
@@ -457,7 +538,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     if (!id) return null;
     let d = designs.get(id);
     if (d) return d;
-    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false, isAdf1: false, design: null };
+    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false, shipKits: null, openGeo: null, isAdf1: false, design: null };
     designs.set(id, d);
     pendingFetch.add(id);
     scheduleDesignBatch();
@@ -732,13 +813,24 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     const now = serverNow();
     const nowMs = performance.now();
     const vp = v3()?.v3Poses ?? null;
+    shipAnimTime += Math.min(Math.max(0, dt || 0), 0.1);
     // Machines move by their plans (or live V3 MuJoCo poses): those drawn are put where they are every frame.
-    let moved = false, farMoved = false;
+    let moved = false, farMoved = false, openShipMoved = false;
     frame++;
     for (const d of designs.values()) {
       if (d.state !== 'ready') continue;
       let wroteNear = false, wroteFar = false;
       for (const t of d.members) {
+        if (t.openShip) {
+          if (t.id === hiddenId) {
+            if (t.openShip.root.visible) t.openShip.root.visible = false;
+          } else {
+            if (!t.openShip.root.visible) t.openShip.root.visible = true;
+            applyOpenShipPhase(t);
+            if (landedCranePhase === null && t.dist < 250) openShipMoved = true;
+          }
+          continue;
+        }
         if (t.adf1) {
           if (syncArticulated(t, d, now, nowMs, vp)) moved = true;
           continue;
@@ -756,12 +848,17 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     // Shadows follow what moves, as machines.js has them: a few times a second for machines seen close, now and then for the rest.
     if (moved && frame - shadowAt >= 4) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(); }
     else if (farMoved && frame - shadowAt >= 90) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(true); }
+    if (openShipMoved && nowMs - lastOpenShipShadowMs >= 250) {
+      lastOpenShipShadowMs = nowMs;
+      (currentRig ?? light?.())?.invalidate(true);
+    }
     // Which are near/articulated and which far: when the camera has moved, and a few times a second.
     checkIn -= dt;
     if (checkIn > 0 && lastCam.distanceToSquared(cam) < 25) return;
     checkIn = CHECK_S;
     lastCam.copy(cam);
     let changed = false;
+    const shipDesigns = [];
     for (const d of designs.values()) {
       if (d.state !== 'ready' || !d.members.size) continue;
       meshes(d);
@@ -769,6 +866,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       for (const t of d.members) {
         if (t.id === hiddenId) {
           if (t.adf1) t.adf1.obj.group.visible = false;
+          if (t.openShip) t.openShip.root.visible = false;
           if (t.as !== null) { t.as = null; changed = true; }
           continue;
         }
@@ -816,6 +914,10 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         }
         continue;
       }
+      if (d.ship && d.shipKits?.openBase) {
+        shipDesigns.push({ d, list });
+        continue;
+      }
       list.sort((a, b) => a.dist - b.dist);
       let n = 0, f = 0;
       for (const t of list) {
@@ -838,6 +940,57 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         d.farMesh.count = f;
         d.farMesh.visible = f > 0;
         d.farMesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+    if (shipDesigns.length) {
+      const candidates = [];
+      for (const { d, list } of shipDesigns) {
+        for (const t of list) {
+          const lim = t.openShip ? OPEN_SHIP_EXIT_M : OPEN_SHIP_ENTER_M;
+          if (t.dist < lim) candidates.push({ t, d, score: openShipScore(t) });
+        }
+      }
+      candidates.sort((a, b) => a.score - b.score);
+      const openSet = new Set();
+      for (let i = 0; i < Math.min(MAX_OPEN_LANDED_SHIPS, candidates.length); i++) {
+        openSet.add(candidates[i].t);
+      }
+      for (const { d, list } of shipDesigns) {
+        list.sort((a, b) => a.dist - b.dist);
+        let n = 0, f = 0;
+        for (const t of list) {
+          if (openSet.has(t)) {
+            const os = ensureOpenShip(t, d);
+            if (os) {
+              if ((t.as === null)) changed = true;
+              t.as = 'open';
+              if (Number.isFinite(t.x) && Number.isFinite(t.z)) {
+                os.root.position.set(t.x, t.y, t.z);
+                os.root.quaternion.copy(t.turn);
+              }
+              os.root.visible = true;
+              applyOpenShipPhase(t);
+              continue;
+            }
+          }
+          if (t.openShip) detachOpenShip(t);
+          const as = d.near && t.dist < NEAR_M * Q && n < NEAR_MOST ? 'near' : d.farMesh && t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null;
+          if ((as === null) !== (t.as === null)) changed = true;
+          t.as = as;
+          if (as === 'near') { t.slot = n; d.near.setMatrixAt(n++, t.matrix); }
+          else if (as === 'far') { t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix); }
+        }
+        if (d.near) {
+          if (d.near.count !== n) (currentRig ?? light?.())?.invalidate(true);
+          d.near.count = n;
+          d.near.visible = n > 0;
+          d.near.instanceMatrix.needsUpdate = true;
+        }
+        if (d.farMesh) {
+          d.farMesh.count = f;
+          d.farMesh.visible = f > 0;
+          d.farMesh.instanceMatrix.needsUpdate = true;
+        }
       }
     }
     if (changed) version++;
@@ -901,10 +1054,40 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       const prev = hiddenId ? things.get(hiddenId) : null;
       hiddenId = next;
       if (prev?.adf1) prev.adf1.obj.group.visible = true;
+      if (prev?.openShip) prev.openShip.root.visible = true;
       const cur = hiddenId ? things.get(hiddenId) : null;
       if (cur?.adf1) cur.adf1.obj.group.visible = false;
+      if (cur?.openShip) cur.openShip.root.visible = false;
       lastCam.x = Infinity;
       checkIn = 0;
+    },
+    /** Freeze all open landed Starship cranes at a deterministic phase in [0, 1], or pass null to resume live cycling. */
+    setCranePhase(phaseOrNull) {
+      if (disposed) return;
+      landedCranePhase = phaseOrNull === null || phaseOrNull === undefined
+        ? null
+        : ((Number(phaseOrNull) % 1) + 1) % 1;
+      for (const t of things.values()) {
+        if (t.openShip) applyOpenShipPhase(t);
+      }
+      (currentRig ?? light?.())?.invalidate(true);
+    },
+    /** Active open-bay landed Starships with live animated cranes (at most MAX_OPEN_LANDED_SHIPS). */
+    openShips() {
+      const out = [];
+      for (const t of things.values()) {
+        if (!t.openShip) continue;
+        out.push({
+          id: t.id,
+          name: t.name,
+          pos: [t.x, t.y, t.z],
+          rot: t.yaw,
+          dist: t.dist,
+          phase: t.openShip.rig.state.phase,
+          rig: t.openShip.rig,
+        });
+      }
+      return out;
     },
     /** The site's plots (land parcels of kind plot), from the economy's read of the land. */
     setPlots(next) {
@@ -923,10 +1106,13 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     get version() { return version; },
     /** For checks: how much is drawn. */
     stats() {
-      let near = 0, far = 0, articulated = 0, calls = 0;
+      let near = 0, far = 0, articulated = 0, openShips = 0, calls = 0;
       for (const d of designs.values()) { if (d.near?.visible) { calls++; near += d.near.count; } if (d.farMesh?.visible) { calls++; far += d.farMesh.count; } }
-      for (const t of things.values()) { if (t.adf1?.obj?.group?.visible) articulated++; }
-      return { things: things.size, designs: designs.size, near, far, articulated, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
+      for (const t of things.values()) {
+        if (t.adf1?.obj?.group?.visible) articulated++;
+        if (t.openShip?.root?.visible) openShips++;
+      }
+      return { things: things.size, designs: designs.size, near, far, articulated, openShips, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
     },
     dispose() {
       if (disposed) return;
@@ -934,9 +1120,15 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       if (batchTimer !== null) { clearTimeout(batchTimer); batchTimer = null; }
       pendingFetch.clear();
       buildQueue.length = 0;
-      for (const t of things.values()) detachArticulated(t);
+      for (const t of things.values()) {
+        detachArticulated(t);
+        detachOpenShip(t);
+      }
       articulatedGroup.removeFromParent();
-      for (const d of designs.values()) for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
+      for (const d of designs.values()) {
+        for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
+        if (d.openGeo) { d.openGeo.dispose(); d.openGeo = null; }
+      }
       designs.clear(); things.clear();
     },
   };

@@ -24,10 +24,10 @@ test('guide() answers a start page of at most 2 KB: the game, the goal as the ow
     assert.ok(bytes(start) <= 2048, mode + ': ' + bytes(start) + ' bytes');
     assert.match(start, /You set the goal and your agents pursue it/);
     assert.match(start, /no win condition/);
-    assert.match(start, /launch window closes.*world_status/s);
-    assert.match(start, /lands by itself/);
-    assert.match(start, /empty hold does not fly/);
-    for (const call of ['world_status', 'catalog', 'design_validate', 'design_save', 'manifest_add', 'site_choose']) assert.ok(start.includes(call), mode + ' start names ' + call);
+    assert.match(start, /ships_launch/);
+    assert.match(start, /land on Mars in 5 minutes/);
+    assert.match(start, /salvo cooldown/);
+    for (const call of ['world_status', 'catalog', 'design_validate', 'design_save', 'manifest_add', 'site_choose', 'ships_launch']) assert.ok(start.includes(call), mode + ' start names ' + call);
     for (const { id } of guide.topics) if (id !== 'start') assert.ok(start.includes(`- ${id}: `), mode + ' start lists ' + id);
   }
   // Mars time and night (A5) where there is a Mars to play on.
@@ -76,7 +76,7 @@ test('the handshake is short: what the game is, the timeline, start with guide',
     assert.match(said, /goal you and they set/);
     assert.match(said, /Start with guide/);
   }
-  assert.match(instructionsFor('open'), /launch window closes.*land by themselves.*real time/);
+  assert.match(instructionsFor('open'), /ships_launch.*5 minutes.*real time/);
 });
 
 test('the design topic carries the format, its rules and the sample rover inline', () => {
@@ -92,8 +92,8 @@ test('the design topic carries the format, its rules and the sample rover inline
 
 test('what the playtest found missing is said where an agent looks for it', () => {
   const read = (topic) => guides.open.read(topic);
-  // A4: the window and what happens at its close.
-  assert.match(read('cargo'), /window\.closes_at.*When it closes:\n- Manifest changes answer window_closed\.\n- Every ship with cargo lands by itself/s);
+  // A4: on-demand salvo launch and landing.
+  assert.match(read('cargo'), /ships_launch.*When you call ships_launch:\n- Every loaded ship in your active salvo launches immediately/s);
   assert.match(read('cargo'), /30% charge/);
   // B1 told: a big reactor never fits a plot.
   assert.match(read('cargo'), /3,481 W is the most that ships \(keep-out 59\.00 m\), 3,500 W never does/);
@@ -258,8 +258,8 @@ test('round 4: what the second replay looked for', () => {
   assert.match(read('market'), /each read with market_list\(\{site, book\}\): offers, rentals, loans, orders, sockets, trades, deliveries, holdings, reactors/);
   assert.match(read('machines'), /`blocked_by` \(`clear` for a free one\)/);
   assert.match(read('machines'), /`in_reach`/);
-  // The wait before landing.
-  assert.match(read('start'), /then use the wait \(guide topic cargo\)/);
-  assert.match(read('cargo'), /Nothing on Mars takes orders before your ships land: use the wait/);
-  assert.doesNotMatch(guides.founder.read('cargo'), /use the wait/);
+  // On-demand salvo launch and cooldown.
+  assert.match(read('start'), /call ships_launch \(guide topic cargo\)/);
+  assert.match(read('cargo'), /call ships_launch when ready/);
+  assert.match(read('cargo'), /launch_config\.cooldown_days/);
 });

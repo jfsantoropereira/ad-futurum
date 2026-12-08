@@ -8,6 +8,7 @@ import { createHud } from './ui/hud.js';
 import { createAccountForm } from './ui/account.js';
 import { createSession } from './session.js';
 import { createCrossing, crossingFor, renderScene } from './scenes/space/crossing.js';
+import { createFlightFollow } from './flightFollow.js';
 
 const loaders = {
   space: () => import('./scenes/space/index.js'),
@@ -37,17 +38,27 @@ const viewerId = (() => {
   try { let v = sessionStorage.getItem('adf.viewer'); if (!v) { v = crypto.randomUUID().replace(/-/g, ''); sessionStorage.setItem('adf.viewer', v); } return v; }
   catch { return Math.random().toString(36).slice(2).padEnd(12, '0'); }
 })();
-let world = null;
-async function beat() {
-  if (document.hidden) return;
+let world = null, clockSkewMs = 0;
+function syncServerClock(payload, response = null) {
+  const fromBody = Date.parse(payload?.now);
+  const fromHeader = response ? Date.parse(response.headers?.get?.('date')) : NaN;
+  const serverMs = Number.isFinite(fromBody) ? fromBody : fromHeader;
+  if (Number.isFinite(serverMs)) clockSkewMs = serverMs - Date.now();
+}
+async function beat(force = false) {
+  if (!force && document.hidden) return world;
   void session.refresh();
   try {
     const r = await fetch('/api/presence', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: viewerId }) });
-    if (r.ok) world = await r.json();
+    if (r.ok) {
+      world = await r.json();
+      syncServerClock(world, r);
+    }
   } catch { /* offline: keep the last known world */ }
+  return world;
 }
-beat(); setInterval(beat, 30000);
-document.addEventListener('visibilitychange', beat);
+beat(); setInterval(() => beat(), 30000);
+document.addEventListener('visibilitychange', () => beat());
 
 // The page itself stays put under the fingers: it is never zoomed, pulled or
 // bounced, whatever the browser. iOS Safari and in-app browsers ignore
@@ -104,6 +115,29 @@ let transitionInput = null;
 let restoreStallHud = null;
 const state = { ready: false, route: null, renderer, session, get scene() { return active; } };
 window.__adf = state;
+// Follow a flight across scenes (?follow=1): see flightFollow.js.
+let popNav = false;
+const director = createFlightFollow({
+  nav, prewarm, parse: parseRoute,
+  replace(hash) {
+    replaceRoute(hash);
+    if (activeRecord && parseRoute(hash).name === activeName) activeRoute = state.route;
+  },
+  route: () => state.route,
+  busy: () => !!crossing || !!incoming || !!restoreStallHud || !state.ready,
+  world: () => world,
+  serverNow: () => Date.now() + clockSkewMs,
+  refreshWorld: () => beat(true),
+});
+state.follow = director;
+/** End a follow without moving the view: the address loses follow=1. */
+function stopFollow() {
+  const hash = director.stop(state.route);
+  if (hash) {
+    replaceRoute(hash);
+    if (activeRecord && parseRoute(hash).name === activeName) activeRoute = state.route;
+  }
+}
 
 function parseRoute(hash) {
   const raw = (hash || '').replace(/^#\/?/, '');
@@ -112,12 +146,12 @@ function parseRoute(hash) {
   return { name: seg[0] || '', args: seg.slice(1), query: Object.fromEntries(new URLSearchParams(qs)), hash: '#/' + raw };
 }
 function replaceRoute(hash) {
-  history.replaceState(history.state, '', hash);
+  history.replaceState({ ...(history.state && typeof history.state === 'object' ? history.state : {}), adfVisited: true }, '', hash);
   state.route = parseRoute(location.hash);
 }
 
 function nav(hash) {
-  if (location.hash !== hash) history.pushState({ adfPrevious: location.hash }, '', hash);
+  if (location.hash !== hash) history.pushState({ adfPrevious: location.hash, adfVisited: true }, '', hash);
   void go();
 }
 
@@ -161,11 +195,13 @@ function sceneRecord(name) {
   const record = { name, ui, progress: 0, idle: Date.now(), order: ++useOrder };
   scenes.set(name, record);
   const ctx = {
-    renderer, canvas, ui, hud, session, nav, prewarm, disposeGraph, login: () => showLogin(true), play: () => showLogin(true, { play: true }), world: () => world,
+    renderer, canvas, ui, hud, session, nav, prewarm, disposeGraph, login: () => showLogin(true), play: () => showLogin(true, { play: true }), world: () => world, serverNow: () => Date.now() + clockSkewMs, refreshWorld: () => beat(true),
+    following: () => director.active, stopFollow,
     replace(hash) {
       if (record !== activeRecord || state.route?.name !== name || parseRoute(location.hash).name !== name) return;
       replaceRoute(hash);
       activeRoute = state.route;
+      director.onReplace(state.route);
     },
     progress(p) {
       record.progress = p;
@@ -274,6 +310,13 @@ async function go(opening) {
     replaceRoute(DEFAULT_ROUTE);
     return go(opening);
   }
+  const pop = popNav;
+  popNav = false;
+  const redirect = director.onRoute(route, { pop });
+  if (redirect) {
+    replaceRoute(redirect);
+    return go(opening);
+  }
   const token = ++navToken;
   restoreStallHud?.();
   loadingRecord = null;
@@ -369,6 +412,9 @@ async function go(opening) {
     }
     activeRoute = parseRoute(location.hash);
     state.route = activeRoute;
+    if (!history.state?.adfVisited) {
+      history.replaceState({ ...(history.state && typeof history.state === 'object' ? history.state : {}), adfVisited: true }, '', location.hash);
+    }
     hud.provingActive?.(activeRoute.name === 'proving');
     loadingRecord = null;
     releaseScenes();
@@ -418,6 +464,7 @@ function onHistory() {
   // Back (or a new address) with the account or play screen open: the screen
   // goes with the scene it was opened over, rather than float over the next one
   account.close();
+  popNav = !!history.state?.adfVisited;
   void go();
 }
 window.addEventListener('hashchange', onHistory);
@@ -436,6 +483,7 @@ function draw() {
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
   if (paused) return;
+  director.update();
   update(dt, now / 1000);
   draw();
 });

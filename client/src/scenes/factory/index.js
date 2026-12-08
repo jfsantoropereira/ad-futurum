@@ -28,6 +28,7 @@ import { createModel, TILT, UP_AXIS } from './model.js';
 import { createEnvelope, ENVELOPES } from './envelope.js';
 import { createShip } from './ship.js';
 import { fitOnStand, nextPallet } from './fit.js';
+import { evaluateTransit, followStageAt } from '../space/missionProfile.js';
 
 const D2R = Math.PI / 180;
 const PASTE_ID = '__paste';
@@ -41,6 +42,25 @@ const fmtLen = (m) => (m >= 1 ? `${m.toPrecision(3)} m` : `${Math.round(m * 100)
 const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2);
 const clamp01 = (t) => Math.max(0, Math.min(1, t));
 const shorten = (s, n) => (s.length > n ? s.slice(0, Math.max(1, n - 1)).trimEnd() + '…' : s);
+
+function fmtCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `T-${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function fmtCooldown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (d > 0) return `${d}D ${h}H`;
+  if (h > 0) return `${h}H ${m}M`;
+  if (m > 0) return `${m}M ${s}S`;
+  return `${s}S`;
+}
 
 /** A warning as a label of one or two words. */
 function warnLabel(w) {
@@ -69,6 +89,7 @@ function refusal(e) {
   const labels = {
     mass: 'Mass', height: 'Height', footprint: 'No fit', packing_budget: 'No fit', piece_limit: 'Full',
     folding_required: 'Fold first', invalid_design: 'Invalid', unload_first: 'Unload first', window_closed: 'Closed',
+    nothing_to_launch: 'Empty', launch_cooldown: 'Cooldown', ship_in_transit: 'In transit', ship_landed: 'Landed', ship_unused: 'Unused',
     no_ship: 'No ship', 'Invalid ship': 'No ship', 'Invalid slot': 'Bad slot',
     'Slots require pallet mode': 'Bay mode', 'Invalid quantity': 'Bad quantity', 'Invalid manifest mode': 'Bad mode',
     design_hidden: 'Hidden', design_quota: 'Design limit', publish_held: 'Held', storage_full: 'Storage full',
@@ -237,7 +258,8 @@ export async function create(ctx) {
     id: null, rec: null, model: null, r: 1,
     env: null, fit: null, morph: 1, lift: 0, standR: 1, overflowOn: false,
     print: null, hop: null, shake: null, fresh: null,
-    ships: [], shipId: 1, slot: null, entry: null,
+    ships: [], cooldown: null, clockSkewMs: 0, launching: false, clockTimer: 0, lastClockRefresh: 0,
+    shipId: 1, slot: null, entry: null,
     paste: { text: '', rec: null },
     events: null,
     who: session.player?.id ?? null,   // the player the lists and the stand were read for
@@ -246,6 +268,7 @@ export async function create(ctx) {
     gen: 0,
     refuse: null, shipGen: 0,
   };
+  const serverNow = () => Date.now() + S.clockSkewMs;
   // the shell changes the hash first and calls exit() only after its fade, so
   // a hash that has moved on also means this visit is over
   const live = (g) => S.active && g === S.gen && /^#\/factory(\/|\?|$)/.test(location.hash);
@@ -253,12 +276,17 @@ export async function create(ctx) {
   const cargoByShip = new Map([1, 2, 3].map((id) => [id, createCargo(() => data.ship(id), {
     onChange: (manifest) => {
       const site = manifest.ship?.site;
+      const pieces = (manifest.items || []).reduce((a, it) => a + (it.qty || 0), 0);
       const current = S.ships.find((ship) => ship.number === id);
       const moved = site && current && current.site !== site;
-      if (moved) S.ships = S.ships.map((ship) => ship === current ? { ...ship, site } : ship);
+      if (current && (moved || current.pieces !== pieces)) {
+        S.ships = S.ships.map((ship) => ship === current ? { ...ship, site: site || ship.site, pieces } : ship);
+      }
       if (id === S.shipId) {
         if (moved && S.active) drawList();
         buildShip();
+      } else if (S.active && !S.overlay) {
+        setHud();
       }
     },
   })]));
@@ -266,6 +294,18 @@ export async function create(ctx) {
   const M = () => cargo().shown;
   const shipSite = () => M()?.ship?.site || S.ships.find(({ number }) => number === S.shipId)?.site || 'jezero';
   const twoShips = () => S.ships.length > 1;
+  const currentShipRow = () => S.ships.find(({ number }) => number === S.shipId) || null;
+  const currentShipEditable = () => { const row = currentShipRow(); return !row || !row.status || row.status === 'loading'; };
+  const transitShip = () => S.ships.find((s) => s.status === 'in_transit' && s.lands_at_ms != null) || null;
+  const loadingShips = () => S.ships.filter((s) => !s.status || s.status === 'loading');
+  const hasLoadedShip = () => !session.spectator && (loadingShips().some((s) => (s.pieces || 0) > 0) || (currentShipEditable() && shipPieces() > 0));
+  const cooldownActive = () => !session.spectator && !loadingShips().length && !!S.cooldown?.active && S.cooldown.next_salvo_at_ms > serverNow();
+  // Watch opens where the flight is now and follows it from there to the ground (flightFollow.js).
+  const watchRoute = (t) => {
+    const base = followStageAt(evaluateTransit(t, serverNow())?.t ?? 0, t.site || 'jezero').hash;
+    const id = t.id || t.ship_id;
+    return id ? `${base}?watch=${encodeURIComponent(id)}&follow=1` : base;
+  };
 
   // ---------- DOM ----------
   const ui = ctx.ui;
@@ -671,8 +711,8 @@ export async function create(ctx) {
       delBtn.disabled = S.deleting === rec.id;
       delBtn.setAttribute('aria-label', confirm ? 'Confirm delete' : 'Delete design');
     }
-    siteSw.hidden = S.focus !== 'ship' || !!S.overlay || spectator;
-    shipSw.hidden = siteSw.hidden || !twoShips();
+    siteSw.hidden = S.focus !== 'ship' || !!S.overlay || spectator || !currentShipEditable();
+    shipSw.hidden = S.focus !== 'ship' || !!S.overlay || spectator || !twoShips();
     shipBtns.forEach((b, i) => {
       b.classList.toggle('on', S.shipId === i + 1);
       b.setAttribute('aria-pressed', String(S.shipId === i + 1));
@@ -760,12 +800,17 @@ export async function create(ctx) {
     return Math.max(6, Math.floor((right - 66) / CH));
   }
 
-  function loadAction(label = 'Load') {
+  function loadAction(label = 'Load', allowPrimary = true) {
     const rec = S.rec, spectator = session.spectator;
     // a refused load answers in the button itself for a moment
     if (S.refuse?.what === 'load') return { label: S.refuse.label, onClick: () => {} };
     const off = !rec?.stats?.ok || (!!rec.file && !spectator) || rec.id === PASTE_ID;
-    return { label, primary: !off && !problem(), disabled: off, onClick: needLogin(loadCurrent) };
+    return { label, primary: allowPrimary && !off && !problem(), disabled: off, onClick: needLogin(loadCurrent) };
+  }
+
+  function launchAction(ready) {
+    if (S.refuse?.what === 'launch') return { label: S.refuse.label, onClick: () => {} };
+    return { label: 'Launch', primary: ready && !S.launching, disabled: !ready || S.launching, onClick: needLogin(launchSalvo) };
   }
 
   function setHud() {
@@ -773,6 +818,9 @@ export async function create(ctx) {
     if (!S.active || !/^#\/factory(\/|\?|$)/.test(location.hash)) return;
     const spectator = session.spectator;
     const room = crumbRoom();
+    const transit = !spectator ? transitShip() : null;
+    const onCooldown = !transit && cooldownActive();
+    const canLaunch = !transit && !onCooldown && hasLoadedShip();
     if (S.overlay === 'paste') {
       const ok = !!S.paste.rec && !S.paste.saving && S.paste.refused !== area.value;
       hud.set({ crumb: ['Factory', 'Paste'], back: closeOverlay, stats: ok ? hallStats(S.paste.rec.stats) : [],
@@ -781,6 +829,8 @@ export async function create(ctx) {
       const m = M(), pallets = isPallets();
       const limit = pallets ? PALLET.count * palletPayload() : m?.ship?.payload_kg || STARSHIP.payload_kg;
       const e = S.entry;
+      const row = currentShipRow();
+      const editable = currentShipEditable();
       const pieceName = e ? (m?.items || []).find((it) => it.design_id === e.design_id)?.name || '' : '';
       const stats = [['SHIP', `${fmtMass(m?.mass_kg || 0)} / ${fmtMass(limit)}`]];
       if (pallets && S.slot != null) {
@@ -789,14 +839,25 @@ export async function create(ctx) {
         if (lost) stats.push(['UNPLACED', `${lost}`]);
       }
       else stats.push(['PIECES', `${shipPieces()} / ${m?.ship?.max_pieces || STARSHIP.max_pieces}`]);
+      if (transit) stats.push(['IN TRANSIT', fmtCountdown(transit.lands_at_ms - serverNow())]);
+      else if (onCooldown) stats.push(['NEXT SALVO', fmtCooldown(S.cooldown.next_salvo_at_ms - serverNow())]);
       const actions = [];
-      if (!spectator && m && shipPieces() === 0) actions.push({ label: S.refuse?.what === 'mode' ? S.refuse.label : pallets ? 'Full bay' : 'Pallets', onClick: () => switchMode(pallets ? 'bay' : 'pallets') });
-      if (e) actions.push(S.refuse?.what === 'remove' ? { label: S.refuse.label, onClick: () => {} } : { label: 'Remove', onClick: needLogin(removePicked) });
-      // LOAD names what it loads: the design on the stand, out of sight from here
-      const name = S.rec?.design?.name || '';
-      actions.push(loadAction(name ? `Load ${shorten(name, 9)}` : 'Load'));
-      const where = e ? pieceName : pallets ? (S.slot != null ? `Pallet ${S.slot + 1}` : 'Any pallet') : 'Full bay';
-      hud.set({ crumb: ['Factory', twoShips() ? `Ship ${S.shipId}` : 'Ship'], sub: shorten(where.toUpperCase(), room), back: () => setFocus('design'), stats, actions });
+      if (transit) {
+        actions.push({ label: 'Watch', primary: true, onClick: () => ctx.nav(watchRoute(transit)) });
+      } else if (!onCooldown) {
+        if (!spectator && m && shipPieces() === 0 && editable) actions.push({ label: S.refuse?.what === 'mode' ? S.refuse.label : pallets ? 'Full bay' : 'Pallets', onClick: () => switchMode(pallets ? 'bay' : 'pallets') });
+        if (e && editable) actions.push(S.refuse?.what === 'remove' ? { label: S.refuse.label, onClick: () => {} } : { label: 'Remove', onClick: needLogin(removePicked) });
+        // LOAD names what it loads: the design on the stand, out of sight from here
+        const name = S.rec?.design?.name || '';
+        if (editable || spectator) actions.push(loadAction(name ? `Load ${shorten(name, 9)}` : 'Load', !canLaunch));
+        if (!spectator) actions.push(launchAction(canLaunch));
+      }
+      const statusSub = !spectator && row?.status === 'in_transit' ? 'IN TRANSIT'
+        : !spectator && row?.status === 'landed' ? 'LANDED'
+        : !spectator && row?.status === 'unused' ? 'UNUSED'
+        : null;
+      const where = e ? pieceName : statusSub || (pallets ? (S.slot != null ? `Pallet ${S.slot + 1}` : 'Any pallet') : 'Full bay');
+      hud.set({ crumb: ['Factory', twoShips() ? `Ship ${S.shipId}` : 'Ship'], sub: shorten(where.toUpperCase(), room), back: () => setFocus('design'), stats: stats.slice(0, 5), actions: actions.slice(0, 4) });
     } else {
       const rec = S.rec, ok = rec?.stats?.ok;
       const mine = rec && !spectator && rec.owner?.id === session.player?.id;
@@ -804,17 +865,25 @@ export async function create(ctx) {
       // your own saved design: PUBLISH puts it in ALL; once done the line under the name says so
       // (and once published, UNPUBLISH takes it back out; the same slot, so four actions at most)
       const own = mine && ok && !rec.file && rec.id !== PASTE_ID;
-      if (own) {
+      if (own && !canLaunch) {
         actions.push(S.refuse?.what === 'publish' ? { label: S.refuse.label, onClick: () => {} }
           : { label: rec.published ? 'Unpublish' : 'Publish', disabled: S.publishing === rec.id, onClick: publishCurrent });
       }
       if (ok) actions.push({ label: 'Test', onClick: () => ctx.nav(testHash(rec)) });
       actions.push({ label: 'Ship', onClick: () => setFocus('ship') });
-      if (ok) actions.push(loadAction(twoShips() ? `Load ${S.shipId}` : 'Load'));
+      if (transit) {
+        actions.push({ label: 'Watch', primary: true, onClick: () => ctx.nav(watchRoute(transit)) });
+      } else if (!onCooldown) {
+        if (ok) actions.push(loadAction(twoShips() ? `Load ${S.shipId}` : 'Load', !canLaunch));
+        if (canLaunch) actions.push(launchAction(true));
+      }
       const name = rec?.design?.name ? shorten(rec.design.name, Math.max(4, room - 'FACTORY / '.length)) : '';
       const env = S.env ? ENVELOPES[S.env] : null;
       const sub = !rec ? '' : !mine ? shorten((rec.owner?.name || '').toUpperCase(), room) : own && rec.published ? 'Published' : '';
-      hud.set({ crumb: name ? ['Factory', name] : ['Factory'], sub, back: '#/starbase', stats: hallStats(rec?.stats, env, S.fit), actions });
+      let stats = hallStats(rec?.stats, env, S.fit);
+      if (transit) stats = stats.slice(0, 4).concat([['IN TRANSIT', fmtCountdown(transit.lands_at_ms - serverNow())]]);
+      else if (onCooldown) stats = stats.slice(0, 4).concat([['NEXT SALVO', fmtCooldown(S.cooldown.next_salvo_at_ms - serverNow())]]);
+      hud.set({ crumb: name ? ['Factory', name] : ['Factory'], sub, back: '#/starbase', stats, actions: actions.slice(0, 4) });
     }
     drawWarnings(); drawList(); drawEnv(); drawTags();
   }
@@ -1086,6 +1155,84 @@ export async function create(ctx) {
   }
 
   // ---------- live updates ----------
+  function stopClock() {
+    if (S.clockTimer) { clearInterval(S.clockTimer); S.clockTimer = 0; }
+  }
+  function syncClock() {
+    const need = S.active && !session.spectator && (!!transitShip() || cooldownActive());
+    if (!need) { stopClock(); return; }
+    if (S.clockTimer) return;
+    S.clockTimer = setInterval(() => {
+      if (!S.active || session.spectator) { stopClock(); return; }
+      const t = transitShip();
+      const cd = S.cooldown?.active ? S.cooldown.next_salvo_at_ms : null;
+      const now = Date.now();
+      const sNow = serverNow();
+      const due = (t && t.lands_at_ms <= sNow) || (cd != null && cd <= sNow);
+      if (due && now - S.lastClockRefresh > 2500) {
+        S.lastClockRefresh = now;
+        const g = S.gen, token = session.token;
+        refreshShips().then(() => {
+          if (!live(g) || token !== session.token) return;
+          for (const id of [1, 2, 3]) void cargoByShip.get(id).read();
+          setHud();
+        });
+        return;
+      }
+      if (!t && !cooldownActive()) stopClock();
+      if (!S.overlay) setHud();
+    }, 1000);
+  }
+
+  async function refreshShips() {
+    const token = session.token;
+    if (!token) { S.cooldown = null; stopClock(); return; }
+    try {
+      const res = await data.ships();
+      if (token !== session.token) return;
+      if (Number.isFinite(res?.server_now_ms)) {
+        S.clockSkewMs = res.server_now_ms - Date.now();
+      }
+      if (Array.isArray(res?.ships)) {
+        const prevSalvo = S.ships[0]?.salvo ?? null;
+        const nextSalvo = res.ships[0]?.salvo ?? null;
+        const salvoChanged = prevSalvo != null && nextSalvo != null && nextSalvo !== prevSalvo;
+        S.ships = res.ships;
+        if (salvoChanged) {
+          for (const c of cargoByShip.values()) c.reset();
+          S.shipGen++; S.drawnShip = null; S.drawnMode = null;
+          S.slot = null; S.entry = null;
+          ship.setLoad(null, new Map());
+        }
+      }
+      S.cooldown = res?.cooldown ?? null;
+      syncClock();
+    } catch { /* quiet */ }
+  }
+
+  async function launchSalvo() {
+    if (session.spectator) return ctx.login();
+    if (S.launching) return;
+    const g = S.gen, token = session.token;
+    S.launching = true;
+    setHud();
+    try {
+      await data.launch();
+      if (!live(g) || token !== session.token) return;
+      await Promise.all([refreshShips(), ctx.refreshWorld?.()]);
+      if (!live(g) || token !== session.token) return;
+      await Promise.all([1, 2, 3].map((id) => cargoByShip.get(id).read()));
+      if (!live(g) || token !== session.token) return;
+      buildShip();
+    } catch (e) {
+      if (!live(g) || token !== session.token || e?.status === 401 || session.isStale?.(e)) return;
+      refuse(e?.status ? refusal(e) : 'Offline', null, 'launch');
+    } finally {
+      S.launching = false;
+      if (live(g)) setHud();
+    }
+  }
+
   function openEvents() {
     closeEvents();
     if (session.spectator) return;
@@ -1110,6 +1257,13 @@ export async function create(ctx) {
         let msg; try { msg = JSON.parse(ev.data); } catch { return; }
         cargoByShip.get(msg.ship)?.heard(msg.version);
       },
+      async launch() {
+        const g = S.gen, token = session.token;
+        await Promise.all([refreshShips(), ctx.refreshWorld?.()]);
+        if (!live(g) || token !== session.token) return;
+        for (const { number } of S.ships) void cargoByShip.get(number).read();
+        setHud();
+      },
     }, {
       onOpen: () => {
         for (const { number } of S.ships) void cargoByShip.get(number).read();
@@ -1123,7 +1277,9 @@ export async function create(ctx) {
 
   const unsubscribe = session.onChange(async () => {
     closeEvents();
+    stopClock();
     S.ships = session.ships;
+    S.cooldown = null; S.launching = false;
     S.shipId = 1; S.slot = null; S.entry = null; S.refuse = null;
     S.pendingArrive = null; S.confirm = null;
     data.clearPrivate();
@@ -1168,9 +1324,10 @@ export async function create(ctx) {
   async function reloadAccount() {
     const token = session.token;
     if (!token) return;
-    await Promise.all([session.refresh(), cargo().read()]);
+    await Promise.all([session.refresh(), refreshShips(), cargo().read()]);
     if (token !== session.token) return;
-    S.ships = session.ships;
+    if (!S.ships.length) S.ships = session.ships;
+    syncClock();
   }
 
   ctx.progress(1);
@@ -1230,11 +1387,13 @@ export async function create(ctx) {
       else { ctx.replace('#/factory/' + encodeURIComponent(id)); frame(!same); }
       if (!live(g)) return;
       if (first && S.model) { orbit.cur.yaw = orbit.goal.yaw - 0.5; orbit.cur.dist = orbit.goal.dist * 1.25; }
+      syncClock();
       setHud();
     },
     exit() {
       S.active = false; S.gen++;
       S.refuse = null; S.shake = null; S.hop = null;
+      stopClock();
       // nothing half-done stays on the design for the next visit
       if (S.model) { S.model.anim.rotation.set(0, 0, 0); S.model.anim.position.set(0, 0, 0); }
       orbit.detach();
@@ -1247,6 +1406,7 @@ export async function create(ctx) {
     },
     release() {
       unsubscribe();
+      stopClock();
       S.gen++; S.shipGen++;
       for (const cargo of cargoByShip.values()) cargo.reset();
       dropModel();

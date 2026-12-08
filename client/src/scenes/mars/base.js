@@ -34,7 +34,8 @@ import { CAST_LAYER } from '../../gfx/light.js';
 import { gradientMap } from '../../gfx/toon.js';
 import { kitFor, forgetKits, soup, soupGeometry } from './baseKits.js';
 import { buildGround, PAINT as GROUND_PAINT } from './baseGround.js';
-import { shipKits, forgetShips, palletKit, STATES } from './baseShip.js';
+import { shipKits, forgetShips, palletKit, STATES, createShipCraneRig } from './baseShip.js';
+import { registerCarrierSite, unregisterCarrierSite, carrierSyncAt } from './carrierRun.js';
 
 const D2R = Math.PI / 180;
 const noRaycast = () => {};
@@ -233,13 +234,15 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
   // ---- an unloading in progress, at the ships that stand open. What the
   // crane has set down stands on the apron's own ground, not at the height of
   // the ship's feet. (A carrier's load is drawn with the carrier: machines.js.)
+  const carrierOwner = Symbol(siteId || 'mars-base');
+  registerCarrierSite(siteId, layout, carrierOwner);
   if (ships?.bay) {
     const pal = palletKit();
     const extra = (seed, x, z, rot, more = {}) => live.push({ key: null, file: 'pallet', design: null, name: 'Pallet', x, z, rot, machine: false, district: null, cls: 'chunk', state: null, kit: pal[seed % pal.length], box: pal[0].box, many: false, extra: true, ...more });
     for (const t of live.filter((x) => x.cls === 'ship' && STATES[x.state])) {
       const d = [Math.cos(t.rot), -Math.sin(t.rot)], n = [Math.sin(t.rot), Math.cos(t.rot)], drop = [t.x + d[0] * ships.bay.reach, t.z + d[1] * ships.bay.reach];
       const st = STATES[t.state];
-      if (st.ground) extra(1, drop[0], drop[1], t.rot);
+      if (st.ground && !ships.openBase) extra(1, drop[0], drop[1], t.rot);
       for (let k = 0; k < (st.aside || 0); k++) extra(2 + k, drop[0] + d[0] * (1.5 + k * 9.4) - n[0] * 10.5, drop[1] + d[1] * (1.5 + k * 9.4) - n[1] * 10.5, t.rot + 0.4 * (k + 1));
     }
   }
@@ -460,6 +463,7 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
 
   // Ships.
   const fleet = { list: live.filter((t) => t.cls === 'ship'), near: null, far: null, open: [], farOpen: null, inkHull: null, inkMeshes: [], sign: -1 };
+  const OPEN_PHASE_BY_STATE = { lowering: 0.52, landed: 0.68, starting: 0.04 };
   if (ships && fleet.list.length) {
     const box = new THREE.Box3(), b = new THREE.Box3();
     for (const t of fleet.list) box.union(b.copy(t.box).applyMatrix4(t.matrix));
@@ -476,12 +480,33 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
     fleet.near = make(ships.closed, Math.max(1, shut.length));
     fleet.far = make(ships.far, Math.max(1, shut.length));
     fleet.sphere = sphere;
+    const sharedOpenGeo = ships.openBase ? geo(ships.openBase.lit) : null;
+    let openIdx = 0;
     for (const t of fleet.list) {
       if (shut.includes(t)) continue;
-      const m = mesh(geo(ships.open[t.state].lit), 'object');
+      const m = mesh(sharedOpenGeo || geo(ships.open[t.state].lit), 'object');
       m.matrix.copy(t.matrix); m.visible = false;
       objects.add(m);
-      fleet.open.push({ t, mesh: m });
+      const keepDoorsOpen = t.state !== 'starting';
+      const phaseOffset = OPEN_PHASE_BY_STATE[t.state] ?? ((openIdx * 0.31 + 0.15) % 1);
+      const dropX = t.x + Math.cos(t.rot) * ships.bay.reach;
+      const dropZ = t.z - Math.sin(t.rot) * ships.bay.reach;
+      const dh = (terrain.heightOnce || terrain.heightAt)(dropX, dropZ) - t.y;
+      const apronDropY = Number.isFinite(dh) ? Math.max(-2.5, Math.min(2.5, dh)) : 0;
+      const rig = sharedOpenGeo ? createShipCraneRig({ seed: openIdx * 7 + 11, keepDoorsOpen }) : null;
+      if (rig) {
+        t.matrix.decompose(rig.group.position, rig.group.quaternion, rig.group.scale);
+        rig.setPhase(phaseOffset, { keepDoorsOpen, dropY: apronDropY, forceDropY: true });
+        rig.group.visible = false;
+        objects.add(rig.group);
+        for (const cm of rig.meshes) {
+          cm.userData.role = 'object';
+          cm.userData.cast = true;
+          meshes.push(cm);
+        }
+      }
+      fleet.open.push({ t, mesh: m, rig, phaseOffset, keepDoorsOpen, apronDropY });
+      openIdx++;
     }
     if (fleet.open.length && ships.farOpen) fleet.farOpen = make(ships.farOpen, fleet.open.length);
   }
@@ -529,10 +554,46 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
   }
   const inkOn = () => !!litRig?.look && litRig.look.ink.width > 0;
   const tmp = new THREE.Matrix4();
+  const CRANE_CYCLE_S = 36;
+  let animTime = 0, lastAnimMs = 0, lastCraneShadowMs = 0, cranePhaseOverride = null;
+
+  function applyCranePhase(o, nowMs) {
+    if (!o.rig) return;
+    if (cranePhaseOverride !== null) {
+      o.rig.setPhase(cranePhaseOverride, { keepDoorsOpen: false, dropY: o.apronDropY, forceDropY: true });
+      return;
+    }
+    const sync = ships?.bay ? carrierSyncAt(o.t.x, o.t.z, ships.bay.reach, o.t.rot, nowMs, siteId) : { active: false, dropY: 0 };
+    const u = ((animTime / CRANE_CYCLE_S + o.phaseOffset) % 1 + 1) % 1;
+    o.rig.setPhase(u, { keepDoorsOpen: o.keepDoorsOpen, dropY: o.apronDropY + (sync.active ? sync.dropY : 0) });
+  }
+
   /** Which copies are drawn in full, which as stand-ins. Cheap when the camera has hardly moved. */
   function update(camera) {
     if (disposed) return;
     const p = camera.position;
+    // Advance live bay-door and crane animations BEFORE the camera-movement early-return check.
+    const nowMs = performance.now();
+    const dt = lastAnimMs > 0 ? Math.min(0.1, Math.max(0, (nowMs - lastAnimMs) / 1000)) : 0;
+    lastAnimMs = nowMs;
+    animTime += dt;
+    if (fleet.open.length) {
+      let nearCraneAnimated = false;
+      for (const o of fleet.open) {
+        if (!o.rig || !o.mesh.visible) continue;
+        const d = Math.hypot(o.t.x - p.x, o.t.y + 25 - p.y, o.t.z - p.z);
+        if (cranePhaseOverride !== null) {
+          o.rig.setPhase(cranePhaseOverride, { keepDoorsOpen: false, dropY: o.apronDropY, forceDropY: true });
+        } else if (d < NEAR.shipOpen * Q.reach && d < 600) {
+          applyCranePhase(o, nowMs);
+          if (d < 250) nearCraneAnimated = true;
+        }
+      }
+      if (nearCraneAnimated && nowMs - lastCraneShadowMs >= 250) {
+        lastCraneShadowMs = nowMs;
+        litRig?.invalidate(true);
+      }
+    }
     // A long lens brings far things near: what is drawn in full is judged by how large a thing
     // stands in the frame, so distances are counted as the screen's own wide lens would show them.
     const wide = camera.aspect < 1 ? Math.min(72, 52 + (1 - camera.aspect) * 40) : 52;
@@ -600,7 +661,14 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
       let fo = 0;
       for (const o of fleet.open) {
         const d = Math.hypot(o.t.x - p.x, o.t.y + 25 - p.y, o.t.z - p.z) * lens, near = d < NEAR.shipOpen * Q.reach;
-        if (o.mesh.visible !== near) { o.mesh.visible = near; changed = true; }
+        if (o.mesh.visible !== near) {
+          o.mesh.visible = near;
+          if (o.rig) {
+            o.rig.group.visible = near;
+            if (near) applyCranePhase(o, nowMs);
+          }
+          changed = true;
+        }
         if (!near && fleet.farOpen) fleet.farOpen.setMatrixAt(fo++, o.t.matrix);
         if (near && d < NEAR.ink * Q.reach) inked.push(o.t);
       }
@@ -641,10 +709,28 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
   dress(null);
   { const now = performance.now(); if (now - piece > timing.longest) { timing.longest = Math.round((now - piece) * 10) / 10; timing.in = 'the last of the meshes'; } }
 
+  const cranes = fleet.open.map((o) => ({
+    key: o.t.key,
+    state: o.t.state,
+    pos: [o.t.x, o.t.y, o.t.z],
+    rot: o.t.rot,
+    rig: o.rig,
+  }));
+
   return {
-    group, lamps, obstacles, placements: placed, layout, timing,
+    group, lamps, obstacles, placements: placed, layout, timing, cranes,
     /** Kept, empty, for callers written when the base graded pads of its own: the ground is the terrain's now. */
     pads: [],
+    /** Freezes all open ship cranes at a deterministic phase in [0, 1], or pass null to resume live animation. */
+    setCranePhase(phaseOrNull) {
+      if (disposed) return;
+      cranePhaseOverride = phaseOrNull === null || phaseOrNull === undefined
+        ? null
+        : ((Number(phaseOrNull) % 1) + 1) % 1;
+      const nowMs = performance.now();
+      for (const o of fleet.open) applyCranePhase(o, nowMs);
+      litRig?.invalidate(true);
+    },
     /** Draw the base with a lighting rig (gfx/light.js), or null for the old lighting. */
     setLighting(rig) {
       if (rig === litRig || disposed) return;
@@ -676,17 +762,29 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
      */
     machines: live.filter((t) => t.cls === 'machine').map((t) => ({ key: t.key, file: t.file, name: t.name, design: t.design, box: t.box, matrix: t.matrix, pos: [t.x, t.z], y: t.y, heading: t.rot })),
     /**
-     * Draws a mesh made elsewhere as part of the base: under this group, in the base's own
+     * Draws a mesh or group made elsewhere as part of the base: under this group, in the base's own
      * material ('object': colours in the corners, lit as the base is; 'paint': lies on the
      * ground), kept through changes of lighting. Returns what lets it go again.
      */
     adopt(m, role = 'object', cast = true) {
-      m.userData.role = role; m.userData.cast = cast;
-      m.material = mats[role];
-      if (role !== 'paint' && cast) m.layers.enable(CAST_LAYER);
-      meshes.push(m);
+      const added = [];
+      const bind = (o) => {
+        o.userData.role = role; o.userData.cast = cast;
+        if (mats) o.material = mats[role];
+        if (role !== 'paint' && cast) o.layers.enable(CAST_LAYER);
+        meshes.push(o);
+        added.push(o);
+      };
+      if (m.isMesh) bind(m);
+      else m.traverse((o) => { if (o.isMesh) bind(o); });
       (role === 'paint' ? ground.group : objects).add(m);
-      return () => { const i = meshes.indexOf(m); if (i >= 0) meshes.splice(i, 1); m.removeFromParent(); };
+      return () => {
+        for (const o of added) {
+          const i = meshes.indexOf(o);
+          if (i >= 0) meshes.splice(i, 1);
+        }
+        m.removeFromParent();
+      };
     },
     /** For pictures and checks: everything as its stand-in ('far'), everything in full within reach of ten times the usual ('near'), or as usual (null). */
     setDetail(mode) { force = mode === 'far' ? 0 : mode === 'near' ? 10 : 1; dirty = true; },
@@ -701,7 +799,10 @@ export async function loadBase(siteId, { terrain, isCurrent = () => true, breath
     dispose() {
       if (disposed) return;
       disposed = true;
+      unregisterCarrierSite(siteId, carrierOwner);
       dropInk();
+      for (const o of fleet.open) o.rig?.dispose();
+      fleet.open.length = 0;
       for (const g of geometries) g.dispose();
       geometries.length = 0;
       for (const m of Object.values(mats || {})) m.dispose();

@@ -120,7 +120,8 @@ export function machineModel(stats, design) {
     }
   }
   const auxW = (perf.compute_W ?? 0) + radioW;
-  const structureRadius = Math.max(radius(stats.bbox), perf.reactor_keep_out_radius_m ?? 0);
+  const physicalRadius = radius(stats.bbox);
+  const structureRadius = Math.max(physicalRadius, perf.reactor_keep_out_radius_m ?? 0);
   const wheeled = Number.isFinite(wheelRadius);
   // Ground clearance between the axles: from the wheel bottoms up to the lowest
   // part over the ground between them, each part's box as it is mounted. With
@@ -139,7 +140,7 @@ export function machineModel(stats, design) {
     }
     if (Number.isFinite(under)) clearance = Math.max(0, under - wheelBottom);
   }
-  const machineRadius = wheeled ? Math.max(0.3, contactRadius) : structureRadius;
+  const machineRadius = wheeled ? Math.max(0.3, contactRadius) : physicalRadius;
   const floor = ratedDrive !== undefined && wheeled ? 0 : stats.bbox.min[1];
   const com = stats.com ?? [0, floor + 0.5, 0];
   return {
@@ -177,6 +178,7 @@ export function machineModel(stats, design) {
     // Width across the machine, which is the width of a head it carries.
     width_m: stats.bbox.max[2] - stats.bbox.min[2],
     structure_radius_m: structureRadius,
+    physical_radius_m: physicalRadius,
     stowed_radius_m: radius(stats.states?.stowed.bbox ?? stats.bbox),
   };
 }

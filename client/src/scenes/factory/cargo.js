@@ -24,8 +24,16 @@ export function createCargo(api, { onChange }) {
 
   function accept(m, e = epoch) {
     if (e !== epoch || !valid(m)) return false;
-    if (shown && version(m) < version(shown)) return false;
-    if (shown && version(m) === version(shown) && m.ship?.site === shown.ship?.site) return false;
+    const prevSalvo = shown?.ship?.salvo ?? 1;
+    const nextSalvo = m.ship?.salvo ?? 1;
+    const shipChanged = Boolean(shown?.ship?.id && m.ship?.id && m.ship.id !== shown.ship.id);
+    const newerSalvo = Boolean(shown && (nextSalvo > prevSalvo || (nextSalvo === prevSalvo && shipChanged)));
+    if (shown && !newerSalvo) {
+      if (nextSalvo < prevSalvo) return false;
+      if (version(m) < version(shown)) return false;
+      if (version(m) === version(shown) && m.ship?.site === shown.ship?.site) return false;
+    }
+    if (newerSalvo) requiredVersion = version(m);
     shown = m;
     onChange(m);
     return true;

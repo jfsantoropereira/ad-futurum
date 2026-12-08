@@ -16,7 +16,7 @@ export function crossingFor(from, route) {
   if (origin && route.name === 'space' && route.args.length === 1 && route.args[0] === SITES[origin].body) {
     return { site: origin, ascending: true };
   }
-  if (!from.prepareTransfer || route.query.test || route.query.file) return null;
+  if (!from.prepareTransfer || route.query.test || route.query.file || route.query.follow === '1') return null;
   const site = route.name === 'starbase' ? 'starbase' : route.name === 'mars' ? route.args[0] : null;
   if (site && Object.hasOwn(SITES, site) && SITES[site].body === (route.name === 'starbase' ? 'earth' : 'mars')) {
     return { site, ascending: false };

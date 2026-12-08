@@ -312,16 +312,18 @@ export async function createTerrain(siteId, opts = {}) {
   }
   function dropJob() { if (job?.n.parent) job.n.parent.nk--; job = null; }
   /** Works on a patch until it is done (true) or the deadline passes (false). */
-  function stepJob(jb, deadline) {
+  function stepJob(jb, deadline, strict = false) {
     const n = jb.n, c = n.cell;
+    const minRows = strict ? 1 : 3;
     let rows = 0;
+    if (strict && performance.now() > deadline) return false;
     if (jb.stage === 0 && jb.j === -1 && c < LEDGE_CELL) {
       // Ledges need the steepness of the ground under the patch: lay those tiles first, one at a time.
       while (!field.steepReady(n.x0 - 2 * c, n.z0 - 2 * c, n.x0 + n.size + 2 * c, n.z0 + n.size + 2 * c)) if (performance.now() > deadline) return false;
     }
     if (jb.stage === 0) {
       for (; jb.j <= N + 1; jb.j++) {
-        if (rows >= 3 && performance.now() > deadline) return false;
+        if (rows >= minRows && performance.now() > deadline) return false;
         rows++;
         const z = n.z0 + jb.j * c, row = (jb.j + 1) * S + 1;
         for (let i = -1; i <= N + 1; i++) {
@@ -332,16 +334,21 @@ export async function createTerrain(siteId, opts = {}) {
           tWork[o] = tag.wk; tLift[o] = tag.lift;
         }
       }
-      jb.stage = 1; jb.j = 0;
-      // Dust banks up down the wind from the larger stones. Only worth it where the grid can show it.
-      jb.lee = c <= 2 ? rocks.big(n.x0 - 60, n.z0 - 60, n.x0 + n.size + 60, n.z0 + n.size + 60, Math.max(0.5, c * 1.2), []) : null;
+      jb.stage = 1; jb.j = 0; jb.leeReady = false;
+      if (strict && performance.now() > deadline) return false;
     }
     if (jb.stage === 1) {
+      if (!jb.leeReady) {
+        // Dust banks up down the wind from the larger stones. Only worth it where the grid can show it.
+        jb.lee = c <= 2 ? rocks.big(n.x0 - 60, n.z0 - 60, n.x0 + n.size + 60, n.z0 + n.size + 60, Math.max(0.5, c * 1.2), []) : null;
+        jb.leeReady = true;
+        if (strict && performance.now() > deadline) return false;
+      }
       const wx = field.cfg.wind[0], wz = field.cfg.wind[1], lee = jb.lee, bf = n.bf;
       // Whether any of the plan is near this patch at all: most patches are nowhere near the base.
       const planned = plan && plan.near(n.x0 + n.size / 2, n.z0 + n.size / 2, n.size / 2 + 2 * c);
       for (; jb.j <= N; jb.j++) {
-        if (rows >= 3 && performance.now() > deadline) return false;
+        if (rows >= minRows && performance.now() > deadline) return false;
         rows++;
         const j = jb.j, z = n.z0 + j * c;
         for (let i = 0; i <= N; i++) {
@@ -370,6 +377,7 @@ export async function createTerrain(siteId, opts = {}) {
         }
       }
       jb.stage = 2;
+      if (strict && performance.now() > deadline) return false;
     }
     // The parent's heights and paint under this patch, copied, not worked out again:
     // a fully morphed patch must be the parent to the last bit.
@@ -878,9 +886,10 @@ export async function createTerrain(siteId, opts = {}) {
    * camera that never rests still gets its stones), the rest to building patches,
    * most wanted first; what the patches leave goes to the stones.
    */
-  function work(deadline, budget) {
-    if (rocks.pending) rocks.work(Math.min(deadline, performance.now() + budget * 0.25));
-    if (job && !stepJob(job, deadline)) return;
+  function work(deadline, budget, skipRocks = false, strict = false) {
+    if (!skipRocks && rocks.pending) rocks.work(Math.min(deadline, performance.now() + budget * 0.25));
+    if (strict && performance.now() > deadline) return;
+    if (job && !stepJob(job, deadline, strict)) return;
     if (want.length) {
       want.sort((a, b) => b.pri - a.pri);
       for (let i = 0; i < want.length; i++) {
@@ -888,10 +897,10 @@ export async function createTerrain(siteId, opts = {}) {
         const w = want[i], p = w.n;
         if (p.kids[w.k] || p.slot < 0) continue;
         job = startJob(p.L - 1, p.ix * 2 + (w.k & 1), p.iz * 2 + (w.k >> 1), p, w.k);
-        if (!stepJob(job, deadline)) return;
+        if (!stepJob(job, deadline, strict)) return;
       }
     }
-    rocks.work(deadline);
+    if (!skipRocks) rocks.work(deadline);
   }
 
   // ---- digging
@@ -1224,7 +1233,7 @@ export async function createTerrain(siteId, opts = {}) {
 
   // ---- per frame
   const LAG_RATE = 1.2;            // share of the lag paid back per second
-  function update(cameraPosition, dt = 0, camera = camRef, focus = null, budget = 0) {
+  function update(cameraPosition, dt = 0, camera = camRef, focus = null, budget = 0, updateOpts = null) {
     const t0 = performance.now();
     frame++;
     if (!tops.length) resetNodes();
@@ -1232,8 +1241,20 @@ export async function createTerrain(siteId, opts = {}) {
     // Detail is measured from the camera's place on the map and its height above the ground there.
     const moved = lastCam.distanceTo(cameraPosition), ground = heightApprox(cameraPosition.x, cameraPosition.z);
     lastCam.copy(cameraPosition);
-    if (!eye.set || !(dt > 0) || moved > 25 + 1.5 * eye.h) { snap = true; eye.ref = ground; eye.set = true; }   // a cut, not a move
-    else { const lim = 2 * dt * (eye.h + 2); eye.ref += clamp(ground - eye.ref, -lim, lim); }
+    const airborne = !!updateOpts?.airborne;
+    const fastAirborne = !firstView && airborne;
+    if (!eye.set || !(dt > 0)) {
+      snap = !airborne;
+      eye.ref = ground;
+      eye.set = true;
+    } else if (!fastAirborne && moved > 25 + 1.5 * eye.h) {
+      snap = true;
+      eye.ref = ground;
+    } else {
+      const lim = (fastAirborne ? 6 : 2) * dt * (eye.h + 2);
+      eye.ref += clamp(ground - eye.ref, -lim, lim);
+      if (fastAirborne) snap = false;
+    }
     eye.x = cameraPosition.x; eye.z = cameraPosition.z; eye.h = Math.max(0.5, cameraPosition.y - eye.ref);
     // The full contact surface stays beneath the vehicle even when the chase camera zooms out.
     if (focus) { foc.x = focus.x; foc.z = focus.z; foc.on = true; uniforms.uFocus.value.set(focus.x, focus.z, focusFree, 0); }
@@ -1276,14 +1297,20 @@ export async function createTerrain(siteId, opts = {}) {
     // The allowance. Moving: Q.work, or an eighth of the frame where frames are long
     // anyway. After a cut, or at rest with the picture still coarse, nobody is watching
     // for a dropped frame and the detail is wanted now: three times that.
+    // During fast airborne EDL flyover, cap strictly to <= 2.5 ms and never escalate to 30 ms snap stalls.
     if (!(budget > 0)) {
-      budget = Math.max(Q.work, Math.min(dt, 0.1) * 125);
-      if (snap || (missing && moved < 0.002 * (eye.h + 5))) budget = Math.min(30, budget * 3);
+      if (fastAirborne) {
+        budget = Math.min(1.6, Q.work);
+      } else {
+        budget = Math.max(Q.work, Math.min(dt, 0.1) * 125);
+        if (snap || (missing && moved < 0.002 * (eye.h + 5))) budget = Math.min(30, budget * 3);
+      }
     }
+    const skipRocks = !firstView && airborne && eye.h > 70;
     const t1 = performance.now();
-    rocks.update(cameraPosition, eye.h, firstView);
+    if (!skipRocks) rocks.update(cameraPosition, eye.h, firstView);
     const t2 = performance.now();
-    work(t0 + budget, budget);
+    work(t0 + budget, budget, skipRocks, fastAirborne);
     if (noOverlay && frame % 20 === 1) hideOverlay();
     stats.nodes = inst; stats.verts = inst * (N / 2 + 1) * (N / 2 + 1); stats.tris = inst * N * N / 2;
     stats.pending = missing + (job ? 1 : 0) + (lag > lagNeed + 0.02 * eye.h + 0.25 ? 1 : 0) + rocks.pending;

@@ -117,7 +117,7 @@ export class Reach {
       const x = x0 + (i + 0.5) * CELL_M, z = z0 + (j + 0.5) * CELL_M;
       if (extra && x >= extra[0] && x <= extra[2] && z >= extra[1] && z <= extra[3]) continue;
       if (parcels.length && parcels.some((p) => site.land.holds(p, x, z, pad))) continue;
-      if (keepOuts.length && keepOuts.some(({ center, r }) => Math.hypot(center[0] - x, center[1] - z) < r)) continue;
+      if (keepOuts.length && keepOuts.some((entry) => Math.hypot(entry.center[0] - x, entry.center[1] - z) < (entry.vehicle_r ?? entry.r))) continue;
       for (const [dx, dz] of STENCIL) {
         if (this.allowed(x + dx, z + dz)) { open[j * CHUNK + i] = 1; break; }
       }

@@ -38,7 +38,7 @@ export function summaryOf(design, stats) {
   return summary;
 }
 
-export function openStore(dataDir, windowDays) {
+export function openStore(dataDir, windowDays, env = process.env) {
   const file = path.join(dataDir, 'adf.db');
   const db = new DatabaseSync(file, { timeout: 5000 });
   // No commit on this connection checkpoints: a worker does it (world-wal.js),
@@ -143,7 +143,7 @@ export function openStore(dataDir, windowDays) {
     }
   };
   // Old rows have no slot. Keep them in the full bay and retain their design references.
-  transaction(() => {
+  const { freshDefault } = transaction(() => {
     if (!sql('PRAGMA table_info(players)').all().some(({ name }) => name === 'manifest_mode')) {
       db.exec(`ALTER TABLE players ADD COLUMN manifest_mode TEXT NOT NULL
         DEFAULT 'bay' CHECK (manifest_mode IN ('bay', 'pallets'))`);
@@ -167,7 +167,7 @@ export function openStore(dataDir, windowDays) {
     }
     // Accounts and ships. The manifest table above stays as it was at this
     // moment: a frozen copy for rollback. Cargo lives in ship_cargo from now on.
-    migrateAccounts(db, sql);
+    return migrateAccounts(db, sql, Date.now(), env);
   });
   // The bytes of every stored design with its computed stats, kept exact by
   // triggers that live in this connection only (nothing is added to the
@@ -197,7 +197,7 @@ export function openStore(dataDir, windowDays) {
         - octet_length(OLD.stats_json) - octet_length(OLD.summary_json)); END;
   `);
   let designCeiling = Infinity, newAccounts = { age_ms: 0, part: 1 };
-  const accounts = makeAccountStore(sql, transaction);
+  const accounts = makeAccountStore(sql, transaction, { inTransaction: () => db.isTransaction, freshDefault });
   const worldStore = transaction(() => makeWorldStore(db, sql));
   const econ = transaction(() => makeEconStore(db, sql));
   // Every write in this connection to a table the landing plans from bumps `holds`; a

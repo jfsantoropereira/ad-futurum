@@ -11,6 +11,9 @@ import { sunAtEarth } from '../starbase/sun.js';
 import { lightAt } from '../starbase/sky.js';
 import jezeroMap from './jezero-flight.webp?url';
 import starbaseMap from './starbase-flight.webp?url';
+import { createRefuelingSystem } from './refueling.js';
+import { createTransitSystem, resolveActiveTransits, salvoKey } from './transit.js';
+import { followStageAt } from './missionProfile.js';
 import './space.css';
 
 const ROOT = '#/space';
@@ -42,6 +45,18 @@ const GRAZE = .25;
 const ZOOM_FIRM = .8;
 const ZOOM_GRAZE = .5;
 const STILL = new THREE.Quaternion();
+// Ship-follow camera on #/space: the eye stands this share of the Earth-Mars
+// distance off the ship, within these bounds, and eases in over FOLLOW_EASE s.
+const FOLLOW_SPAN = .17;
+const FOLLOW_MIN = .18 * AU_M;
+const FOLLOW_MAX = .30 * AU_M;
+const FOLLOW_CLOSEST = .015 * AU_M;
+const FOLLOW_EASE = 1.9;
+// The chase view: behind the ship, looking down the arc towards Mars, raised
+// above the ecliptic and turned a little to the side so the hulls show their
+// length. A drag adds to these angles; it never fights the tracking.
+const CHASE_PITCH = .42;
+const CHASE_YAW = .62;
 const GROUND_APPROACH = {
   jezero: { altitude: 24000, bearing: -75 * Math.PI / 180, slope: 3.1, fov: 62 },
   korolev: { altitude: 40000, bearing: 104 * Math.PI / 180, slope: 2.55 },
@@ -116,7 +131,9 @@ export async function create(ctx) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color('#0a0e19');
   const nearScene = new THREE.Scene();
+  const heroScene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(FOV, 1, 1, WORLD_FAR);
+  const heroCamera = new THREE.PerspectiveCamera(FOV, 1, .5, 4000);
   const orbits = new THREE.Group();
   scene.add(orbits, starField(ctx.renderer.getPixelRatio()));
   ctx.progress(.25);
@@ -192,6 +209,13 @@ export async function create(ctx) {
       return moon;
     });
   }
+  const refueling = createRefuelingSystem();
+  const transit = createTransitSystem(ctx.ui);
+  scene.add(transit.solarGroup);
+  nearScene.add(refueling.globeGroup, transit.marsApproachGroup);
+  heroScene.add(refueling.heroGroup);
+  refueling.globeGroup.visible = false;
+  refueling.heroGroup.visible = false;
   ctx.progress(1);
 
   const eye = new THREE.Vector3();
@@ -236,6 +260,301 @@ export async function create(ctx) {
   let moved = false;
   let lastStep = 0;
   let active = false;
+  let stagedView = false;
+  let demoStartRefMs = Date.now();
+  let activeTransits = { items: [], primary: null, hasDemo: false };
+  let transitState = { solar: false, approach: false, extent: 0 };
+  let refuelActive = false;
+  let heroMode = false;
+  let heroOverride = null;
+  let heroBackdrop = null;
+  let hudKey = '';
+  const heroOrbit = { yaw: 0, pitch: 0, zoom: 1, wantedYaw: 0, wantedPitch: 0, wantedZoom: 1 };
+  // followParam: the route asks to follow (?follow=1). shipFollow: the camera
+  // is locked on the ship on #/space (pending until a flight in progress ends).
+  let followParam = false;
+  const shipFollow = {
+    on: false, pending: false, blend: 1, missing: 0,
+    from: new THREE.Vector3(), fromLog: 0, fromView: new THREE.Quaternion(), target: new THREE.Vector3(),
+    tangent: new THREE.Vector3(), heading: new THREE.Vector3(), eyeDir: new THREE.Vector3(), chase: new THREE.Quaternion(),
+    yaw: 0, pitch: 0, wantedYaw: 0, wantedPitch: 0,
+  };
+  let earthHits = [];
+  const followAhead = new THREE.Vector3();
+  const followHeading = new THREE.Vector3();
+
+  function resetHeroOrbit() {
+    heroOrbit.yaw = heroOrbit.wantedYaw = 0;
+    heroOrbit.pitch = heroOrbit.wantedPitch = 0;
+    heroOrbit.zoom = heroOrbit.wantedZoom = 1;
+  }
+
+  // ---- following a ship ----------------------------------------------------
+
+  /** routeQuery with `patch` applied (null deletes) and a playing demo's clock carried. */
+  function queryWith(patch = {}) {
+    const params = new URLSearchParams(routeQuery);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v == null) params.delete(k); else params.set(k, v);
+    }
+    const flight = params.get('demoFlight');
+    const demo = activeTransits.items.find((it) => it.transit.demo && !it.salvoIndex);
+    if (flight && /^play/i.test(flight) && demo && !params.has('demoT')) params.set('demoFlight', `play:${demo.state.t.toFixed(1)}`);
+    const q = params.toString();
+    return q ? '?' + q : '';
+  }
+
+  /** Change the address without moving the view (the scene stays as it is). */
+  function quietQuery(query) {
+    const before = new URLSearchParams(routeQuery).get('demoFlight');
+    routeQuery = query;
+    if (new URLSearchParams(query).get('demoFlight') !== before) demoStartRefMs = Date.now();
+    ctx.replace?.((routeBody?.hash ?? ROOT) + query);
+    hudKey = '';
+  }
+
+  function followedItem() {
+    const id = new URLSearchParams(routeQuery).get('watch');
+    const items = activeTransits.items;
+    return (id && items.find((it) => String(it.transit.ship_id) === id)) || activeTransits.primary;
+  }
+
+  function canFollow() {
+    const lead = activeTransits.primary;
+    return Boolean(lead && !lead.state.done && (!routeBody || routeBody === bodies.earth || routeBody === bodies.mars));
+  }
+
+  function followDistance() {
+    const span = bodies.earth.position.distanceTo(bodies.mars.position);
+    // Portrait screens are narrow across: stand a little further off.
+    return clamp(span * FOLLOW_SPAN, FOLLOW_MIN, FOLLOW_MAX) * Math.max(1, .9 / Math.max(.3, camera.aspect));
+  }
+
+  /**
+   * Follow the ship of `item` (null: the one on screen first). On the map in
+   * cruise the camera locks on here; in any other part of the flight the view
+   * goes to the scene that shows it.
+   */
+  function followShip(item) {
+    item ??= followedItem();
+    if (!item || item.state.done) return;
+    const demo = !!item.transit.demo;
+    const query = queryWith({ follow: '1', watch: demo ? null : String(item.transit.ship_id) });
+    const { hash } = followStageAt(item.state.t, item.transit.site);
+    ctx.nav(hash + query);
+  }
+
+  /** Where the ship is now and the chase view of it, into shipFollow. */
+  function trackShip(item, dt, snap) {
+    if (!item || item.state.done || !transit.helioPoint(item, bodies, shipFollow.target, shipFollow.tangent)) return false;
+    // Look along the path, bent towards Mars so the destination is ahead in the frame.
+    const ahead = followAhead.copy(bodies.mars.position).sub(shipFollow.target);
+    const heading = followHeading.copy(shipFollow.tangent).addScaledVector(ahead.normalize(), .8).setY(0);
+    if (heading.lengthSq() < 1e-12) heading.copy(shipFollow.tangent);
+    heading.normalize();
+    if (snap || shipFollow.heading.lengthSq() < .5) shipFollow.heading.copy(heading);
+    else shipFollow.heading.lerp(heading, 1 - Math.exp(-1.5 * dt)).normalize();
+    const d = 1 - Math.exp(-12 * dt);
+    shipFollow.yaw = snap ? shipFollow.wantedYaw : lerp(shipFollow.yaw, shipFollow.wantedYaw, d);
+    shipFollow.pitch = snap ? shipFollow.wantedPitch : lerp(shipFollow.pitch, shipFollow.wantedPitch, d);
+    const elevation = clamp(CHASE_PITCH + shipFollow.pitch, -1.25, 1.35);
+    const eyeDir = shipFollow.eyeDir.copy(shipFollow.heading).negate().applyAxisAngle(NORTH, CHASE_YAW + shipFollow.yaw)
+      .multiplyScalar(Math.cos(elevation)).addScaledVector(NORTH, Math.sin(elevation)).normalize();
+    shipFollow.chase.copy(viewRotation(eyeDir, NORTH));
+    return true;
+  }
+
+  function engageFollow() {
+    const item = followedItem();
+    Object.assign(shipFollow, { yaw: 0, pitch: 0, wantedYaw: 0, wantedPitch: 0 });
+    shipFollow.heading.set(0, 0, 0);
+    if (!trackShip(item, 0, true)) return false;
+    Object.assign(shipFollow, { on: true, pending: false, blend: 0, missing: 0 });
+    shipFollow.from.copy(center);
+    shipFollow.fromLog = logDistance;
+    shipFollow.fromView.copy(view);
+    wantedLogDistance = Math.log(followDistance());
+    focus = null;
+    fitted = false;
+    hold.body = null;
+    return true;
+  }
+
+  function releaseFollow() {
+    shipFollow.on = shipFollow.pending = false;
+  }
+
+  /** STOP FOLLOW: back to the Earth-Mars view on the map; the address drops follow=1. */
+  function stopFollow() {
+    const wasOn = shipFollow.on;
+    releaseFollow();
+    followParam = false;
+    if (wasOn && !routeBody) fitted = true;
+    quietQuery(queryWith({ follow: null }));
+  }
+
+  // Locked on: the centre rides the ship; a drag turns the view round it, a
+  // pinch or the wheel changes the distance, and zooming out past the whole
+  // system lets go.
+  // A hand on the view during the ease-in steers where it ends (the chase
+  // angles and the distance), so nothing jumps and nothing is undone.
+  function runShipFollow(dt, fingers, dragging) {
+    if (fingers?.pair && fingers.scale !== 1) zoom(Math.log(fingers.scale) * 1.55);
+    else if (dragging && !fingers.pair) rotate(fingers.dx, fingers.dy);
+    if (!shipFollow.on) return;
+    if (trackShip(followedItem(), dt, false)) shipFollow.missing = 0;
+    else if ((shipFollow.missing += dt) > 3) {
+      releaseFollow();
+      return;
+    }
+    wantedView.copy(shipFollow.chase);
+    if (shipFollow.blend < 1) {
+      shipFollow.blend = Math.min(1, shipFollow.blend + dt / FOLLOW_EASE);
+      const k = ease(shipFollow.blend);
+      center.lerpVectors(shipFollow.from, shipFollow.target, ease(shipFollow.blend / .8));
+      logDistance = lerp(shipFollow.fromLog, wantedLogDistance, k);
+      view.copy(shipFollow.fromView).slerp(wantedView, ease((shipFollow.blend - .1) / .8));
+      return;
+    }
+    center.copy(shipFollow.target);
+    const damping = 1 - Math.exp(-12 * dt);
+    logDistance = lerp(logDistance, wantedLogDistance, damping);
+    view.slerp(wantedView, damping);
+  }
+
+  function followZoom(delta) {
+    const low = Math.log(FOLLOW_CLOSEST);
+    wantedLogDistance = clamp(wantedLogDistance + delta, low, Math.log(outerDistance()));
+    if (wantedLogDistance > Math.log(systemDistance() * .9)) {
+      // Zoomed out past the system: the map is the player's again.
+      releaseFollow();
+      followParam = false;
+      quietQuery(queryWith({ follow: null }));
+    }
+  }
+
+  /** Ships drawn on the refuelling globe, for clicks and labels. */
+  function globeHits() {
+    earthHits.length = 0;
+    const lead = activeTransits.primary;
+    if (!lead) return earthHits;
+    const key = salvoKey(lead);
+    const salvo = activeTransits.items
+      .filter((it) => salvoKey(it) === key)
+      .sort((a, b) => a.salvoIndex - b.salvoIndex);
+    for (const { index, point } of refueling.shipPoints()) {
+      const p = project(point);
+      if (p.depth <= 0) continue;
+      const item = salvo[index] ?? lead;
+      earthHits.push({ id: String(item.transit.ship_id), x: p.x, y: p.y, item, key, half: 16 });
+    }
+    return earthHits;
+  }
+
+  const heroProj = new THREE.Vector3();
+  /** Ships drawn in the close-up Earth refuelling / TMI hero pass, for clicks and labels. */
+  function heroHits() {
+    earthHits.length = 0;
+    const lead = activeTransits.primary;
+    if (!lead || !heroBackdrop) return earthHits;
+    heroCamera.fov = camera.fov;
+    heroCamera.aspect = camera.aspect;
+    heroCamera.position.copy(heroBackdrop.heroCameraPos);
+    heroCamera.quaternion.copy(heroBackdrop.heroCameraQuat);
+    heroCamera.updateProjectionMatrix();
+    heroCamera.updateMatrixWorld();
+    const key = salvoKey(lead);
+    const wings = activeTransits.items
+      .filter((it) => salvoKey(it) === key && it !== lead)
+      .sort((a, b) => a.salvoIndex - b.salvoIndex);
+    for (const { index, point } of refueling.heroShipPoints()) {
+      const dist = point.distanceTo(heroCamera.position);
+      heroProj.copy(point).project(heroCamera);
+      if (heroProj.z < -1 || heroProj.z > 1) continue;
+      const x = (heroProj.x * .5 + .5) * width;
+      const y = (.5 - heroProj.y * .5) * height;
+      const item = index === 0 ? lead : (wings[index - 1] ?? lead);
+      const half = clamp(26 * height * .5 / (TAN_HALF_FOV * Math.max(1, dist)), 24, 110);
+      earthHits.push({ id: String(item.transit.ship_id), x, y, item, key, half });
+    }
+    return earthHits;
+  }
+
+  function baseHudConfig() {
+    const id = routeBody?.parent?.id ?? routeBody?.id;
+    const up = (routeBody?.parent?.hash ?? ROOT);
+    return {
+      crumb: !routeBody ? ['SOL'] : routeBody.parent ? [id.toUpperCase(), routeBody.id.toUpperCase()] : [id.toUpperCase()],
+      back: !routeBody ? null : followParam ? () => ctx.nav(up + queryWith({ follow: null })) : up + routeQuery,
+      actions: routeBody?.moons ? [{ label: 'Moons', onClick: () => {
+        if (!transfer) {
+          if (heroMode) {
+            heroOverride = false;
+            heroMode = false;
+            place(routeBody);
+          }
+          startFlight(routeBody, true);
+        }
+      } }] : [],
+    };
+  }
+
+  function canUseHeroMode() {
+    const t = activeTransits.primary?.state?.t;
+    return Boolean(routeBody === bodies.earth && !transfer && !opening && !flight && Number.isFinite(t) && t >= 45 && t <= 122);
+  }
+
+  function computeHeroMode() {
+    if (!canUseHeroMode()) return false;
+    if (heroOverride !== null) return heroOverride;
+    const t = activeTransits.primary.state.t;
+    return t >= 65 && t <= 120;
+  }
+
+  function toggleHeroMode() {
+    if (!canUseHeroMode()) return;
+    const next = !heroMode;
+    heroOverride = next;
+    resetHeroOrbit();
+    if (!next) place(bodies.earth);
+    heroMode = next;
+    syncHud();
+  }
+
+  function syncHud() {
+    if (stagedView) return;
+    const overlay = transit.buildHudOverlay({
+      primary: activeTransits.primary,
+      items: activeTransits.items,
+      routeBody,
+      routeQuery,
+      heroMode,
+      canHeroMode: canUseHeroMode(),
+      onToggleHero: toggleHeroMode,
+      // The player's own move ends a follow (flightFollow.js never fights it).
+      onNav: (hash) => ctx.nav(hash.split('?')[0] + queryWith({ follow: null })),
+      follow: { active: followParam, available: canFollow(), onFollow: () => followShip(null), onStop: stopFollow },
+    });
+    if (!overlay) {
+      if (hudKey !== 'base') {
+        hudKey = 'base';
+        ctx.hud.set(baseHudConfig());
+      }
+      return;
+    }
+    if (overlay.key !== hudKey) {
+      hudKey = overlay.key;
+      const base = baseHudConfig();
+      ctx.hud.set({
+        ...base,
+        sub: overlay.sub,
+        stats: overlay.stats,
+        actions: [...overlay.actions, ...base.actions].slice(0, 4),
+      });
+    } else {
+      ctx.hud.sub(overlay.sub);
+    }
+  }
 
   function ephemeris(ms) {
     const full = Math.abs(ms - lastEphemeris) >= 1000;
@@ -466,7 +785,8 @@ export async function create(ctx) {
   }
 
   function syncHash(body) {
-    automaticHash = (body?.hash ?? ROOT) + routeQuery;
+    const query = followParam ? queryWith({ follow: null }) : routeQuery;
+    automaticHash = (body?.hash ?? ROOT) + query;
     ctx.nav(automaticHash);
   }
 
@@ -481,6 +801,26 @@ export async function create(ctx) {
     if (transfer) return;
     if (opening) {
       runOpening(dt);
+      return;
+    }
+    if (shipFollow.pending && !routeBody) engageFollow();
+    if (shipFollow.on) {
+      hold.body = null;
+      runShipFollow(dt, fingers, dragging);
+      if (shipFollow.on) return;
+    }
+    if (heroMode) {
+      hold.body = null;
+      if (fingers?.pair && fingers.scale !== 1) {
+        heroOrbit.wantedZoom = clamp(heroOrbit.wantedZoom / fingers.scale, .45, 2.4);
+      } else if (dragging && !fingers.pair) {
+        heroOrbit.wantedYaw -= fingers.dx * .0055;
+        heroOrbit.wantedPitch = clamp(heroOrbit.wantedPitch + fingers.dy * .0045, -.55, .75);
+      }
+      const d = 1 - Math.exp(-12 * dt);
+      heroOrbit.yaw = lerp(heroOrbit.yaw, heroOrbit.wantedYaw, d);
+      heroOrbit.pitch = lerp(heroOrbit.pitch, heroOrbit.wantedPitch, d);
+      heroOrbit.zoom = lerp(heroOrbit.zoom, heroOrbit.wantedZoom, d);
       return;
     }
     if (dragging && (fingers.dx || fingers.dy || fingers.scale !== 1)) fitted = false;
@@ -668,15 +1008,33 @@ export async function create(ctx) {
   }
 
   function frame(time, dt = 0) {
+    activeTransits = resolveActiveTransits(ctx, routeQuery, ctx.serverNow?.() ?? Date.now(), demoStartRefMs, Date.now());
+    const wasHero = heroMode;
+    heroMode = computeHeroMode();
+    if (wasHero && !heroMode && routeBody === bodies.earth && !flight && !transfer) place(bodies.earth);
+
     const distance = Math.exp(logDistance);
-    offset.copy(FORWARD).applyQuaternion(view);
-    eye.copy(center).addScaledVector(offset, distance);
+    if (heroMode) {
+      heroBackdrop = refueling.computeHeroBackdrop(bodies.earth, activeTransits.primary.state, {
+        yaw: heroOrbit.yaw,
+        pitch: heroOrbit.pitch,
+        zoom: heroOrbit.zoom,
+        aspect: width / Math.max(1, height),
+      });
+      eye.copy(bodies.earth.position).add(heroBackdrop.eyeWorldOffset);
+      view.copy(heroBackdrop.viewQuat);
+      wantedView.copy(view);
+    } else {
+      heroBackdrop = null;
+      offset.copy(FORWARD).applyQuaternion(view);
+      eye.copy(center).addScaledVector(offset, distance);
+    }
     camera.quaternion.copy(view);
     camera.updateMatrixWorld();
     inverseView.copy(view).invert();
     orbits.position.copy(eye).negate();
     const showSystem = !opening || (opening.mode !== 'stars' && distance < 100 * AU_M);
-    orbits.visible = showSystem && distance > .001 * AU_M;
+    orbits.visible = showSystem && !heroMode && distance > .001 * AU_M;
     const remoteFade = opening ? 1 - smoothstep(distance / AU_M, 24, 100) : 1;
     const orbitOpacity = .29 * smoothstep(distance / AU_M, .001, .034) * remoteFade;
     for (const body of planets) {
@@ -684,7 +1042,7 @@ export async function create(ctx) {
     }
 
     labelBounds.length = 0;
-    setNearBody(focus && focus.position.distanceTo(eye) < localDistance(focus) ? focus : null);
+    setNearBody(heroMode ? bodies.earth : (focus && focus.position.distanceTo(eye) < localDistance(focus) ? focus : null));
 
     for (const body of solarBodies) {
       const { group, material, relative, spec, tag, sites, satellites } = body;
@@ -698,16 +1056,16 @@ export async function create(ctx) {
         material.uniforms.eye.value.copy(relative).negate().divideScalar(spec.radius).applyQuaternion(body.inverse);
       }
       if (satellites) {
-        satellites.group.visible = group.visible && routeBody === body && nearBody === body && pixels > 28;
+        satellites.group.visible = group.visible && !heroMode && routeBody === body && nearBody === body && pixels > 28;
         if (satellites.group.visible) satellites.update(body, ctx.world()?.presence, width, height, pixels, time, dt);
       }
       if (tag) {
         const planetFade = 1 - smoothstep(pixels, 5, 19);
-        showTag(tag, point, !showSystem || transfer || (nearBody && nearBody !== body) ? 0 : planetFade * remoteFade);
+        showTag(tag, point, !showSystem || transfer || heroMode || (nearBody && nearBody !== body) ? 0 : planetFade * remoteFade);
       }
       const sizes = material.uniforms.siteSizes.value;
       for (const [i, site] of sites.entries()) {
-        const siteOpacity = transfer || nearBody !== body ? 0 : smoothstep(pixels, 32, 68);
+        const siteOpacity = transfer || heroMode || nearBody !== body ? 0 : smoothstep(pixels, 32, 68);
         sizes[i] = siteOpacity > 0 ? Math.max(site.radius / spec.radius, clamp(4.8 / pixels, .002, .110)) : 0;
         if (!sizes[i]) {
           hideTag(site.tag);
@@ -720,11 +1078,47 @@ export async function create(ctx) {
       }
       if (sites.length) material.uniforms.clock.value = time;
     }
-    frameMoons(nearBody?.parent ?? nearBody);
+    frameMoons(heroMode ? null : (nearBody?.parent ?? nearBody));
     halo.position.copy(bodies.sun.relative);
     const sunGlow = (opening || fitted) ? 22 * TAN_HALF_FOV * bodies.sun.depth / height : 0;
     halo.scale.setScalar(Math.max(SUN_RADIUS * 13, sunGlow));
     halo.visible = showSystem && bodies.sun.depth > 0 && bodies.sun.depth > SUN_RADIUS * 2;
+
+    const lead = activeTransits.primary;
+    refuelActive = Boolean(
+      nearBody === bodies.earth && routeBody === bodies.earth && !transfer && !opening && !flight
+      && lead && lead.state.t >= 43 && lead.state.t <= 127,
+    );
+    refueling.globeGroup.visible = refuelActive;
+    refueling.heroGroup.visible = Boolean(refuelActive && heroMode);
+    if (refuelActive) {
+      refueling.update({
+        t: lead.state.t,
+        time,
+        dt,
+        earthBody: bodies.earth,
+        camera,
+        viewportHeight: height,
+        salvoCount: lead.salvoSize,
+        heroActive: heroMode,
+      });
+    }
+    transitState = transit.update({
+      extraHits: refuelActive ? (heroMode ? heroHits() : globeHits()) : null,
+      focusShips: shipFollow.on,
+      items: activeTransits.items,
+      bodies,
+      camera,
+      width,
+      height,
+      routeBody,
+      nearBody,
+      labelBounds,
+      labels: !opening && !transfer,
+      time,
+      dt,
+    });
+    syncHud();
   }
 
   function distanceLimit() {
@@ -812,6 +1206,14 @@ export async function create(ctx) {
 
   function zoom(delta, x = width / 2, y = height / 2, id = null) {
     if (flight || transfer || opening || !delta) return;
+    if (shipFollow.on) {
+      followZoom(delta);
+      return;
+    }
+    if (heroMode) {
+      heroOrbit.wantedZoom = clamp(heroOrbit.wantedZoom * Math.exp(-delta * .65), .45, 2.4);
+      return;
+    }
     fitted = false;
     if (!routeBody && delta < 0 && !focus) {
       focus = bodies[id]?.tag ? bodies[id] : nearestMarker(planets, x, y, 58);
@@ -849,6 +1251,16 @@ export async function create(ctx) {
 
   function rotate(x, y, direct = false) {
     if (flight || transfer || opening) return;
+    if (shipFollow.on) {
+      shipFollow.wantedYaw -= x * .0055;
+      shipFollow.wantedPitch = clamp(shipFollow.wantedPitch + y * .0045, -1.6, .9);
+      return;
+    }
+    if (heroMode) {
+      heroOrbit.wantedYaw -= x * .0055;
+      heroOrbit.wantedPitch = clamp(heroOrbit.wantedPitch + y * .0045, -.55, .75);
+      return;
+    }
     fitted = false;
     const speed = turnRate(grip());
     dragAngles.set(-y * speed, -x * speed, 0);
@@ -904,19 +1316,44 @@ export async function create(ctx) {
 
   function clickTag(e) {
     if (transfer || opening || (e.detail > 0 && performance.now() < ignoreClickUntil)) return;
-    let id = e.target.closest('button')?.dataset.target;
+    const button = e.target.closest('button');
+    const shipId = button?.dataset.ship;
+    if (shipId) {
+      followShip(activeTransits.items.find((it) => String(it.transit.ship_id) === shipId) ?? null);
+      return;
+    }
+    let id = button?.dataset.target;
     if (!id && e.target === ctx.canvas) {
-      const site = routeBody && nearestMarker(routeBody.sites, e.clientX, e.clientY, 20);
-      const moon = nearestMarker(visibleMoons, e.clientX, e.clientY, 20);
-      id = site?.key ?? moon?.id ?? nearestMarker(planets, e.clientX, e.clientY, 20)?.id;
+      // A ship within reach wins unless a planet, moon or site mark is nearer.
+      const ship = transit.hitShip(e.clientX, e.clientY);
+      const reach = ship ? Math.min(20, ship.distance) : 20;
+      const site = routeBody && !heroMode && nearestMarker(routeBody.sites, e.clientX, e.clientY, reach);
+      const moon = !heroMode && nearestMarker(visibleMoons, e.clientX, e.clientY, reach);
+      id = site?.key ?? moon?.id ?? (!heroMode ? nearestMarker(planets, e.clientX, e.clientY, reach)?.id : null);
+      if (!id && ship) {
+        followShip(ship.item);
+        return;
+      }
     }
     if (!id) return;
+    // Choosing a place is the player's own move: any follow ends here.
+    const query = followParam ? queryWith({ follow: null }) : routeQuery;
     if (bodies[id]) {
-      if (routeBody !== bodies[id]) ctx.nav(bodies[id].hash + routeQuery);
+      if (routeBody !== bodies[id]) {
+        releaseFollow();
+        ctx.nav(bodies[id].hash + query);
+      }
     } else if (routeBody?.sites.includes(regions[id])) {
-      void ctx.prewarm(regions[id].hash + routeQuery);
-      ctx.nav(regions[id].hash + routeQuery);
+      void ctx.prewarm(regions[id].hash + query);
+      ctx.nav(regions[id].hash + query);
     }
+  }
+
+  function hover(e) {
+    if (pointers.size || e.pointerType === 'touch') return;
+    const over = e.target === ctx.canvas && !transfer && !opening && !!transit.hitShip(e.clientX, e.clientY);
+    const cursor = over ? 'pointer' : '';
+    if (ctx.canvas.style.cursor !== cursor) ctx.canvas.style.cursor = cursor;
   }
 
   function pointerDown(e) {
@@ -951,6 +1388,7 @@ export async function create(ctx) {
     ctx.canvas.addEventListener('click', clickTag, options);
     window.addEventListener('pointerdown', pointerDown, options);
     window.addEventListener('pointermove', pointerMove, options);
+    window.addEventListener('pointermove', hover, options);
     window.addEventListener('pointerup', pointerEnd, options);
     window.addEventListener('pointercancel', pointerEnd, options);
     window.addEventListener('blur', () => pointers.clear(), options);
@@ -978,25 +1416,36 @@ export async function create(ctx) {
     camera,
     async enter(route, { same = false, opening: openingMode, staged } = {}) {
       const previous = routeBody;
+      const previousQuery = routeQuery;
       const query = new URLSearchParams(route.query).toString();
       routeQuery = query ? '?' + query : '';
+      stagedView = !!staged;
+      if (!same || routeQuery !== previousQuery) {
+        demoStartRefMs = Date.now();
+        heroOverride = null;
+        resetHeroOrbit();
+      }
+      if (route.query?.watch) void ctx.refreshWorld?.();
+      hudKey = '';
       const [id, moonId] = route.args;
       const planet = Object.hasOwn(PLANETS, id) ? bodies[id] : null;
       routeBody = planet?.moons?.find((moon) => moon.id === moonId) ?? planet;
-      if (!staged) ctx.hud.set({
-        crumb: !routeBody ? ['SOL'] : routeBody.parent ? [id.toUpperCase(), routeBody.id.toUpperCase()] : [id.toUpperCase()],
-        back: routeBody ? (routeBody.parent?.hash ?? ROOT) + routeQuery : null,
-        actions: routeBody?.moons ? [{ label: 'Moons', onClick: () => {
-          if (!transfer) startFlight(routeBody, true);
-        } }] : [],
-      });
+      followParam = route.query?.follow === '1';
+      const prevWatch = new URLSearchParams(previousQuery).get('watch');
+      const nextWatch = route.query?.watch ?? null;
+      if (!followParam || routeBody || staged || (shipFollow.on && prevWatch !== nextWatch)) releaseFollow();
+      if (!staged) {
+        hudKey = 'base';
+        ctx.hud.set(baseHudConfig());
+      }
       ephemeris(Date.now());
       if (!active && !staged) {
         active = true;
         attachInput();
       }
-      if (route.hash === automaticHash) {
-        automaticHash = null;
+      const wasAutomatic = route.hash === automaticHash;
+      automaticHash = null;
+      if (wasAutomatic) {
         if (routeBody && previous?.parent === routeBody) startFlight(routeBody, true);
       } else if (!same) {
         flight = null;
@@ -1007,9 +1456,16 @@ export async function create(ctx) {
           const final = openingFrame();
           setPose(final.center, final.rotation, final.distance);
         } else if (!openingMode) place(routeBody);
+      } else if (!routeBody && followParam && !transfer) {
+        // Into the map on a follow: ease straight from here onto the ship.
+        flight = null;
+        if (!shipFollow.on) shipFollow.pending = true;
       } else if (previous !== routeBody || transfer) {
+        heroOverride = null;
+        resetHeroOrbit();
         startFlight(routeBody, !!routeBody && previous?.parent === routeBody);
       }
+      if (followParam && !routeBody && !staged && !shipFollow.on) shipFollow.pending = true;
       beginOpening(openingMode);
       frame(lastStep);
       if (!staged && (previous !== routeBody || !same) && routeBody?.sites.length) {
@@ -1020,20 +1476,40 @@ export async function create(ctx) {
     },
     exit() {
       active = false;
+      stagedView = false;
       input?.abort();
       pointers.clear();
       hold.body = null;
       for (const body of planets) hideTag(body.tag);
       for (const body of moonBodies) hideTag(body.tag);
       for (const site of Object.values(regions)) hideTag(site.tag);
+      transit.hide();
+      refueling.globeGroup.visible = false;
+      refueling.heroGroup.visible = false;
+      refuelActive = false;
+      heroMode = false;
+      heroOverride = null;
+      heroBackdrop = null;
+      hudKey = '';
       automaticHash = null;
       endTransfer(false);
-      for (const atlas of Object.values(atlases)) atlas?.dispose();
+      releaseFollow();
+      followParam = false;
+      ctx.canvas.style.cursor = '';
       opening = null;
       fitted = false;
       flight = null;
     },
-    release() { ctx.disposeGraph(scene); ctx.disposeGraph(nearScene); },
+    release() {
+      // The planet maps outlive exit(): a scene kept warm for the next visit
+      // (a follow passes through here several times) must keep its globes.
+      for (const atlas of Object.values(atlases)) atlas?.dispose();
+      refueling.dispose();
+      transit.dispose();
+      ctx.disposeGraph(heroScene);
+      ctx.disposeGraph(scene);
+      ctx.disposeGraph(nearScene);
+    },
     resize(w, h) {
       const priorFit = routeBody ? orbitDistance(routeBody) : systemDistance();
       const priorMoonsFit = routeBody?.moons ? moonsDistance(routeBody) : null;
@@ -1042,7 +1518,9 @@ export async function create(ctx) {
       height = h;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      if (active && !flight && !transfer && !fitted && !opening) {
+      heroCamera.aspect = w / h;
+      heroCamera.updateProjectionMatrix();
+      if (active && !flight && !transfer && !fitted && !opening && !shipFollow.on) {
         if (Math.abs(wantedLogDistance - Math.log(priorFit)) < .015) {
           wantedLogDistance = Math.log(routeBody ? orbitDistance(routeBody) : systemDistance());
         } else if (priorMoonsFit && Math.abs(wantedLogDistance - Math.log(priorMoonsFit)) < .015) {
@@ -1059,8 +1537,17 @@ export async function create(ctx) {
           focus: focus?.id ?? null, route: routeBody?.id ?? null, radius: body.spec.radius,
           distance: Math.exp(logDistance), wanted: Math.exp(wantedLogDistance),
           busy: !!(flight || transfer || opening), fitted, width, height,
+          heroMode, refuelActive,
+          follow: followParam, shipFollow: shipFollow.on, followPending: shipFollow.pending, followBlend: shipFollow.blend,
+          center: center.toArray(), ship: shipFollow.on ? shipFollow.target.toArray() : null,
+          transitPhase: activeTransits.primary?.state?.subphase ?? null,
+          transitT: activeTransits.primary?.state?.t ?? null,
+          transitShips: activeTransits.items.length,
         };
       },
+      // Ships drawn last frame, in CSS px: [{ id, x, y }].
+      ships: () => transit.shipHits(),
+      view: () => view.toArray(),
       // Body-fixed unit vector of the ground under a pixel, or null off the disc.
       ground(x, y) {
         const body = focus ?? bodies.sun;
@@ -1098,7 +1585,9 @@ export async function create(ctx) {
         renderer.autoClear = true;
         // The distant pass can use the wider frustum because the local globe
         // gets its own depth range. Both passes share the rebased eye.
-        camera.near = Math.max(1000, Math.exp(logDistance) * .015);
+        camera.near = heroMode
+          ? Math.max(1000, bodies.earth.spec.radius * .05)
+          : Math.max(1000, Math.exp(logDistance) * .015);
         camera.far = Math.max(WORLD_FAR, eye.length() + 65 * AU_M);
         camera.updateProjectionMatrix();
         renderer.render(scene, camera);
@@ -1108,6 +1597,16 @@ export async function create(ctx) {
           const farExtent = nearBody.satellites?.group.visible ? nearBody.satellites.radius : extent;
           camera.near = Math.max(nearBody.spec.radius * .0001, (distance - extent) * .55);
           camera.far = distance + farExtent * 1.1;
+          if (refuelActive && nearBody === bodies.earth) {
+            const refuelExtent = nearBody.spec.radius * 2.4;
+            camera.near = Math.min(camera.near, heroMode ? nearBody.spec.radius * .008 : Math.max(1000, (distance - refuelExtent) * .45));
+            camera.far = Math.max(camera.far, distance + refuelExtent * 1.15);
+          }
+          if (transitState.approach && nearBody === bodies.mars) {
+            const ext = transitState.extent;
+            camera.near = Math.min(camera.near, Math.max(1, (distance - ext) * .55));
+            camera.far = Math.max(camera.far, distance + ext * 1.15);
+          }
           if (nearBody.moonOrbits?.visible) {
             camera.near = Math.min(camera.near, distance * .015);
             camera.far = distance + nearBody.moonExtent * 1.12;
@@ -1122,6 +1621,17 @@ export async function create(ctx) {
           renderer.autoClear = false;
           renderer.clearDepth();
           renderer.render(nearScene, camera);
+        }
+        if (refuelActive && heroMode && heroBackdrop) {
+          heroCamera.fov = camera.fov;
+          heroCamera.aspect = camera.aspect;
+          heroCamera.position.copy(heroBackdrop.heroCameraPos);
+          heroCamera.quaternion.copy(heroBackdrop.heroCameraQuat);
+          heroCamera.updateProjectionMatrix();
+          heroCamera.updateMatrixWorld();
+          renderer.autoClear = false;
+          renderer.clearDepth();
+          renderer.render(heroScene, heroCamera);
         }
       } finally {
         renderer.autoClear = oldAutoClear;

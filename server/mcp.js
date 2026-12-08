@@ -89,6 +89,9 @@ const HINTS = {
   missing_input: 'Transfer the required raw ores or intermediate feedstocks/fluids to this refinery before running the recipe.',
   not_refinery: 'Deploy a structure with an ISRU apparatus part, storage (hopper or tank), computer and starlink.',
   wrong_apparatus: 'Run this recipe on a refinery equipped with the matching apparatus type from catalog.recipes.',
+  nothing_to_launch: 'Load at least one Starship with landable cargo via manifest_add before calling ships_launch.',
+  launch_cooldown: 'Wait until next_salvo_at for your next 3-ship salvo to unlock; check ships_list for cooldown status.',
+  ship_in_transit: 'This Starship has launched and is in transit to Mars; its manifest and destination are locked.',
 };
 // A code that means something else when a machine stops with it (409) than when a design save is refused (507).
 const MACHINE_HINTS = {
@@ -146,7 +149,7 @@ function failure(error, args = {}, name) {
   const wait = error.retryAfter ?? (limited(error) ? WAITS[code] : undefined);
   const retry_after_s = wait === undefined ? undefined : Math.max(1, Math.ceil(wait));
   const hint = (error.status === 409 && MACHINE_HINTS[code]) || HINTS[code];
-  const value = { error: code, ...(field !== undefined && { field }), ...(reason !== undefined && { reason }),
+  const value = { error: code, ...(error.extra ?? {}), ...(field !== undefined && { field }), ...(reason !== undefined && { reason }),
     ...(error.detail !== undefined && { detail: error.detail }), ...(error.failures && { failures: error.failures }),
     ...(retry_after_s !== undefined && { retry_after_s }) };
   const line = [code, field, reason].filter((part) => part !== undefined).join(': ') +
@@ -296,7 +299,7 @@ export function mcpRefusal(body, error) {
 
 // The tools that change something. A POST that calls one is let in whatever the read budget
 // says (api.js): each is counted a minute as a write where it runs.
-export const MCP_WRITES = new Set(['design_save', 'design_publish', 'design_unpublish', 'design_delete', 'manifest_set_mode',
+export const MCP_WRITES = new Set(['design_save', 'design_publish', 'design_unpublish', 'design_delete', 'ships_launch', 'manifest_set_mode',
   'manifest_add', 'manifest_remove', 'site_choose', 'parcel_open', 'machine_command', 'program_set', 'program_stop',
   'pay', 'give', 'gift_accept', 'gift_decline', ...MARKET_WRITES, ...v3McpWriteNames()]);
 export const mcpWrite = (message) => message?.method === 'tools/call' && MCP_WRITES.has(message.params?.name);
@@ -420,15 +423,17 @@ export async function handleMcp(req, res, context) {
     // What a load change answers: what the ship now holds and what room is left. Where each piece
     // sits (hundreds of rows on a full ship) and the ship's constants are manifest_get's to give.
     const loaded = ({ placements, ship: { number, site }, ...rest }) => ({ ...rest, ship: { number, site }, placements_count: placements.length });
-    tool('ships_list', 'List your Starships: number, destination, load mode, manifest version and piece count; whether each has landed, when, and its plot; landing_plot (where it landed, or where it would land if the window closed now, with the nearest public reactor); kept (cargo left aboard at landing, with why) and transit (why a loaded ship did not land).', {},
+    tool('ships_list', 'List your current salvo Starships: number, salvo, status (loading, in_transit, landed, unused), destination, load mode, manifest version, piece count, launched_at and lands_at timestamps, landed status and plot, landing_plot (where it landed or its reserved/expected spot with the nearest public reactor), kept (cargo left aboard at landing), transit (why a loaded ship did not land), and top-level cooldown status for your next salvo.', {},
       () => result(game.ships(player)));
+    tool('ships_launch', 'Launch all currently loaded Starships (1-3 ships with landable cargo) in your active salvo immediately. Launched ships lock their manifests and arrive on Mars after transit_seconds (default 300 s); empty ships in the salvo are retired as unused, and a fresh salvo of 3 Starships unlocks after cooldown_days. Refused with nothing_to_launch if no ship has landable cargo, or launch_cooldown while waiting for your next salvo.', {},
+      write(async () => result(await game.launchSalvo(player))), false);
     tool('manifest_get', 'Read a Starship\'s cargo, load mode, packed placements and physical limits. After landing it also lists kept: cargo left aboard, with why.', { ship },
       ({ ship }) => game.manifest(player, ship, read('manifest'), result));
     tool('manifest_set_mode', 'Choose a full bay or six pallets. Unload all cargo before changing modes.', {
       mode: z.enum(MANIFEST_MODES).describe('bay: one cargo cylinder; pallets: six discs, slots 0-5'), ship,
     }, write(async ({ mode, ship }) => result(await game.setManifestMode(player, mode, ship))), false);
     const count = (what) => z.number().int().min(1).max(STARSHIP.max_pieces).optional().describe(what);
-    tool('manifest_add', `Add copies of a saved design to the selected slot, or to the ship with "any". The change is relative to what the ship holds when the call arrives. In pallet mode "any" puts all added copies in the first slot that fits. Limits are ${PALLET.max_pieces} pieces per pallet and ${STARSHIP.max_pieces} per ship, across all designs. plot_full means the copy would not fit on the ship's 120 m landing plot. The reply gives what is aboard, the mass and plot.more (how many more of each design would fit); manifest_get also gives where each piece sits. invalid_design means the saved design fails current validation. Use design_validate with its ID to see the errors. Use manifest_remove to unload copies already aboard when the manifest is open. Manifests change only while the launch window is open (world_status): after it closes a change answers window_closed, or ship_landed for a ship that has landed.`, {
+    tool('manifest_add', `Add copies of a saved design to the selected slot, or to the ship with "any". The change is relative to what the ship holds when the call arrives. In pallet mode "any" puts all added copies in the first slot that fits. Limits are ${PALLET.max_pieces} pieces per pallet and ${STARSHIP.max_pieces} per ship, across all designs. plot_full means the copy would not fit on the ship's 120 m landing plot. The reply gives what is aboard, the mass and plot.more (how many more of each design would fit); manifest_get also gives where each piece sits. invalid_design means the saved design fails current validation. Use design_validate with its ID to see the errors. Use manifest_remove to unload copies already aboard before launching via ships_launch. Refused with ship_in_transit after launch, launch_cooldown on an unused ship in cooldown, or ship_landed once landed.`, {
       design_id: id,
       count: count('Copies to add (default 1).'),
       qty: z.number().int().min(0).optional().describe('Older form: the absolute total within the selector. Prefer count; omit qty when using count.'),
@@ -437,7 +442,7 @@ export async function handleMcp(req, res, context) {
       const change = qty !== undefined && count === undefined ? { qty } : { add: count ?? 1, ...(qty !== undefined && { qty }) };
       return result(loaded(await game.setCargo(player, design_id, change, slot, ship, req)));
     }), false);
-    tool('manifest_remove', 'Remove copies of a design from the selected pallet slot or, by default, from the ship: count copies, or all of them when count is omitted. In pallet mode "any" removes from the highest slot first. Refused with window_closed or ship_landed once the launch window has closed.', {
+    tool('manifest_remove', 'Remove copies of a design from the selected pallet slot or, by default, from the ship: count copies, or all of them when count is omitted. In pallet mode "any" removes from the highest slot first. Refused with ship_in_transit after launch, launch_cooldown on an unused ship in cooldown, or ship_landed once landed.', {
       design_id: id, count: count('Copies to remove (default all).'), slot, ship,
     }, write(async ({ design_id, count, slot, ship }) =>
       result(loaded(await game.setCargo(player, design_id, count === undefined ? { qty: 0 } : { add: -count }, slot, ship, req)))), false);
@@ -446,7 +451,7 @@ export async function handleMcp(req, res, context) {
         const chosen = game.chooseSite(player, site, ship);
         return result({ player: { id: player.id, name: player.name }, ship: chosen.number, site: chosen.site });
       }), false);
-    tool('world_status', 'Read where the season stands: the launch window and its phase (open, closed, landed), what happens at the close (loaded ships land by themselves; there is no launch call), the sol length, each site\'s local solar hour, daylight and traits, player count and ships by destination. Times are ISO text with the same instant in Unix milliseconds (*_ms).', {},
+    tool('world_status', 'Read where the season stands: active in-transit salvos (transits) with arrival times and reserved spots, live launch_config (transit_seconds and cooldown_days), the launch window, sol length, each site\'s local solar hour, daylight and traits, player count and ships by destination. Times are ISO text with the same instant in Unix milliseconds (*_ms).', {},
       () => result(game.world()));
   }
 

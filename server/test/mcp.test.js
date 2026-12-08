@@ -163,7 +163,7 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
     'guide', 'catalog', 'design_validate', 'design_save', 'design_get', 'design_list',
-    'design_preview', 'design_publish', 'design_unpublish', 'design_delete', 'ships_list', 'manifest_get', 'manifest_add',
+    'design_preview', 'design_publish', 'design_unpublish', 'design_delete', 'ships_list', 'ships_launch', 'manifest_get', 'manifest_add',
     'manifest_remove', 'manifest_set_mode', 'site_choose', 'world_status',
     // The engine's default mode is founder: its reading tools, and none that give orders.
     'site_snapshot', 'site_changes', 'machine_get', 'terrain_scan', 'site_minerals', 'site_things', 'land_get',

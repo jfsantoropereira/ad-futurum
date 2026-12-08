@@ -44,8 +44,8 @@ test('world_status says the phase, what happens at close, the next window, the s
   // Every field from before is still there.
   for (const key of ['season', 'window', 'now', 'players', 'ships']) assert.ok(key in world, key);
   assert.equal(world.phase, 'open');
-  assert.match(world.landing.at_close, /lands by itself/);
-  assert.match(world.landing.at_close, /no launch call/);
+  assert.match(world.landing.at_close, /ships_launch/);
+  assert.match(world.landing.at_close, /transit_seconds/);
   assert.equal(world.landing.done, false);
   assert.equal(world.next_window, null);
   assert.match(world.next_window_reason, /only this window/);
@@ -149,8 +149,12 @@ test('a landed ship answers ship_landed to manifest_add, manifest_remove and sit
   assert.throws(() => game.chooseSite(player, 'korolev', 1), landed);
   // The same site again is refused too: nothing about a landed ship can be chosen.
   assert.throws(() => game.chooseSite(player, 'jezero', 1), landed);
-  // A ship still on Earth after the close is told the window has closed.
-  await assert.rejects(() => game.setCargo(player, box.id, { add: 1 }, 'any', 2), { status: 409, message: 'window_closed' });
+  // An unlaunched ship in the active salvo stays editable with no global window_closed lockout,
+  // and locks with ship_in_transit once launched.
+  const loaded = await game.setCargo(player, box.id, { add: 1 }, 'any', 2);
+  assert.equal(loaded.items[0].qty, 1);
+  await game.launchSalvo(player);
+  await assert.rejects(() => game.setCargo(player, box.id, { add: 1 }, 'any', 2), { status: 409, message: 'ship_in_transit', field: 'ship' });
 });
 
 test('a ship says where it would land now and where it landed, with the nearest public reactor; sites say how they differ (A6)', async (t) => {
@@ -175,7 +179,7 @@ test('a ship says where it would land now and where it landed, with the nearest 
         continue;
       }
       assert.equal(plot.status, 'expected');
-      assert.match(plot.note, /if the window closed now/);
+      assert.match(plot.note, /if launched now/);
       assert.deepEqual({ spot: plot.spot, site: plot.site, rect: plot.rect }, planned.get(id));
       assert.deepEqual(plot.centre, [(plot.rect[0] + plot.rect[2]) / 2, (plot.rect[1] + plot.rect[3]) / 2]);
       assert.equal(plot.side_m, 120);

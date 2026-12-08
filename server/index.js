@@ -98,7 +98,7 @@ export async function startServer({
       ...(landingAt !== null && { landingAt }),
     });
     market.attach(stage);
-    landing = makeLanding({ store, world: stage, env, clock: stage.time });
+    landing = makeLanding({ store, world: stage, env, clock: stage.time, ...(worldProviders && { terrain: worldProviders }) });
     if (landing.enabled && !stage.enabled) console.warn('landing: ADF_LANDING=on but the world is off; nothing lands');
     else landing.start();
     app.use('/content', express.static(path.join(root, 'content')));

@@ -229,9 +229,14 @@ export function createSky() {
   group.add(starPivot);
 
   const state = skyAt(30);
+  state.highAtm = 0;
   const m4 = new THREE.Matrix4();
   const fogColor = new THREE.Color();
   const tmp = new THREE.Vector3();
+  const upperZen = new THREE.Color('#02030c');
+  const upperHorDay = new THREE.Color('#141122');
+  const upperHorNight = new THREE.Color('#060916');
+  const upperHor = new THREE.Color();
 
   return {
     group, uniforms, state, fogColor,
@@ -273,7 +278,7 @@ export function createSky() {
       }
       dome.material = lookDome;
     },
-    update(sun, camera, lat, look = null) {
+    update(sun, camera, lat, look = null, altM = 0) {
       skyAt(sun.elevation, state);
       uniforms.uSunDir.value.set(...sun.dir).normalize();
       uniforms.uZenith.value.copy(state.zenith);
@@ -306,6 +311,25 @@ export function createSky() {
         saturate(uniforms.uHorizon.value, 1 + (k.saturation - 1) * day);
         uniforms.uSkyStep.value = k.steps;
         uniforms.uSkyGlow.value = k.glow;
+      }
+      // Thin upper Martian atmosphere (2.4 km -> 21.4 km): zenith deepens to space-edge indigo-black
+      // with stars, horizon darkens to a thin twilight limb, and atmospheric haze thins out cleanly.
+      const alt = Number.isFinite(altM) ? Math.max(0, altM) : 0;
+      const uAlt = Math.min(1, Math.max(0, (alt - 2400) / 19000));
+      const high = uAlt > 0 ? smooth(0, 1, Math.pow(uAlt, 0.5)) : 0;
+      state.highAtm = high;
+      if (high > 0.001) {
+        // Linear RGB lerp needs a steeper perceptual weight so midday peach darkens to true upper-atmosphere indigo
+        const zenMix = Math.min(0.99, Math.pow(high, 0.42));
+        const horMix = Math.min(0.96, Math.pow(high, 0.48));
+        upperHor.copy(upperHorNight).lerp(upperHorDay, state.day);
+        uniforms.uZenith.value.lerp(upperZen, zenMix);
+        uniforms.uHorizon.value.lerp(upperHor, horMix);
+        uniforms.uGlowAmt.value *= 1 - high * 0.85;
+        uniforms.uSkyGlow.value *= 1 - high * 0.80;
+        uniforms.uFogDensity.value *= 1 - high * 0.80;
+        starU.uAlpha.value = Math.max(starU.uAlpha.value, smooth(0.18, 0.78, high) * 0.94);
+        fogColor.copy(uniforms.uHorizon.value);
       }
     },
   };

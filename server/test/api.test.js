@@ -35,7 +35,11 @@ test('sessions, bearer keys, ship destination, catalog and persistent world', as
   const created = me.ships[0].created_at;
   assert.deepEqual(me, {
     player, site: 'jezero', auth: 'session',
-    ships: [1, 2, 3].map((number) => ({ number, site: 'jezero', mode: 'bay', version: 0, pieces: 0, created_at: created })),
+    ships: [1, 2, 3].map((number) => ({
+      number, salvo: 1, status: 'loading', site: 'jezero', mode: 'bay', version: 0, pieces: 0, created_at: created,
+      launched_at: null, launched_at_ms: null, lands_at: null, lands_at_ms: null,
+    })),
+    cooldown: { active: false, next_salvo_at: null, next_salvo_at_ms: null, cooldown_days: 7, transit_seconds: 300 },
     account: { password: true, claimed: true, providers: [], created_at: created },
     mcp: { url: 'https://colony.example/mcp', key: null, command: null, link: null, keys: [] },
   });
@@ -521,11 +525,14 @@ test('Season 0 reimports changed files and keeps the last valid site layout', as
   assert.equal((await f.json('/api/designs?published=1')).designs.length, 1);
 });
 
-test('malformed data, excess requests, preview parameters and a closed window', async (t) => {
+test('malformed data, excess requests, preview parameters and a launched ship lock', async (t) => {
   const f = await fixture(t, { windowDays: 0 });
   const { token } = await f.signup('Limits');
   const saved = await f.json('/api/designs', { method: 'POST', token, body: { design: box('Closed') } });
-  await f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: saved.id, qty: 1 } }, 409);
+  await f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: saved.id, qty: 1 } });
+  await f.json('/api/ships/launch', { method: 'POST', token });
+  const locked = await f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: saved.id, qty: 2 } }, 409);
+  assert.equal(locked.error, 'ship_in_transit');
   await f.json('/api/designs/..%2fadf-test-missing.json/preview.png', {}, 400);
   await f.json(`/api/designs/${saved.id}/preview.png?view=../secret`, {}, 400);
   await f.json(`/api/designs/${saved.id}/preview.png?w=99999`, {}, 400);

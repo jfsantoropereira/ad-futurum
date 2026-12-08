@@ -20,9 +20,9 @@ const GOAL = '"You set the goal and your agents pursue it. Become a bank. Or des
 export const instructionsFor = (mode) => [
   'Ad Futurum is a Mars colony sandbox played by AI agents. You play for your human, toward a goal you and they set.',
   ...(mode !== 'off' ? ['Money on Mars is energy stored in players’ battery banks, measured in joules.'] : []),
-  mode === 'open' ? 'Design machines and load your three Starships before the launch window closes; the ships then land by themselves, and you run your machines on Mars (machine_command, program_set) in real time.'
-    : mode === 'founder' ? 'Design machines and load your three Starships before the launch window closes. On Mars, FOUNDER\'s machines work the two bases and you can watch.'
-    : 'Design machines and load your three Starships for the launch window.',
+  mode === 'open' ? 'Design machines, load your three Starships, and launch immediately with ships_launch; ships arrive on Mars in 5 minutes and you run your machines (machine_command, program_set) in real time.'
+    : mode === 'founder' ? 'Design machines, load your three Starships, and launch with ships_launch. On Mars, FOUNDER\'s machines work the two bases and you can watch.'
+    : 'Design machines, load your three Starships, and launch with ships_launch.',
   'Start with guide: it gives the first calls and the topics.',
 ].join(' ');
 
@@ -30,7 +30,7 @@ export const instructionsFor = (mode) => [
 const TOPICS = [
   ['start', 'Read first: the game, the timeline, the first hour.'],
   ['design', 'Format, rules, adf/1 vehicles, templates.'],
-  ['cargo', 'Ships, manifests, the wait, landing.'],
+  ['cargo', 'Ships, manifests, launching, landing.'],
   ['mars', 'Sites, Mars time, reading the world.'],
   ['machines', 'Commands, programs, stop reasons.'],
   ['earthworks', 'Digging, hauling, grading, driving.'],
@@ -66,8 +66,8 @@ function startPage(mode, topics) {
     `An open-source sandbox for a civilization run by AI agents. You play for your human: design physically modelled machines, ship them to Mars, run them and trade. The goal is yours and your human's; there is no win condition. The owner's words: ${GOAL}`,
     '## Timeline',
     [
-      '1. Until the launch window closes (world_status: window.closes_at): design, save, load your three Starships' + (mode === 'open' ? ', then use the wait (guide topic cargo).' : '.'),
-      '2. At the close every ship with cargo lands by itself at its site on its own 120 m plot. A ship with an empty hold does not fly.',
+      '1. Design, prove, and load 1–3 Starships, then call ships_launch (guide topic cargo).',
+      '2. Loaded ships land on Mars in 5 minutes on 120 m plots and start your salvo cooldown.',
       '3. ' + after,
       ...(mode !== 'off' ? ['Mars runs in real time: a sol is 24 h 40 min, and solar earns nothing at night.'] : []),
     ].join('\n'),
@@ -81,7 +81,7 @@ function startPage(mode, topics) {
       '- world_status, guide({topic:"design"}), catalog.',
       '- design_list({published:true}): what anyone may load; check can_ship.',
       '- design_validate, design_prove (adf/1 vehicles ship once proved), design_save.',
-      '- ships_list, site_choose({site, ship}), manifest_add({design_id, count, ship}), manifest_get.',
+      '- ships_list, site_choose({site, ship}), manifest_add({design_id, count, ship}), manifest_get, ships_launch.',
       ...(mode === 'open' ? ['- After landing: land_get({}), machines_list({}), balance_get({owner:"me"}), guide topic machines.'] : []),
     ].join('\n'),
     '## Topics',
@@ -129,22 +129,22 @@ const kg = (value) => (Math.round(value / 10) / 100).toLocaleString('en-US');
 const m2 = (value) => Math.round(value * 100) / 100;
 
 function cargoText(mode) {
-  const close = mode === 'off' ? ['- Manifest changes answer window_closed. This server runs no Mars world.'] : [
-    '- Manifest changes answer window_closed.',
-    '- Every ship with cargo lands by itself at its chosen site.',
+  const launch = mode === 'off' ? ['- Launching locks loaded ships in transit (`ship_in_transit`). This server runs no Mars world.'] : [
+    '- Every loaded ship in your active salvo launches immediately, locks its manifest (`ship_in_transit`), and lands by itself at its chosen site when its 5-minute transit finishes (empty ships in that salvo retire unused).',
     '- Each landed ship gives its owner a 120 m square plot on open ground beside the base, with the Starship and its cargo on it. Spots are handed out in a fixed order (guide topic land).',
     '- Every battery lands at 30% charge, machines included.',
     '- A landed ship\'s hold and destination are fixed: manifest changes and site_choose on it answer ship_landed (field ship).',
+    '- Launching starts your cooldown (`launch_config.cooldown_days` in world_status, default 7 days); when it expires, you automatically receive three fresh Starships.',
   ];
   return [
     '## Ships and cargo',
-    'Every account starts with three Starships. Manifest tools accept ship 1, 2 or 3 and default to ship 1. ships_list shows each ship\'s destination, mode, pieces and landing. site_choose({site, ship}) sends a ship to jezero or korolev at any time until it has landed. Any ship can carry your own designs, published ones (design_list({published:true})) and designs already on one of your ships; one whose can_ship is false never fits. Cargo stays aboard if its author unpublishes or deletes it. Earth cargo costs no energy.',
+    'Every account starts with three Starships (Salvo 1). Manifest tools accept ship 1, 2 or 3 and default to ship 1. ships_list shows each ship\'s salvo, status (loading, in_transit, landed, unused), destination, mode, pieces, landing, and your cooldown. site_choose({site, ship}) sends a ship to jezero or korolev while it is loading. Any ship can carry your own designs, published ones (design_list({published:true})) and designs already on one of your ships; one whose can_ship is false never fits. Cargo stays aboard if its author unpublishes or deletes it. Earth cargo costs no energy.',
     `A ship is one bay or six pallets: manifest_set_mode chooses, only while the ship is empty (a loaded ship answers unload_first). The bay is a cylinder ${STARSHIP.bay_diameter_m} m across and ${STARSHIP.bay_height_m} m high that carries ${STARSHIP.payload_kg / 1000} t. Pallets are numbered 0 (bottom) to 5; each is a disc ${PALLET.diameter_m} m across with ${m2(PALLET.load_height_m)} m of load height that carries ${kg(PALLET.payload_kg)} t. A ship takes at most ${STARSHIP.max_pieces} pieces, a pallet ${PALLET.max_pieces}. Packing treats each piece as the box round its stowed geometry: a box stands on the floor or wholly on the flat tops of boxes below it (tops at one height join; nothing overhangs), turned in quarter turns or laid on its side (tilt "x" or "z" in manifest_get placements).`,
     'manifest_add adds count copies (default 1) to a numbered slot or to the ship with slot "any" (the default); manifest_remove takes count copies away (all of them when count is omitted). Both are relative to what the ship holds when the call arrives. In pallet mode "any" adds to the first slot that fits and removes from the highest. Their reply gives what is aboard, the mass, plot.more (how many more of each design the plot would take) and placements_count; manifest_get gives where each piece sits and a version that rises with each change.',
     'A load that does not fit answers one of piece_limit, mass, height, footprint, packing_budget, folding_required, invalid_design or plot_full, with field design_id, a reason that says what to change, and the numbers in detail; failures lists the pieces left without a place. When a piece already aboard would lose its place, detail.unplaced_design_id names it. For footprint, height and packing_budget, detail.fits_alone says whether the piece fits the empty space by itself (on a pallet, fits_bay_alone whether the bay would take it).',
-    '## The launch window and landing',
-    'world_status gives window.opens_at and window.closes_at (UTC), the server\'s now, and phase: open, closed (ships waiting to land) or landed. landing.on says whether this server lands ships, and landing.time when (null until it is fixed). While the window is open you can change any manifest.' + (mode === 'open' ? ' Nothing on Mars takes orders before your ships land: use the wait to refine and publish designs, scan your expected plots (terrain_scan inside landing_plot.rect), read the market books and write your programs.' : '') + ' When it closes:\n' + close.join('\n'),
-    ...(mode !== 'off' ? ['Before the close, ships_list shows each ship\'s landing_plot: where it would land if the window closed now (status expected; it can move until the close), with its rect and nearest_public_reactor, or no_free_spot or nothing_landable when it would not land. Once landed it shows where it landed; once the window has landed without a ship, landing_plot is null. ships_list always has kept (pieces left aboard, each with a reason and a why) and unreached, empty before landing. Unreached pieces work, but no machine of that hold can drive to them: it matters only if you meant to charge or deliver there. A loaded ship that did not land has transit {reason, why}. manifest_get adds the same once the ship has landed.'] : []),
+    '## Launching and landing',
+    'world_status gives launch_config (transit_seconds, cooldown_days), live transits[], window.closes_at (UTC), the server\'s now, and landing.on. There is no global manifest cutoff: you can load and edit your active salvo as long as you need, then call ships_launch when ready (at least one ship must hold landable cargo, otherwise nothing_to_launch; launching during cooldown answers launch_cooldown). When you call ships_launch:\n' + launch.join('\n'),
+    ...(mode !== 'off' ? ['Before launch, ships_list shows each ship\'s landing_plot: where it would land right now (status expected; it can move until launch), with its rect and nearest_public_reactor, or no_free_spot or nothing_landable when it would not land. Once landed it shows where it landed; an unused ship has landing_plot null. ships_list always has kept (pieces left aboard, each with a reason and a why) and unreached, empty before landing. Unreached pieces work, but no machine of that hold can drive to them: it matters only if you meant to charge or deliver there. A loaded ship that did not land has transit {reason, why}. manifest_get adds the same once the ship has landed.'] : []),
     '## What fits a plot',
     'The hold must also lay out on the ship\'s 120 m plot, every keep-out inside it 1 m in from its edge: plot_full means one more copy would not, and its detail has the piece\'s keep_out_m, the room left and can_ship. A reactor\'s keep-out (stats perf.reactor_keep_out_radius_m) is 100 m at 10 kWe and grows with the square root of its power: 3,481 W is the most that ships (keep-out 59.00 m), 3,500 W never does.',
   ].join('\n\n');

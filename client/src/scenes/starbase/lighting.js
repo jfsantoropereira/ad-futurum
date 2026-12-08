@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createLighting } from '../../gfx/light.js';
 import { LOOKS } from '../../gfx/looks.js';
+import { SKY_GLSL } from './sky.js';
 
 const EARTH = {
   ...LOOKS.ac,
@@ -15,19 +16,24 @@ const EARTH = {
   ink: { ...LOOKS.ac.ink, near: 280, far: 980 },
 };
 
+// Haze takes the colour of the sky behind the fragment (sky.js), for the
+// camera's height: from altitude the ground below sinks into the hazy blue
+// of the sea seen through the air, not into the sky above the limb.
 const HAZE = /* glsl */`
   uniform vec3 uCoastMid;
   uniform vec3 uCoastZen;
   uniform vec3 uCoastAnti;
   uniform vec3 uCoastHor;
   uniform vec3 uCoastGlow;
+  uniform vec2 uCoastAlt;
+  ${SKY_GLSL}
   vec3 adfHazeColor(vec3 d) {
+    float alt = uCoastAlt.x;
+    vec3 sky = coastSkyAt(d, uCoastZen, uCoastMid, uCoastHor, uCoastAnti, uCoastGlow, uLSunDir, alt, uCoastAlt.y);
+    if (alt < 0.6) return sky;
     float side = 0.5 + 0.5 * dot(normalize(d.xz + 1e-5), normalize(uLSunDir.xz + 1e-5));
-    vec3 low = mix(uCoastAnti, uCoastHor, side * side);
-    float h = pow(clamp(d.y, 0.0, 1.0), 0.42);
-    vec3 sky = h < 0.42 ? mix(low, uCoastMid, h / 0.42) : mix(uCoastMid, uCoastZen, (h - 0.42) / 0.58);
-    float glow = pow(max(dot(d, uLSunDir), 0.0), 11.0) * (1.0 - smoothstep(0.0, 0.55, d.y));
-    return mix(sky, uCoastGlow, glow * 0.68);
+    vec3 earth = coastEarth(1.0, side, mix(uCoastAnti, uCoastHor, side * side), alt, uCoastAlt.y);
+    return mix(sky, earth, 1.0 - smoothstep(0.0, 0.3, d.y));
   }`;
 
 // A small world-space grid points to four luminaires per cell and height
@@ -65,6 +71,7 @@ const FLOOD = /* glsl */`
 
 export function createCoastLighting() {
   const atmosphere = Object.fromEntries(['uCoastMid', 'uCoastZen', 'uCoastAnti', 'uCoastHor', 'uCoastGlow'].map((name) => [name, { value: new THREE.Color() }]));
+  atmosphere.uCoastAlt = { value: new THREE.Vector2(0, 1) };
   const rig = createLighting({ hazeGLSL: HAZE, hazeUniforms: atmosphere });
   const look = { ...EARTH, shadow: { ...EARTH.shadow } };
   rig.setLook(look);
@@ -75,6 +82,7 @@ export function createCoastLighting() {
   const sources = new THREE.DataTexture(lampData, MAX_LAMPS, 2, THREE.RGBAFormat, THREE.FloatType);
   const materials = new WeakSet();
   let targetsReady = false;
+  let hazeBase = rig.uniforms.uLHaze.value.x;
 
   function floodMaterial(material, strength, ground) {
     if (materials.has(material)) return material;
@@ -111,6 +119,15 @@ ${FLOOD}`)
       rig.render(renderer, scene, camera);
     },
     invalidate: rig.invalidate,
+    /** Shadow and contact map redraw counts (for tests). */
+    stats: rig.stats,
+    /** Camera height in km for the haze colour (0: the ground look). */
+    setAltitude(km) {
+      atmosphere.uCoastAlt.value.x = km;
+      // From height the site is tens of km away: thicken the haze so the
+      // far ground sinks fully into the sea drawn on the sky dome.
+      rig.uniforms.uLHaze.value.x = hazeBase * Math.min(6, 1 + km * 0.25);
+    },
     ground(source) { return floodMaterial(rig.lit(source, 'ground'), 1, true); },
     haze(shader, world) { rig.patch(shader, { kind: 'unlit', world }); },
     adopt(root, options) {
@@ -161,8 +178,11 @@ ${FLOOD}`)
       atmosphere.uCoastHor.value.copy(L.hor);
       atmosphere.uCoastGlow.value.copy(L.glow);
       night.value = L.night;
+      atmosphere.uCoastAlt.value.y = 1 - L.night;
       look.shadow.strength = 0.35 + 0.65 * THREE.MathUtils.smoothstep(elevation, 1, 9);
       rig.setEnv({ sunDir, elevation, zenith: L.zen, horizon: L.hor, ground: sand, day: 1 - L.night });
+      hazeBase = rig.uniforms.uLHaze.value.x;
+      rig.uniforms.uLHaze.value.x = hazeBase * Math.min(6, 1 + atmosphere.uCoastAlt.value.x * 0.25);
       rig.uniforms.uLSky.value.multiplyScalar(1 + 1.6 * moonlight);
       rig.uniforms.uLBounce.value.multiplyScalar(1 + .9 * moonlight);
     },

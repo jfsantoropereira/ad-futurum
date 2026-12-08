@@ -5,6 +5,7 @@
 import * as THREE from 'three';
 import { STARSHIP, PALLET } from '@shared/constants.js';
 import { toon, PALETTE } from '../../gfx/toon.js';
+import { STARSHIP_V3 } from '../../gfx/starshipV3.js';
 
 const PAPER = new THREE.Color(PALETTE.paper);
 const ACCENT = new THREE.Color(PALETTE.accent);
@@ -25,6 +26,38 @@ function cylinderLines(R, H, rings, uprights, seg = 96) {
   return new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
 }
 
+/**
+ * Starship V3 inner bulkhead reference ring (r = STARSHIP_V3.BAY.innerR) and
+ * subtle leeward bay-door cutout tick marks at ±STARSHIP_V3.BAY.doorHalfRad.
+ */
+function v3BayReferenceLines(legalR, H, levels) {
+  const pts = [];
+  const innerR = STARSHIP_V3.BAY.innerR;
+  const doorHalf = STARSHIP_V3.BAY.doorHalfRad;
+  const seg = 96;
+  // Base and top inner bulkhead clearance rings (4.15 m) outside the 4.0 m legal payload wall
+  for (const y of [0.004, H]) {
+    for (let i = 0; i < seg; i++) {
+      const a0 = (i / seg) * Math.PI * 2, a1 = ((i + 1) / seg) * Math.PI * 2;
+      pts.push(Math.cos(a0) * innerR, y, Math.sin(a0) * innerR, Math.cos(a1) * innerR, y, Math.sin(a1) * innerR);
+    }
+  }
+  // Leeward V3 bay-door jamb uprights and radial clearance ticks at ±doorHalfRad (centered on +X)
+  for (const sgn of [-1, 1]) {
+    const a = sgn * doorHalf;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    pts.push(ca * innerR, 0.004, sa * innerR, ca * innerR, H, sa * innerR);
+    for (const y of [0.004, ...levels, H]) {
+      pts.push(ca * legalR, y, sa * legalR, ca * (innerR + 0.14), y, sa * (innerR + 0.14));
+    }
+  }
+  // Short leeward centreline orientation tick at angle 0 (+X)
+  for (const y of [0.004, H]) {
+    pts.push(innerR, y, 0, innerR + 0.24, y, 0);
+  }
+  return new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+}
+
 /** The pallet deck: honeycomb disc with a darker reinforced rim. */
 export function palletDeck() {
   const { radius: R, deck: T } = ENVELOPES.pallet;
@@ -41,6 +74,7 @@ export function createEnvelope() {
   const group = new THREE.Group();
   const lineMat = new THREE.LineBasicMaterial({ color: PAPER, transparent: true, opacity: 0.55, depthWrite: false });
   const faintMat = new THREE.LineBasicMaterial({ color: PAPER, transparent: true, opacity: 0.2, depthWrite: false });
+  const v3Mat = new THREE.LineBasicMaterial({ color: PAPER, transparent: true, opacity: 0.16, depthWrite: false });
 
   const P = ENVELOPES.pallet, B = ENVELOPES.bay;
   const pallet = new THREE.Group();
@@ -57,6 +91,7 @@ export function createEnvelope() {
   for (let k = 1; k < PALLET.count; k++) levels.push(k * PALLET.pitch_m);
   bLines.add(new THREE.LineSegments(cylinderLines(B.radius, B.height, [0.004, B.height], 0), lineMat));
   bLines.add(new THREE.LineSegments(cylinderLines(B.radius, B.height, levels, 24), faintMat));
+  bLines.add(new THREE.LineSegments(v3BayReferenceLines(B.radius, B.height, levels), v3Mat));
   bay.add(bLines);
   group.add(pallet, bay);
   group.traverse((o) => { o.raycast = () => {}; if (o.isLine) { o.userData.adfSkip = true; o.renderOrder = 3; } });
@@ -89,9 +124,10 @@ export function createEnvelope() {
 
   function colour() {
     const c = bad || flash > 0 ? ACCENT : PAPER;
-    lineMat.color.copy(c); faintMat.color.copy(c);
+    lineMat.color.copy(c); faintMat.color.copy(c); v3Mat.color.copy(c);
     lineMat.opacity = (bad || flash > 0 ? 0.9 : 0.55) * k;
     faintMat.opacity = (bad || flash > 0 ? 0.45 : 0.2) * k;
+    v3Mat.opacity = (bad || flash > 0 ? 0.32 : 0.16) * k;
   }
 
   return {
@@ -136,7 +172,7 @@ export function createEnvelope() {
       deck.scale.set(0.85 + 0.15 * k, 1, 0.85 + 0.15 * k);
       deck.visible = pallet.visible && k > 0.3;
       colour();
-      if (flash > 0 && !blink) { lineMat.color.copy(PAPER); faintMat.color.copy(PAPER); }
+      if (flash > 0 && !blink) { lineMat.color.copy(PAPER); faintMat.color.copy(PAPER); v3Mat.color.copy(PAPER); }
     },
   };
 }

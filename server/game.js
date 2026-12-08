@@ -11,7 +11,7 @@ import { summaryOf } from './storage.js';
 import { packLoad, PALLET_LOAD, pieceCount } from '../shared/packer.js';
 import { PROVING_COURSE_VERSION } from '../shared/terrain/proving-ground.js';
 import { worldMode } from './world-mode.js';
-import { expectedSpots, LANDING, landingSites, MAX_KEEP_OUT_M, nearestReactor, neverFitsPlot, plotAlone, plotRoom, requirePlotRoom } from './landing.js';
+import { expectedSpots, LANDING, landingSites, MAX_KEEP_OUT_M, nearestReactor, neverFitsPlot, plotAlone, plotRoom, requirePlotRoom, wakeLanding } from './landing.js';
 
 const owner = (row) => ({ id: row.owner_id, name: row.owner_name });
 // Season 0 shipped Kestrel disassembled. This revision has no stowed geometry for it.
@@ -51,7 +51,7 @@ function packedLoad(cargo, slot, shipOverLimit) {
 function manifestView(ship, { mode, version, site }, loads) {
   const failures = loads.flatMap((load) => load.failures);
   return {
-    mode, version, ship: { ...STARSHIP, number: ship.number, site, pallet: PALLET },
+    mode, version, ship: { ...STARSHIP, id: ship.id, number: ship.number, salvo: ship.salvo ?? 1, site, pallet: PALLET },
     items: loads.flatMap((load) => load.items),
     placements: loads.flatMap((load) => load.placements),
     mass_kg: loads.reduce((sum, load) => sum + load.mass_kg, 0),
@@ -153,7 +153,7 @@ function record(row) {
 const isoMs = (text) => text == null ? null : Date.parse(text);
 const isoOf = (ms) => ms == null ? null : new Date(ms).toISOString();
 
-const AT_CLOSE = 'When the window closes, every ship with something landable in its hold lands by itself on a plot of its own at its site; there is no launch call. A ship with nothing landable does not fly. Manifests cannot change after the close.';
+const AT_CLOSE = 'Load 1-3 Starships with landable cargo and launch your salvo immediately via POST /api/ships/launch (or MCP ships_launch). Launched ships land on Mars after transit_seconds (default 300 s), and a fresh salvo of 3 Starships unlocks after cooldown_days.';
 
 // The sun at a site crosses the horizon at most twice a sol; a polar site may not at all.
 // Searched two sols ahead: just after a sunrise the next one is about a sol away, give
@@ -369,6 +369,7 @@ export function makeGame(store, events, publicUrl, capacity = null,
   }
 
   function me({ player: { id, name }, token, kind, scope }) {
+    store.ensureActiveSalvo?.(id);
     const account = store.account(id);
     const ships = store.ships(id);
     // A key can never be read back. A caller holding a key (agent or legacy) gets
@@ -377,6 +378,7 @@ export function makeGame(store, events, publicUrl, capacity = null,
     if (scope === 'account') mcp.keys = store.keys(id);
     return {
       player: { id, name }, site: ships[0]?.site ?? null, ships, auth: kind,
+      cooldown: store.playerCooldown?.(id) ?? null,
       account: { password: account.password, claimed: account.claimed, providers: account.providers, created_at: account.created_at },
       mcp,
     };
@@ -411,11 +413,8 @@ export function makeGame(store, events, publicUrl, capacity = null,
   const windowReport = () => store.landingWindow?.(store.windowClosesAt?.() ?? store.world().window.closes_at) ?? null;
 
   /**
-   * Where a ship has landed, or where it would land if the window closed now.
-   * `status`: 'landed'; 'expected' (spot order is sign-up rounds: every player's
-   * first loaded ship, then seconds, then thirds, so it can still move until the
-   * close); 'no_free_spot' (none would be left); 'nothing_landable' (the hold has
-   * nothing that can land, so it takes no spot); 'unknown' (not worked out here).
+   * Where a ship has landed, or where it would land if it arrived now.
+   * `status`: 'landed'; 'expected'; 'no_free_spot'; 'nothing_landable'; 'unknown'.
    */
   function landingPlot(ship, landing, expected, id, open) {
     const at = (site, spot, rect) => {
@@ -424,19 +423,47 @@ export function makeGame(store, events, publicUrl, capacity = null,
     };
     if (landing) return { status: 'landed', ...at(landing.site, landing.spot, landing.rect),
       ...(landing.recording && { note: 'landed; the record of its landing is still being written' }) };
+    if (ship.status === 'unused') return null;
     if (!open) return null;
     if (!expected) return { status: 'unknown', site: ship.site };
     if (!expected.has(id)) return { status: 'nothing_landable', site: ship.site };
     const spot = expected.get(id);
     if (!spot) return { status: 'no_free_spot', site: ship.site };
     return { status: 'expected', ...at(ship.site, spot.spot, spot.rect),
-      note: 'if the window closed now; moves as ships are loaded, unloaded or sent elsewhere before the close' };
+      note: ship.status === 'in_transit'
+        ? 'reserved landing spot for this in-transit ship'
+        : 'expected spot if launched now; moves as other ships launch or land first' };
   }
 
   const landedRefusal = (number) => refusal(409, 'ship_landed', { field: 'ship',
     reason: 'the ship has landed; its hold and destination are fixed', detail: { ship: number } });
 
+  const inTransitRefusal = (number) => refusal(409, 'ship_in_transit', { field: 'ship',
+    reason: 'the ship has launched and is in transit to Mars; its hold and destination are locked', detail: { ship: number } });
+
+  const cooldownRefusal = (cooldown) => {
+    const error = refusal(409, 'launch_cooldown', {
+      reason: `salvo cooldown active; next salvo available at ${cooldown.next_salvo_at}`,
+      detail: { next_salvo_at: cooldown.next_salvo_at, next_salvo_at_ms: cooldown.next_salvo_at_ms, cooldown_days: cooldown.cooldown_days },
+    });
+    error.extra = { next_salvo_at: cooldown.next_salvo_at, next_salvo_at_ms: cooldown.next_salvo_at_ms, cooldown_days: cooldown.cooldown_days };
+    return error;
+  };
+
+  function requireEditableShip(player, ship) {
+    if (store.shipLanded?.(ship.id)) throw landedRefusal(ship.number);
+    if (store.shipInTransit?.(ship.id)) throw inTransitRefusal(ship.number);
+    const latest = store.ship(player.id, ship.number);
+    if (latest?.id === ship.id && latest.status === 'unused') {
+      const cooldown = store.playerCooldown?.(player.id);
+      if (cooldown?.active) throw cooldownRefusal(cooldown);
+      throw refusal(409, 'ship_unused', { field: 'ship',
+        reason: 'this ship was left empty when its salvo launched', detail: { ship: ship.number } });
+    }
+  }
+
   function findShip(player, value) {
+    store.ensureActiveSalvo?.(player.id);
     const number = shipNumber(value);
     const ship = store.ship(player.id, number);
     if (!ship) throw new ApiError(404, 'no_ship');
@@ -485,10 +512,7 @@ export function makeGame(store, events, publicUrl, capacity = null,
       if (store.suspended(player.id)) throw new ApiError(401, 'auth_required');
       let changed = false;
       const next = store.transaction(() => {
-        // A ship that has landed has flown: its hold is the record of what it carried.
-        // Checked first: after landing the window is closed too, and landed is the reason that lasts.
-        if (store.shipLanded?.(ship.id)) throw landedRefusal(ship.number);
-        if (!store.manifestIsOpen()) throw new ApiError(409, 'window_closed');
+        requireEditableShip(player, ship);
         const { mode, version, site, cargo } = store.manifest(ship.id);
         const result = change(mode, cargo);
         // a request that leaves the ship as it was keeps its version and sends no event
@@ -524,9 +548,18 @@ export function makeGame(store, events, publicUrl, capacity = null,
     return { id, stats, ...shipCheck(id) };
   }
 
+  function hasLandableCargo(cargo) {
+    const activeRows = cargo.filter(({ qty }) => qty > 0);
+    if (!activeRows.length) return false;
+    const room = plotRoom(store, activeRows);
+    if (room) return room.placed > 0;
+    return loadCargo(activeRows).some((item) => item.reason === undefined);
+  }
+
   return {
     me,
     ships(player) {
+      store.ensureActiveSalvo?.(player.id);
       const rows = store.ships(player.id).map((ship) => ({ ship, id: store.ship(player.id, ship.number).id }));
       // A ship whose plot the world holds but whose record is not written yet (an interrupted landing) has landed too.
       const inWorld = new Map((store.worldPlots?.(player.id) ?? []).map((plot) => [plot.ship_id, plot]));
@@ -541,22 +574,99 @@ export function makeGame(store, events, publicUrl, capacity = null,
       const records = new Map(rows.map(({ id }) => [id, store.shipLanding?.(id) ?? null]));
       const landings = new Map(rows.map(({ id }) => [id, records.get(id) ?? fromWorld(id)]));
       const report = windowReport();
-      // Worked out only while a ship of this player can still land in this window.
-      const open = !report;
-      const expected = open && rows.some(({ id }) => !landings.get(id)) ? expectedSpots(store) : null;
-      return { ships: rows.map(({ ship, id }) => {
-        const landing = landings.get(id);
-        // A landed ship is on Mars at `site`, on plot `plot_id` (a parcel id in the world).
-        return { ...ship, created_at_ms: isoMs(ship.created_at), landed: Boolean(landing), landed_at: isoOf(landing?.time), landed_at_ms: landing?.time ?? null,
-          plot_id: landing?.plot_id ?? null, landing_plot: landingPlot(ship, landing, expected, id, open), ...landingOutcome(id, { record: records.get(id), report }) };
-      }) };
+      const needsExpected = rows.some(({ ship, id }) => !landings.get(id) && ship.status !== 'unused' && (!report || ship.status === 'in_transit' || ship.salvo > 1));
+      const expected = needsExpected ? expectedSpots(store) : null;
+      return {
+        ships: rows.map(({ ship, id }) => {
+          const landing = landings.get(id);
+          const open = !report || ship.status === 'in_transit' || ship.salvo > 1;
+          // A landed ship is on Mars at `site`, on plot `plot_id` (a parcel id in the world).
+          return {
+            ...ship, ship_id: id, created_at_ms: isoMs(ship.created_at), landed: Boolean(landing), landed_at: isoOf(landing?.time), landed_at_ms: landing?.time ?? null,
+            plot_id: landing?.plot_id ?? null, landing_plot: landingPlot(ship, landing, expected, id, open), ...landingOutcome(id, { record: records.get(id), report }),
+          };
+        }),
+        cooldown: store.playerCooldown?.(player.id) ?? null,
+        server_now_ms: Date.now(),
+      };
+    },
+    launchSalvo(player, now = Date.now()) {
+      return withDesignStats(() => {
+        if (store.suspended(player.id)) throw new ApiError(401, 'auth_required');
+        const outcome = store.transaction(() => {
+          store.ensureActiveSalvo?.(player.id, now);
+          const current = store.ships(player.id).map((s) => store.ship(player.id, s.number)).filter(Boolean);
+          const loading = current.filter((s) => s.status === 'loading' && !s.landed && !s.in_transit);
+          if (!loading.length) {
+            const cooldown = store.playerCooldown?.(player.id, now);
+            if (cooldown?.active) throw cooldownRefusal(cooldown);
+            throw new ApiError(400, 'nothing_to_launch');
+          }
+          const loaded = [], unused = [];
+          for (const ship of loading) {
+            const { cargo } = store.manifest(ship.id);
+            if (hasLandableCargo(cargo)) loaded.push(ship);
+            else unused.push(ship);
+          }
+          if (!loaded.length) throw new ApiError(400, 'nothing_to_launch');
+          const { cooldown_days, transit_seconds } = store.launchConfig();
+          const landsAt = now + Math.round(transit_seconds * 1000);
+          const nextSalvoAt = Math.round(now + cooldown_days * 86400000);
+          const salvo = loaded[0].salvo;
+          store.launchSalvoShips(player.id, {
+            shipIds: loaded.map((s) => s.id),
+            unusedIds: unused.map((s) => s.id),
+            now,
+            landsAt,
+            nextSalvoAt,
+          });
+          return { salvo, loaded, unused, landsAt, transit_seconds, cooldown: store.playerCooldown(player.id, now) };
+        });
+        wakeLanding(store);
+        const expected = expectedSpots(store);
+        const launched = outcome.loaded.map((ship) => {
+          const spot = expected?.get(ship.id) ?? null;
+          return {
+            ship_id: ship.id,
+            number: ship.number,
+            salvo: outcome.salvo,
+            site: ship.site,
+            status: 'in_transit',
+            launched_at: isoOf(now),
+            launched_at_ms: now,
+            lands_at: isoOf(outcome.landsAt),
+            lands_at_ms: outcome.landsAt,
+            spot: spot?.spot ?? null,
+            target_pos: spot?.ship_pos ?? spot?.pos ?? null,
+          };
+        });
+        events.emit(player.id, 'launch', {
+          salvo: outcome.salvo,
+          ships: outcome.loaded.map((s) => s.number),
+          launched_at: isoOf(now),
+          launched_at_ms: now,
+          lands_at: isoOf(outcome.landsAt),
+          lands_at_ms: outcome.landsAt,
+        });
+        return {
+          salvo: outcome.salvo,
+          launched,
+          unused: outcome.unused.map((s) => s.number),
+          launched_at: isoOf(now),
+          launched_at_ms: now,
+          lands_at: isoOf(outcome.landsAt),
+          lands_at_ms: outcome.landsAt,
+          transit_seconds: outcome.transit_seconds,
+          cooldown: outcome.cooldown,
+        };
+      });
     },
     chooseSite(player, site, ship) {
       siteName(site);
       let changed = false;
       const result = store.transaction(() => {
         const current = findShip(player, ship);
-        if (current.landed) throw landedRefusal(current.number);
+        requireEditableShip(player, current);
         changed = current.site !== site;
         if (changed) {
           store.setShipSite(player.id, current.number, site);
@@ -568,9 +678,8 @@ export function makeGame(store, events, publicUrl, capacity = null,
       return result;
     },
     /**
-     * The season's window and what happens at its close, Mars time at each site,
-     * and counts. `phase`: 'open' (manifests can change), 'closed' (closed, ships
-     * not yet landed), 'landed' (this window's landing is done).
+     * The season's window, active in-transit salvos, live launch config, Mars
+     * time at each site, and counts.
      */
     world() {
       const world = store.world();
@@ -579,12 +688,34 @@ export function makeGame(store, events, publicUrl, capacity = null,
       const fixed = landed ? landed.time : store.landingTimeIfSet?.(closesAt) ?? null;
       const phase = landed ? 'landed' : now < closes ? 'open' : 'closed';
       const mars = marsTime(now), nextSol = solStart(mars.sol + 1);
+      const activeTransits = store.activeTransits?.() ?? [];
+      const expected = activeTransits.length ? expectedSpots(store) : null;
+      const transits = activeTransits.map((row) => {
+        const spot = expected?.get(row.ship_id) ?? null;
+        return {
+          ship_id: row.ship_id,
+          number: row.number,
+          salvo: row.salvo,
+          owner_id: row.owner_id,
+          owner: row.owner,
+          site: row.site,
+          launched_at: isoOf(row.launched_at),
+          launched_at_ms: row.launched_at,
+          lands_at: isoOf(row.lands_at),
+          lands_at_ms: row.lands_at,
+          spot: spot?.spot ?? null,
+          target_pos: spot?.ship_pos ?? spot?.pos ?? null,
+        };
+      });
+      const launch_config = store.launchConfig?.() ?? { transit_seconds: 300, cooldown_days: 7 };
       return {
         ...world,
         // Every time here as ISO text also comes as Unix milliseconds (`*_ms`), as market times are.
         window: { ...world.window, opens_at_ms: isoMs(world.window.opens_at), closes_at_ms: closes },
         now_ms: now,
         phase,
+        transits,
+        launch_config,
         landing: {
           at_close: AT_CLOSE,
           // Landing runs only where the server has it switched on and its world running; until then closed ships wait in transit.

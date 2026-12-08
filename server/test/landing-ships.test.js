@@ -25,7 +25,7 @@ function downgrade(file, keep) {
       version INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, created_via TEXT NOT NULL,
       UNIQUE (account_id, number)
     ) STRICT;
-    INSERT INTO ships_old SELECT * FROM ships;
+    INSERT INTO ships_old SELECT id, account_id, number, site, mode, version, created_at, created_via FROM ships;
     CREATE TABLE ship_cargo_old (
       ship_id TEXT NOT NULL REFERENCES ships_old(id), design_id TEXT NOT NULL REFERENCES designs(id),
       slot INTEGER NOT NULL CHECK (slot >= -1), qty INTEGER NOT NULL,
@@ -83,8 +83,8 @@ test('three ships for every account: the old table is rebuilt once, keeping ever
       assert.ok(rows(after, "SELECT sql FROM sqlite_master WHERE name = 'ships'")[0].sql.includes('BETWEEN 1 AND 3)'));
       assert.deepEqual(rows(after, "SELECT \"table\" FROM pragma_foreign_key_list('ship_cargo') WHERE \"from\" = 'ship_id'"), [{ table: 'ships' }]);
       const now = rows(after, 'SELECT * FROM ships ORDER BY account_id, number');
-      // The old ships are exactly as they were; the new ones are empty, in the bay, bound where ship 1 is.
-      for (const old of ships) assert.deepEqual(now.find(({ id }) => id === old.id), old);
+      // The old ships are exactly as they were (plus salvo defaults); the new ones are empty, in the bay, bound where ship 1 is.
+      for (const old of ships) assert.deepEqual(now.find(({ id }) => id === old.id), { salvo: 1, status: 'loading', launched_at: null, lands_at: null, ...old });
       const added = now.filter(({ id }) => !ships.some((old) => old.id === id));
       assert.deepEqual(added.map(({ account_id, number, site, mode, version, created_via }) => [account_id, number, site, mode, version, created_via]).sort(),
         start ? [] : [[one.id, 2, 'jezero', 'bay', 0, 'grant'], [one.id, 3, 'jezero', 'bay', 0, 'grant'], [two.id, 3, 'jezero', 'bay', 0, 'grant']].sort());

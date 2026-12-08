@@ -18,6 +18,8 @@ import { marsDescent, marsOrbitLink } from './descent.js';
 import { createMarkers } from './markers.js';
 import { mountEcon } from '../../econ/index.js';
 import { createLanded } from './landed.js';
+import { createLandingAnim } from './landingAnim.js';
+import { formatFlightEta } from '../space/missionProfile.js';
 
 // Views of each site's base (the founder's master plan, base v2).
 // yaw: compass bearing (deg) from the target to the camera; pitch: deg above horizontal.
@@ -210,6 +212,20 @@ export async function create(ctx) {
     follow = null;
   }
   let enterToken = 0, entered = false, clockTimer = 0, lightTheme = null;
+  let edlFollow = false, edlUserMoved = false, edlHudActive = false, edlHadAction = false, edlLastSub = '';
+  let edlLastPhase = '', edlLastAlt = '', edlLastVel = '', edlLastEta = '';
+  let edlWatchId = null, edlAutoFollowedId = null;
+  const landingAnim = createLandingAnim({
+    scene,
+    getSite: () => site,
+    getTerrain: () => terrain,
+    getBase: () => base,
+    getLanded: () => landed,
+    getViews: () => viewsOf(site),
+    getWorld: () => ctx.world?.(),
+    getRig: () => (look ? rig : null),
+    getSun: () => lastSun,
+  });
 
   // The lighting rig and its look. look = null (?look=old) leaves everything
   // below on the lights it had before the rig.
@@ -252,7 +268,7 @@ export async function create(ctx) {
   function applyLook(preset) {
     look = preset;
     if (!preset) {
-      if (rig?.look) { rig.setLook(null); terrain?.setLighting(null); base?.setLighting(null); machines?.setLighting(null); landed?.setLighting?.(null); sky.setLighting(null); markers.setLighting(null); }
+      if (rig?.look) { rig.setLook(null); terrain?.setLighting(null); base?.setLighting(null); machines?.setLighting(null); landed?.setLighting?.(null); landingAnim.setLighting(null); sky.setLighting(null); markers.setLighting(null); }
       rover?.setLighting(null);
       return;
     }
@@ -264,19 +280,27 @@ export async function create(ctx) {
     base?.setLighting(rig);
     machines?.setLighting(rig);
     landed?.setLighting?.(rig);
+    landingAnim.setLighting(rig);
     markers.setLighting(rig);
     rover?.setLighting(rig);
     if (groundFor !== terrain) { rig.setGround(bakeGround); groundFor = terrain; }
   }
   function lookFrame() {
     if (rover) { lookFocus.copy(rover.object.position); rig.frame(lookFocus, 48); }
-    else {
+    else if (edlFollow && landingAnim.state.active) {
+      // Anchor shadows & heightfield bakes to the static landing pad with a fixed radius so
+      // high-speed airborne EDL flight never triggers 60 Hz shadow/contact/heightfield redraws.
+      lookFocus.set(landingAnim.state.targetPos.x, landingAnim.state.targetPos.y + 18, landingAnim.state.targetPos.z);
+      rig.frame(lookFocus, 180, { even: true });
+    } else {
       // The map sits between the camera and what it looks at: that is the ground
       // in view. On the way down from orbit it waits where the camera will come to rest.
       lookFocus.set(orbit.tx + (restCam.x - orbit.tx) * 0.35, orbit.ty, orbit.tz + (restCam.z - orbit.tz) * 0.35);
       // (even: the player zooms through this smoothly, and the shadows must not come and go in steps.)
       rig.frame(lookFocus, THREE.MathUtils.clamp(orbit.dist * 0.75 + 10, 30, 700), { even: true });
     }
+    // Skip expensive boulder instance-matrix scans & lazy shadow invalidations while high airborne during EDL.
+    if (edlFollow && landingAnim.state.active && landingAnim.state.altitude > 100) return;
     // Stones come and go with the camera. A map is drawn again (soon, not at
     // once: their shadows are small) only when the stones it would show have
     // changed: those inside it and big enough for its texels.
@@ -340,10 +364,58 @@ export async function create(ctx) {
     follow = null; machines?.follow(null);
     setPlaceHud(orbit.place || null);
   }
+  function formatEdlAlt(altM) {
+    return altM >= 1000 ? `${(altM / 1000).toFixed(1)} KM` : `${Math.max(0, Math.round(altM))} M`;
+  }
+  function edlPhaseWord(edl) {
+    if (!edl?.mission) return 'EDL';
+    if (edl.mission.t >= 299.6) return 'LANDED';
+    const sub = edl.mission.subphase;
+    if (sub === 'entry') return 'ATMOS ENTRY';
+    if (sub === 'bellyflop') return 'BELLY-FLOP';
+    if (sub === 'flipburn') return 'FLIP BURN';
+    return 'TOUCHDOWN';
+  }
+  function edlSubLine(edl) {
+    if (!edl?.mission) return '';
+    if (edl.mission.t >= 299.6) return 'EDL · LANDED · T-00:00';
+    if (edl.mission.subphase === 'flipburn') return `EDL · FLIP BURN · ${formatFlightEta(edl.mission.remainingS)}`;
+    return `EDL · ${edlPhaseWord(edl)} · ALT ${formatEdlAlt(edl.altitude)}`;
+  }
+  function applyEdlCamera(hint, dt, immediate = false) {
+    if (!hint) return;
+    const k = immediate ? 1 : 1 - Math.exp(-Math.min(Math.max(dt, 0), 0.05) * 4.8);
+    const turn = ((hint.yaw - orbit.yaw + 540) % 360) - 180;
+    // The ship moves kilometres per second during hypersonic entry: lock the camera
+    // target onto the ship with zero lag and ease only angle, distance and FOV.
+    orbit.tx = hint.tx;
+    orbit.tz = hint.tz;
+    orbit.up = hint.up;
+    orbit.yaw = (orbit.yaw + turn * k + 360) % 360;
+    orbit.pitch += (hint.pitch - orbit.pitch) * k;
+    orbit.dist += (hint.dist - orbit.dist) * k;
+    const curFov = orbit.fov || wideLens();
+    orbit.fov = curFov + ((hint.fov || wideLens()) - curFov) * k;
+    if (immediate) orbit.ty = 0;
+  }
+  function watchEdl() {
+    if (!landingAnim.state.active) return;
+    edlUserMoved = false;
+    edlFollow = true;
+    follow = null; machines?.follow(null);
+    orbit.goal = null; orbit.place = null;
+    applyEdlCamera(landingAnim.state.cameraHint, 0, true);
+    placeCamera(true);
+    edlHudActive = false;
+    edlHadAction = false;
+    edlLastPhase = edlLastAlt = edlLastVel = edlLastEta = '';
+  }
   /** Fly to one of the site's views. */
   function goTo(place) {
     const v = viewsOf(site)[place];
     if (!v || !terrain) return;
+    edlFollow = false; edlUserMoved = true; edlHudActive = false;
+    ctx.stopFollow?.();
     follow = null; machines?.follow(null);
     const s = framed(v, camera.aspect);
     const from = { tx: orbit.tx, tz: orbit.tz, yaw: orbit.yaw, pitch: orbit.pitch, dist: orbit.dist, fov: lens(), up: orbit.up || 0 };
@@ -361,20 +433,33 @@ export async function create(ctx) {
    */
   function placeActions(place) {
     const views = viewsOf(site), have = TOUR.filter((k) => views[k]);
-    if (have.length < 2) return place === 'base' ? [] : [{ label: WORD.base, onClick: () => goTo('base') }];
+    const out = [];
+    if (landingAnim.state.active && !edlFollow) out.push({ label: 'WATCH EDL', primary: true, onClick: watchEdl });
+    if (have.length < 2) {
+      if (place !== 'base') out.push({ label: WORD.base, onClick: () => goTo('base') });
+      return out;
+    }
     const next = have[(Math.max(0, have.indexOf(orbit.last || 'base')) + 1) % have.length];
-    const out = [{ label: WORD[next], onClick: () => goTo(next) }];
+    out.push({ label: WORD[next], onClick: () => goTo(next) });
     if (place !== 'base' && next !== 'base') out.push({ label: WORD.base, onClick: () => goTo('base') });
     return out;
   }
   function setPlaceHud(place, stats) {
     if (!controlsActive || testing || driving || !arrivalHud) return;
     if (place) orbit.last = place;
-    ctx.hud.set({ ...arrivalHud, theme: lightTheme === false ? 'dark' : lightTheme ? 'light' : arrivalHud.theme, sub: lastSun ? formatClock(lastSun.ltst) : arrivalHud.sub, ...(stats ? { stats } : {}), actions: placeActions(place) });
+    const sub = landingAnim.state.active ? edlSubLine(landingAnim.state) : (lastSun ? formatClock(lastSun.ltst) : arrivalHud.sub);
+    ctx.hud.set({ ...arrivalHud, theme: lightTheme === false ? 'dark' : lightTheme ? 'light' : arrivalHud.theme, sub, ...(stats ? { stats } : {}), actions: placeActions(place) });
   }
   /** The player has taken the camera: it is at no place now. */
   function freeView() {
     orbit.goal = null;
+    if (edlFollow) {
+      edlFollow = false; edlUserMoved = true; edlHudActive = false; edlHadAction = false;
+      ctx.stopFollow?.();
+      if (!follow) setPlaceHud(null);
+    } else if (ctx.following?.()) {
+      ctx.stopFollow?.();
+    }
     if (orbit.place) { orbit.place = null; if (!follow) setPlaceHud(null); }
   }
   const ease = (t) => t * t * (3 - 2 * t);
@@ -422,7 +507,7 @@ export async function create(ctx) {
   const targetGround = () => terrain.heightApprox(orbit.tx, orbit.tz) + 2;
   function placeCamera(immediate = false) {
     const ty = terrain ? targetGround() + (orbit.up || 0) : 0;
-    orbit.ty += (ty - orbit.ty) * (immediate || orbit.ty === 0 ? 1 : 0.2);
+    orbit.ty += (ty - orbit.ty) * (immediate || edlFollow || orbit.ty === 0 ? 1 : 0.2);
     const yaw = orbit.yaw * Math.PI / 180, p = orbit.pitch * Math.PI / 180;
     const ch = Math.cos(p) * orbit.dist;
     let x = orbit.tx + Math.sin(yaw) * ch, z = orbit.tz - Math.cos(yaw) * ch, y = orbit.ty + Math.sin(p) * orbit.dist;
@@ -562,6 +647,7 @@ export async function create(ctx) {
     },
     shift: shiftTarget, place: () => placeCamera(true), tap: tapSite,
     change({ scale = 1, turn = 0, dx = 0, dy = 0 }) {
+      if (edlFollow) freeView();
       orbit.dist = THREE.MathUtils.clamp(orbit.dist * scale, LIMITS.minDist, LIMITS.maxDist);
       orbit.yaw = THREE.MathUtils.euclideanModulo(orbit.yaw + dx * 0.3 - THREE.MathUtils.radToDeg(turn), 360);
       // The landing view can look up until the player raises it into the normal pitch range.
@@ -606,7 +692,8 @@ export async function create(ctx) {
     const { lat, lon } = siteInfo();
     const sun = descent.sun(sunAtSite(lat, lon, now()));
     camera.userData.px = ctx.renderer.getPixelRatio();
-    sky.update(sun, camera, lat, look);
+    const camAlt = terrain && !descent.active ? Math.max(0, camera.position.y - terrain.heightApprox(camera.position.x, camera.position.z)) : 0;
+    sky.update(sun, camera, lat, look, camAlt);
     const st = sky.state, el = sun.elevation;
     const up = THREE.MathUtils.smoothstep(el, 0, 7);
     // Lights live in camera-relative space so their direction is all that matters.
@@ -626,7 +713,8 @@ export async function create(ctx) {
     scene.fog.density = sky.uniforms.uFogDensity.value;
     if (look) {
       rig.setEnv({ sunDir: sky.uniforms.uSunDir.value, elevation: el, zenith: sky.uniforms.uZenith.value, horizon: sky.uniforms.uHorizon.value, ground: site === 'korolev' ? ICE_TONE : GROUND_TONE, day: st.day });
-      descent.farHaze(rig); // Orbit hand-over
+      if (descent.active) descent.farHaze(rig); // Orbit hand-over
+      else rig.uniforms.uLHaze.value.z = Math.min(rig.look.haze.max, 1 - 0.68 * (st.highAtm || 0));
       lookFrame();
     }
     const lampsOn = 1 - THREE.MathUtils.smoothstep(el, -4, 4);
@@ -637,8 +725,8 @@ export async function create(ctx) {
     const work = lampsOn > 0.05 && machines && !testing ? machines.workLights : NO_LIGHTS;
     terrain?.setWorkLights(work);
     base?.setWorkLights(work, lampsOn);
-    // Dark ink on a bright sky, light ink once the sky darkens.
-    const light = el > 1.5;
+    // Dark ink on a bright sky, light ink once the sky darkens (night or dark upper atmosphere).
+    const light = el > 1.5 && !((st.highAtm || 0) > 0.45);
     if (controlsActive && light !== lightTheme) { lightTheme = light; ctx.hud.theme(light ? 'light' : 'dark'); }
     lastSun = sun;
     return sun;
@@ -729,7 +817,10 @@ export async function create(ctx) {
   function nearPlane() {
     const g = terrain.heightApprox(camera.position.x, camera.position.z);
     const h = Math.max(0.5, camera.position.y - g);
-    const near = THREE.MathUtils.clamp(h * 0.25, 0.1, 30);
+    let near = THREE.MathUtils.clamp(h * 0.25, 0.1, 30);
+    if (landingAnim.state.active && edlFollow) {
+      near = Math.min(near, THREE.MathUtils.clamp(orbit.dist * 0.06, 0.5, 8));
+    }
     if (Math.abs(near - camera.near) > camera.near * 0.15) { camera.near = near; camera.updateProjectionMatrix(); }
   }
 
@@ -822,6 +913,7 @@ export async function create(ctx) {
     get base() { return base; },
     get machines() { return machines; },
     get landed() { return landed; },
+    get landingAnim() { return landingAnim; },
     get markers() { return markers; },
     get rover() { return rover; },
     /** Read-only observability for articulated `adf/1` V3 pose streaming (zero UI chrome). */
@@ -867,6 +959,7 @@ export async function create(ctx) {
         if (!isCurrent()) { job.urgent = false; return; }      // kept as it is: the next enter() or prewarm() decides what becomes of it
         if (making === job) making = null;
         if (!ok || !job.terrain) throw new Error('Mars site did not load');
+        landingAnim.clear();
         if (terrain) { scene.remove(terrain.group); terrain.dispose(); terrain = null; }
         crew(null);
         if (base) { scene.remove(base.group); base.dispose(); base = null; }
@@ -933,7 +1026,12 @@ export async function create(ctx) {
       const sun = applyLight();
       const hudBase = { theme: sun.elevation > 1.5 ? 'light' : 'dark', back: testing ? '#/factory' : marsOrbitLink(route.query), crumb: [testing ? 'TEST RANGE' : 'MARS', SITES[id].name.toUpperCase()], sub: formatClock(sun.ltst) };
       arrivalHud = hudBase;
+      edlUserMoved = false; edlFollow = false; edlHudActive = false; edlHadAction = false; edlLastSub = '';
+      edlLastPhase = edlLastAlt = edlLastVel = edlLastEta = '';
+      edlWatchId = route.query.watch ? String(route.query.watch).trim() : null;
+      edlAutoFollowedId = null;
       if (range) {
+        landingAnim.clear();
         const spawn = rangeSpawn(id, Math.max(...range.stats.bbox.size), route.query.spawn);
         // The base is 800 things over kilometres: the physics is given the ones a drive from here could reach.
         const within = (base?.obstacles || []).filter((o) => Math.hypot(o.center.x - spawn.x, o.center.z - spawn.z) < 1500);
@@ -945,9 +1043,21 @@ export async function create(ctx) {
         if (!isCurrent()) { next?.dispose(); return; }
         rover = next;
       } else {
-        shot(id); orbit.ty = 0; placeCamera();
+        shot(id); orbit.ty = 0;
+        if (edlWatchId) void ctx.refreshWorld?.();
+        landingAnim.setRoute(route);
+        landingAnim.setLighting(look ? rig : null);
+        const edl = landingAnim.update(0, ctx.serverNow?.() ?? Date.now(), Date.now());
+        if (edl.active && (edl.demo || (edlWatchId && String(edl.transit?.ship_id) === edlWatchId)) && edl.cameraHint) {
+          edlFollow = true;
+          if (!edl.demo && edl.transit?.ship_id) edlAutoFollowedId = String(edl.transit.ship_id);
+          orbit.place = null;
+          applyEdlCamera(edl.cameraHint, 0, true);
+        }
+        placeCamera(true);
+        nearPlane();
       }
-      if (fromOrbit && !testing) { descent.set(fromOrbit, 1); placeCamera(); }
+      if (fromOrbit && !testing && !edlFollow) { descent.set(fromOrbit, 1); placeCamera(); }
       descent.bindTerrain();
       mark('look');
       // Only what the first frame needs is built before it is drawn (the view the
@@ -995,6 +1105,7 @@ export async function create(ctx) {
       descent.set(null);
       releaseControls();
       cancel(making);
+      landingAnim.dispose();
       crew(null);
       if (terrain) { scene.remove(terrain.group); terrain.dispose(); terrain = null; }
       if (base) { scene.remove(base.group); base.dispose(); base = null; }
@@ -1010,6 +1121,10 @@ export async function create(ctx) {
     exit() {
       enterToken++;
       descent.set(null);
+      landingAnim.clear();
+      edlFollow = false; edlHudActive = false; edlHadAction = false; edlLastSub = '';
+      edlLastPhase = edlLastAlt = edlLastVel = edlLastEta = '';
+      edlWatchId = null; edlAutoFollowedId = null;
       machines?.stop(); follow = null;
       releaseControls();
       econ.exit();
@@ -1017,6 +1132,16 @@ export async function create(ctx) {
     },
     update(dt) {
       if (!entered) return;
+      const edl = !testing && !driving && !descent.active ? landingAnim.update(dt, ctx.serverNow?.() ?? Date.now(), Date.now()) : null;
+      if (edl?.active && !edlUserMoved) {
+        if (edl.demo) edlFollow = true;
+        else if (edlWatchId && String(edl.transit?.ship_id) === edlWatchId && edlAutoFollowedId !== edlWatchId) {
+          edlFollow = true;
+          edlAutoFollowedId = edlWatchId;
+          orbit.place = null;
+          if (edl.cameraHint) applyEdlCamera(edl.cameraHint, 0, true);
+        }
+      }
       if (!testing && !driving && !controls.active) {
         if (!descent.active) fly(dt);
         if (!descent.active) {
@@ -1027,7 +1152,9 @@ export async function create(ctx) {
           if (keys.has('KeyA') || keys.has('ArrowLeft')) { orbit.yaw = (orbit.yaw + 50 * dt) % 360; freeView(); }
           if (keys.has('KeyD') || keys.has('ArrowRight')) { orbit.yaw = (orbit.yaw - 50 * dt + 360) % 360; freeView(); }
         }
-        if (follow) {
+        if (edl?.active && edlFollow && edl.cameraHint) {
+          applyEdlCamera(edl.cameraHint, dt, false);
+        } else if (follow) {
           // The camera keeps the machine it was sent after in the middle of the frame, and says in a word what it is doing.
           const at = follow();
           if (!at) unfollow();
@@ -1038,18 +1165,56 @@ export async function create(ctx) {
         }
         placeCamera();
       }
+      if (controlsActive && !testing && !driving && !descent.active) {
+        if (edl?.active) {
+          const sub = edlSubLine(edl);
+          if (edlFollow) {
+            const phase = edlPhaseWord(edl);
+            const altStr = formatEdlAlt(edl.altitude);
+            const velStr = `${Math.round(edl.speed)} M/S`;
+            const etaStr = formatFlightEta(edl.mission.remainingS);
+            if (!edlHudActive) {
+              edlHudActive = true; edlHadAction = false; edlLastSub = sub;
+              edlLastPhase = phase; edlLastAlt = altStr; edlLastVel = velStr; edlLastEta = etaStr;
+              setPlaceHud(null, [['PHASE', phase], ['ALT', altStr], ['VEL', velStr], ['ETA', etaStr]]);
+            } else {
+              if (phase !== edlLastPhase) { edlLastPhase = phase; ctx.hud.stat('PHASE', phase); }
+              if (altStr !== edlLastAlt) { edlLastAlt = altStr; ctx.hud.stat('ALT', altStr); }
+              if (velStr !== edlLastVel) { edlLastVel = velStr; ctx.hud.stat('VEL', velStr); }
+              if (etaStr !== edlLastEta) { edlLastEta = etaStr; ctx.hud.stat('ETA', etaStr); }
+              if (sub !== edlLastSub) { edlLastSub = sub; ctx.hud.sub(sub); }
+            }
+          } else {
+            if (edlHudActive || !edlHadAction) {
+              edlHudActive = false; edlHadAction = true; edlLastSub = sub;
+              edlLastPhase = edlLastAlt = edlLastVel = edlLastEta = '';
+              setPlaceHud(orbit.place || null);
+            } else if (sub !== edlLastSub) {
+              edlLastSub = sub; ctx.hud.sub(sub);
+            }
+          }
+        } else if (edlFollow || edlHudActive || edlHadAction) {
+          edlFollow = false; edlHudActive = false; edlHadAction = false; edlLastSub = '';
+          edlLastPhase = edlLastAlt = edlLastVel = edlLastEta = '';
+          setPlaceHud(orbit.place || null);
+        }
+      }
       rover?.update(dt);
       nearPlane();
-      if ((lampTimer -= dt) <= 0) { lampTimer = 0.5; pickLamps(); }
+      const airborneEdl = !!(edl?.active && edlFollow && edl.altitude > 60);
+      const highAirborneEdl = !!(edl?.active && edlFollow && edl.altitude > 180);
+      if (!highAirborneEdl && (lampTimer -= dt) <= 0) { lampTimer = 0.5; pickLamps(); }
       const sun = applyLight();
-      if (controlsActive && !driving && (clockTimer -= dt) <= 0) { clockTimer = 1; ctx.hud.sub(formatClock(sun.ltst)); }
-      terrain.update(camera.position, dt, camera, rover?.object.position);
-      base?.update(camera);
-      machines?.update(dt, camera, testing ? null : { x: orbit.tx, z: orbit.tz, dist: orbit.dist });
-      if (!testing) landed?.update(dt, camera);
+      if (controlsActive && !driving && !edl?.active && (clockTimer -= dt) <= 0) { clockTimer = 1; ctx.hud.sub(formatClock(sun.ltst)); }
+      terrain.update(camera.position, dt, camera, rover?.object.position, 0, { airborne: airborneEdl });
+      if (!highAirborneEdl) {
+        base?.update(camera);
+        machines?.update(dt, camera, testing ? null : { x: orbit.tx, z: orbit.tz, dist: orbit.dist });
+        if (!testing) landed?.update(dt, camera);
+      }
       // (No markers on the test range, nor on the way down from orbit.)
       markerClock += dt;
-      if (testing || driving || descent.active) markers.mesh.visible = false;
+      if (testing || driving || descent.active || edlFollow) markers.mesh.visible = false;
       else markers.update(camera, orbit.goal ? null : orbit.place, el.clientHeight || window.innerHeight, markerClock);
     },
     resize(w, h) {
@@ -1062,6 +1227,9 @@ export async function create(ctx) {
     get terrain() { return terrain; },
     get machines() { return machines; },
     get landed() { return landed; },
+    get landingAnim() { return landingAnim; },
+    get light() { return rig; },
+    get sky() { return sky; },
     get camera() { return camera; },
     get scene() { return scene; },
     orbit,

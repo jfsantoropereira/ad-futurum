@@ -199,7 +199,7 @@ function voxelSpec(given, op) {
   }
   return { spec, box };
 }
-const inertModel = { radius_m: 3, structure_radius_m: 3, stowed_radius_m: 3,
+const inertModel = { radius_m: 3, physical_radius_m: 3, structure_radius_m: 3, stowed_radius_m: 3,
   battery_Wh: 0, charge_W: 0, solar_W: 0, reactor_W: 0, hopper_m3: 0, fabricator_W: 0,
   refinery_W: 0, apparatus: null, tank_m3: 0 };
 
@@ -211,7 +211,10 @@ function oldPowerModel(design) {
   const expanded = expandParts(design);
   for (const part of expanded) {
     const radius = Math.hypot(part.pos[0], part.pos[2]) + Math.hypot(...partHalfExtents(part));
-    if (Number.isFinite(radius)) result.structure_radius_m = Math.max(result.structure_radius_m, radius);
+    if (Number.isFinite(radius)) {
+      result.physical_radius_m = Math.max(result.physical_radius_m, radius);
+      result.structure_radius_m = Math.max(result.structure_radius_m, radius);
+    }
     if (!['battery', 'reactor', 'solar_panel', 'hopper', 'computer', 'starlink'].includes(part.type)) continue;
     const stats = computePart(part);
     if (part.type === 'battery') {
@@ -479,8 +482,8 @@ export async function makeWorld(store, providers, {
     if (stats?.ok) result = { current: scalePowerModel(machineModel(stats, design), activeRateScale) };
     else {
       const old = db.designStats(id), prior = scalePowerModel(old?.ok ? machineModel(old, design) : oldPowerModel(design), activeRateScale);
-      const { radius_m, structure_radius_m, stowed_radius_m } = prior;
-      result = { prior, parked: { ...inertModel, radius_m, structure_radius_m, stowed_radius_m } };
+      const { radius_m, physical_radius_m, structure_radius_m, stowed_radius_m } = prior;
+      result = { prior, parked: { ...inertModel, radius_m, physical_radius_m, structure_radius_m, stowed_radius_m } };
     }
     models.set(id, result);
     return result;
@@ -882,8 +885,9 @@ export async function makeWorld(store, providers, {
       const old = site.space.entries.get(id)?.box;
       site.space.remove(id);
       if (thing?.kind === 'placement') {
-        const p = thing.state.pos, r = radiusOf(thing, model(thing.design_id));
-        site.space.add(id, bounds(p, p, r), { id, center: p, r, kind: thing.kind });
+        const p = thing.state.pos, spec = model(thing.design_id), r = radiusOf(thing, spec);
+        const vehicle_r = Number.isFinite(spec.physical_radius_m) ? Math.min(r, spec.physical_radius_m) : r;
+        site.space.add(id, bounds(p, p, r), { id, center: p, r, vehicle_r, kind: thing.kind });
       }
       const fresh = site.space.entries.get(id)?.box;
       if (old?.join() !== fresh?.join()) for (const box of [old, fresh]) if (box) site.reach?.invalidate(box);
@@ -4098,7 +4102,8 @@ export async function makeWorld(store, providers, {
     if (site.provider.iceAt?.(...pos) || site.provider.obstacles?.(...box).some((stone) =>
       Math.hypot(stone.x - pos[0], stone.z - pos[1]) < stone.radius + radius)) return false;
     const gap = kind === 'placement' ? LANDING.aisle_m ?? 2 * LANDING.clear_m : LANDING.gap_m;
-    if (site.space.query(bounds(pos, pos, radius + gap), null, ({ center, r }) => distance(pos, center) < radius + r + gap)) return false;
+    if (site.space.query(bounds(pos, pos, radius + gap), null, (entry) =>
+      distance(pos, entry.center) < radius + (kind === 'machine' ? entry.vehicle_r ?? entry.r : entry.r) + gap)) return false;
     const passage = bounds(pos, pos, radius + LANDING.gap_m);
     return !activeOverlapping(site, passage, null) && !site.roads.query(passage, null, ({ a, b, r }) => segmentMeetsRect(a, b, passage, r)) &&
       !site.positions.query(machineFootprints(passage), null, (id) => {
@@ -4153,7 +4158,7 @@ export async function makeWorld(store, providers, {
     });
   }
 
-  function landShips({ time, landings, record }) {
+  function landShips({ time, landings, record, onDemand = false }) {
     if (!Number.isSafeInteger(time) || time > now()) refuse(400, 'bad_input');
     const landed = [], skipped = [];
     const hasPlot = (ship) => [...sites.values()].some((site) => site.land.parcels.has('plot-' + ship));
@@ -4162,8 +4167,15 @@ export async function makeWorld(store, providers, {
       skipped.push(ship_id);
       return false;
     });
-    if (!pending.length && landingAt !== time) return { landed, skipped };
-    if (landingAt !== null && time !== landingAt) refuse(400, 'bad_input');
+    if (onDemand) {
+      if (!pending.length) return { landed, skipped };
+      // If the reserved window close is due at or before this instant, let the window
+      // close run first and clear `landingAt` rather than clobbering its reservation.
+      if (landingAt !== null && time >= landingAt) refuse(503, 'overloaded');
+    } else {
+      if (!pending.length && landingAt !== time) return { landed, skipped };
+      if (landingAt !== null && time !== landingAt) refuse(400, 'bad_input');
+    }
     // A live caller reserves the window before it closes. A late first call
     // can still replay up to the job, as long as no later write got there first.
     if (db.latestTime() > time && pending.length) refuse(409, 'landing_late');
@@ -4200,8 +4212,10 @@ export async function makeWorld(store, providers, {
       }
       if (record && landed.length) record({ landed: [...landed] });
     });
-    landingAt = null;
-    landingExpires = Infinity;
+    if (!onDemand || time === landingAt) {
+      landingAt = null;
+      landingExpires = Infinity;
+    }
     schedule();
     return { landed, skipped, ...(refused.length && { refused }) };
   }

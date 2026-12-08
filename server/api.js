@@ -8,7 +8,7 @@ import { ALL_COMPONENT_TYPES, CAD_OPS, DEFAULT_WHEEL_FRICTION, DESIGN_KINDS, EQU
 import { RAW_ORES, FEEDSTOCKS, REFINED_FLUIDS, MATERIAL_FABRICATION, APPARATUS_FABRICATION, PART_FABRICATION } from '../shared/resources.js';
 import { REFINING_RECIPES, recipeSummary } from '../shared/refining.js';
 import * as constants from '../shared/constants.js';
-import { authenticate, bearer } from './auth.js';
+import { authenticate, bearer, sameSecret } from './auth.js';
 import { mountAuthApi } from './auth-api.js';
 import { eventCredential, makeEvents } from './events.js';
 import { makeGame } from './game.js';
@@ -83,6 +83,7 @@ function shipParam(req) {
 }
 
 export async function mountApi(app, { root, store, publicUrl, previews, stage, dataDir, env = process.env, authProviders = {}, providerFetch, readBudget }) {
+  store.seedLaunchConfig?.(env);
   const guide = await makeGuide({ root, mode: stage.mode ?? 'off', sample: store.seededDesign('pathfinder-rover.json') });
 
   const rate = makeLimits();
@@ -229,8 +230,24 @@ export async function mountApi(app, { root, store, publicUrl, previews, stage, d
     res.set('Cache-Control', 'no-store').json(meProfile(res.locals.auth));
   });
   app.get('/api/ships', auth, (req, res) => res.set('Cache-Control', 'no-store').json(game.ships(player(res))));
+  app.post('/api/ships/launch', ...write, async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await game.launchSalvo(player(res)));
+  });
   app.patch('/api/ships/:ship', ...write, (req, res) => {
     res.set('Cache-Control', 'no-store').json(game.chooseSite(player(res), req.body?.site, req.params.ship));
+  });
+
+  function admin(req, res, next) {
+    const given = /^Bearer +(\S+)$/i.exec(req.get('Authorization') ?? '')?.[1];
+    if (!env.ADF_ADMIN_KEY) throw new ApiError(404, 'Endpoint not found');
+    if (!given || !sameSecret(given, env.ADF_ADMIN_KEY)) throw new ApiError(401, 'auth_required');
+    next();
+  }
+  app.get('/api/admin/launch-config', limit('account'), admin, (req, res) => {
+    res.set('Cache-Control', 'no-store').json(store.launchConfig());
+  });
+  app.patch('/api/admin/launch-config', limit('account'), admin, parse, (req, res) => {
+    res.set('Cache-Control', 'no-store').json(store.setLaunchConfig(req.body ?? {}));
   });
 
   const world = () => ({ ...game.world(), presence: presence.count() });
@@ -463,7 +480,7 @@ export function sendError(error, req, res, next) {
     if (error.status === 401) res.set('WWW-Authenticate', 'Bearer');
     if (error.status === 503) res.set('Retry-After', '1');
     if (error.status === 429) res.set('Retry-After', String(error.retryAfter ?? 60 - Math.floor(Date.now() / 1000) % 60));
-    return res.status(error.status).json({ error: error.message, field: error.field, reason: error.reason, detail: error.detail, failures: error.failures });
+    return res.status(error.status).json({ error: error.message, ...(error.extra ?? {}), field: error.field, reason: error.reason, detail: error.detail, failures: error.failures });
   }
   const status = error.status ?? error.statusCode;
   if (status === 400) return res.status(400).json({ error: 'Invalid request' });

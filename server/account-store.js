@@ -13,16 +13,28 @@ export const SESSION = {
 };
 export const KEYS = { per_account: 10 };
 export const SHIPS = { max: 3 };
+export const DEFAULT_COOLDOWN_DAYS = 7;
+export const DEFAULT_TRANSIT_SECONDS = 300;
 
 const columns = (sql, table) => sql(`PRAGMA table_info(${table})`).all().map(({ name }) => name);
 const iso = (ms) => ms == null ? null : new Date(ms).toISOString();
+const parseConfigNum = (raw, fallback, { min = 0, max = Infinity } = {}) => {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+};
 
-export function migrateAccounts(db, sql, now = Date.now()) {
+export function migrateAccounts(db, sql, now = Date.now(), env = process.env) {
   const have = columns(sql, 'players');
   if (!have.includes('password')) db.exec('ALTER TABLE players ADD COLUMN password TEXT');
   if (!have.includes('created_at')) db.exec('ALTER TABLE players ADD COLUMN created_at INTEGER');
   if (!have.includes('created_via')) db.exec('ALTER TABLE players ADD COLUMN created_via TEXT');
+  if (!have.includes('last_launched_at')) db.exec('ALTER TABLE players ADD COLUMN last_launched_at INTEGER');
+  if (!have.includes('next_salvo_at')) db.exec('ALTER TABLE players ADD COLUMN next_salvo_at INTEGER');
   db.exec(`
+    CREATE TABLE IF NOT EXISTS world_config (
+      key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL
+    ) STRICT;
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES players(id),
       token_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, used_at INTEGER NOT NULL,
@@ -60,28 +72,38 @@ export function migrateAccounts(db, sql, now = Date.now()) {
     ) STRICT;
   `);
   rebuildShips(db, sql);
+  const cooldownDays = parseConfigNum(env?.ADF_LAUNCH_COOLDOWN_DAYS, DEFAULT_COOLDOWN_DAYS, { min: 0, max: 3650 });
+  const transitSeconds = parseConfigNum(env?.ADF_TRANSIT_SECONDS, DEFAULT_TRANSIT_SECONDS, { min: 0, max: 86400 * 30 });
+  const cSeed = sql('INSERT OR IGNORE INTO world_config (key, value, updated_at) VALUES (?, ?, ?)').run('cooldown_days', String(cooldownDays), now);
+  const tSeed = sql('INSERT OR IGNORE INTO world_config (key, value, updated_at) VALUES (?, ?, ?)').run('transit_seconds', String(transitSeconds), now);
+  // Track keys seeded with fallback defaults on a fresh DB so startServer({ env }) overrides apply once.
+  const freshDefault = {
+    cooldown_days: cSeed.changes > 0 && env?.ADF_LAUNCH_COOLDOWN_DAYS === undefined,
+    transit_seconds: tSeed.changes > 0 && env?.ADF_TRANSIT_SECONDS === undefined,
+  };
   // Old callsign keys become agent keys marked legacy. players.key_hash is kept
   // (old code reads it); revoking the key here clears it there too.
   sql(`INSERT INTO agent_keys (id, account_id, key_hash, label, hint, legacy, created_at, used_at)
     SELECT lower(hex(randomblob(8))), p.id, p.key_hash, 'legacy', NULL, 1, ?, NULL FROM players p
     WHERE p.key_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_keys k WHERE k.key_hash = p.key_hash)`).run(now);
-  // Each player's single manifest becomes ship 1. Cargo is copied only for ships
+  // Each player's single manifest becomes ship 1 (salvo 1). Cargo is copied only for ships
   // made in this same transaction, so a second start never copies it twice.
-  sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via)
-    SELECT lower(hex(randomblob(16))), p.id, 1, p.site, p.manifest_mode, p.manifest_version, ?, 'migrating'
+  sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via, salvo, status)
+    SELECT lower(hex(randomblob(16))), p.id, 1, p.site, p.manifest_mode, p.manifest_version, ?, 'migrating', 1, 'loading'
     FROM players p WHERE p.has_ship = 1
-      AND NOT EXISTS (SELECT 1 FROM ships s WHERE s.account_id = p.id AND s.number = 1)`).run(now);
+      AND NOT EXISTS (SELECT 1 FROM ships s WHERE s.account_id = p.id AND s.salvo = 1 AND s.number = 1)`).run(now);
   sql(`INSERT INTO ship_cargo (ship_id, design_id, slot, qty)
     SELECT s.id, m.design_id, m.slot, m.qty FROM manifest m
-    JOIN ships s ON s.account_id = m.player_id AND s.number = 1 AND s.created_via = 'migrating'`).run();
+    JOIN ships s ON s.account_id = m.player_id AND s.salvo = 1 AND s.number = 1 AND s.created_via = 'migrating'`).run();
   sql(`UPDATE ships SET created_via = 'legacy' WHERE created_via = 'migrating'`).run();
-  // Every account holds all its ships, bound where its first one is.
+  // Every account holds all its ships in salvo 1, bound where its first one is.
   for (let number = 2; number <= SHIPS.max; number++) {
-    sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via)
-      SELECT lower(hex(randomblob(16))), s.account_id, ?, s.site, 'bay', 0, ?, 'grant' FROM ships s
-      WHERE s.number = 1 AND NOT EXISTS (SELECT 1 FROM ships t WHERE t.account_id = s.account_id AND t.number = ?)`)
+    sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via, salvo, status)
+      SELECT lower(hex(randomblob(16))), s.account_id, ?, s.site, 'bay', 0, ?, 'grant', 1, 'loading' FROM ships s
+      WHERE s.salvo = 1 AND s.number = 1 AND NOT EXISTS (SELECT 1 FROM ships t WHERE t.account_id = s.account_id AND t.salvo = 1 AND t.number = ?)`)
       .run(number, now, number);
   }
+  return { freshDefault };
 }
 
 // A landing names a ship by its ID and has no foreign key into `ships`, so this
@@ -91,7 +113,11 @@ const shipsTable = (name) => `CREATE TABLE IF NOT EXISTS ${name} (
       number INTEGER NOT NULL CHECK (number BETWEEN 1 AND ${SHIPS.max}), site TEXT NOT NULL,
       mode TEXT NOT NULL DEFAULT 'bay' CHECK (mode IN ('bay', 'pallets')),
       version INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, created_via TEXT NOT NULL,
-      UNIQUE (account_id, number)
+      salvo INTEGER NOT NULL DEFAULT 1 CHECK (salvo >= 1),
+      status TEXT NOT NULL DEFAULT 'loading' CHECK (status IN ('loading', 'in_transit', 'landed', 'unused')),
+      launched_at INTEGER,
+      lands_at INTEGER,
+      UNIQUE (account_id, salvo, number)
     ) STRICT;`;
 const cargoTable = (name, ships) => `CREATE TABLE IF NOT EXISTS ${name} (
       ship_id TEXT NOT NULL REFERENCES ${ships}(id), design_id TEXT NOT NULL REFERENCES designs(id),
@@ -100,20 +126,35 @@ const cargoTable = (name, ships) => `CREATE TABLE IF NOT EXISTS ${name} (
     ) STRICT;`;
 
 /**
- * A `ships` table made with a smaller ship limit is rebuilt with this one, rows
- * as they were. Runs inside the caller's transaction with foreign keys on: the
- * new cargo table points at the new ships table before either old one goes, and
- * renaming the new ships table carries that reference to its final name.
+ * A `ships` table made with an older ship limit or without salvo/transit columns is
+ * rebuilt with this one, rows as they were. Runs inside the caller's transaction with
+ * foreign keys on: the new cargo table points at the new ships table before either old
+ * one goes, and renaming the new ships table carries that reference to its final name.
  */
 function rebuildShips(db, sql) {
   const ddl = sql("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ships'").get().sql;
-  if (ddl.includes(`BETWEEN 1 AND ${SHIPS.max})`)) return;
-  const ships = 'id, account_id, number, site, mode, version, created_at, created_via';
+  const have = columns(sql, 'ships');
+  const current = ddl.includes(`BETWEEN 1 AND ${SHIPS.max})`) &&
+    ddl.includes('UNIQUE (account_id, salvo, number)') &&
+    ['salvo', 'status', 'launched_at', 'lands_at'].every((col) => have.includes(col));
+  if (current) {
+    db.exec('CREATE INDEX IF NOT EXISTS ships_by_transit ON ships(lands_at) WHERE launched_at IS NOT NULL;');
+    return;
+  }
+  const base = 'id, account_id, number, site, mode, version, created_at, created_via';
+  const targetCols = `${base}, salvo, status, launched_at, lands_at`;
+  const selectCols = [
+    base,
+    have.includes('salvo') ? 'salvo' : '1',
+    have.includes('status') ? 'status' : "'loading'",
+    have.includes('launched_at') ? 'launched_at' : 'NULL',
+    have.includes('lands_at') ? 'lands_at' : 'NULL',
+  ].join(', ');
   const cargo = 'ship_id, design_id, slot, qty';
   const before = [sql('SELECT COUNT(*) AS n FROM ships').get().n, sql('SELECT COUNT(*) AS n FROM ship_cargo').get().n];
   db.exec(`
     ${shipsTable('ships_rebuilt')}
-    INSERT INTO ships_rebuilt (${ships}) SELECT ${ships} FROM ships;
+    INSERT INTO ships_rebuilt (${targetCols}) SELECT ${selectCols} FROM ships;
     ${cargoTable('ship_cargo_rebuilt', 'ships_rebuilt')}
     INSERT INTO ship_cargo_rebuilt (${cargo}) SELECT ${cargo} FROM ship_cargo;
     DROP TABLE ship_cargo;
@@ -121,8 +162,11 @@ function rebuildShips(db, sql) {
     ALTER TABLE ships_rebuilt RENAME TO ships;
     ALTER TABLE ship_cargo_rebuilt RENAME TO ship_cargo;
     CREATE INDEX ships_by_time ON ships(created_at);
+    CREATE INDEX ships_by_transit ON ships(lands_at) WHERE launched_at IS NOT NULL;
     CREATE INDEX ship_cargo_by_design ON ship_cargo(design_id);
   `);
+  db.exec(`UPDATE ships SET status = 'landed' WHERE status = 'loading'
+    AND EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = ships.id);`);
   const after = [sql('SELECT COUNT(*) AS n FROM ships').get().n, sql('SELECT COUNT(*) AS n FROM ship_cargo').get().n];
   const target = sql("SELECT \"table\" FROM pragma_foreign_key_list('ship_cargo') WHERE \"from\" = 'ship_id'").get()?.table;
   if (after.join() !== before.join() || target !== 'ships' || sql('PRAGMA foreign_key_check(ship_cargo)').all().length) {
@@ -130,15 +174,19 @@ function rebuildShips(db, sql) {
   }
 }
 
-export function makeAccountStore(sql, transaction) {
+export function makeAccountStore(sql, transaction, { inTransaction = () => false, freshDefault = { cooldown_days: false, transit_seconds: false } } = {}) {
   const accountColumns = 'p.id, p.name';
   const claimed = `(p.password IS NOT NULL OR EXISTS (SELECT 1 FROM identities i WHERE i.account_id = p.id))`;
 
-  function addShip(accountId, number, site, via, now) {
+  function addShip(accountId, number, site, via, now, salvo = 1) {
     const id = publicId() + publicId();
-    sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via)
-      VALUES (?, ?, ?, ?, 'bay', 0, ?, ?) ON CONFLICT (account_id, number) DO NOTHING`)
-      .run(id, accountId, number, site, now, via);
+    sql(`INSERT INTO ships (id, account_id, number, site, mode, version, created_at, created_via, salvo, status)
+      VALUES (?, ?, ?, ?, 'bay', 0, ?, ?, ?, 'loading') ON CONFLICT (account_id, salvo, number) DO NOTHING`)
+      .run(id, accountId, number, site, now, via, salvo);
+  }
+
+  function currentSalvo(accountId) {
+    return sql('SELECT MAX(salvo) AS salvo FROM ships WHERE account_id = ?').get(accountId)?.salvo ?? 1;
   }
 
   function requireSignIn(accountId, { provider = '', keyId = '' }) {
@@ -332,12 +380,119 @@ export function makeAccountStore(sql, transaction) {
       sql('DELETE FROM identities WHERE account_id = ? AND provider = ?').run(accountId, provider);
     },
 
+    launchConfig() {
+      const rows = Object.fromEntries(sql('SELECT key, value FROM world_config').all().map(({ key, value }) => [key, value]));
+      return {
+        cooldown_days: parseConfigNum(rows.cooldown_days, DEFAULT_COOLDOWN_DAYS, { min: 0, max: 3650 }),
+        transit_seconds: parseConfigNum(rows.transit_seconds, DEFAULT_TRANSIT_SECONDS, { min: 0, max: 86400 * 30 }),
+      };
+    },
+    setLaunchConfig(patch = {}, now = Date.now()) {
+      const parseStrict = (raw, { min, max }, label) => {
+        if (typeof raw !== 'number' && (typeof raw !== 'string' || raw.trim() === '')) {
+          throw new ApiError(400, `Invalid ${label}`);
+        }
+        const value = Number(raw);
+        if (!Number.isFinite(value) || value < min || value > max) {
+          throw new ApiError(400, `Invalid ${label}`);
+        }
+        return value;
+      };
+      const run = () => {
+        let updated = false;
+        if (patch.cooldown_days !== undefined) {
+          const value = parseStrict(patch.cooldown_days, { min: 0, max: 3650 }, 'cooldown_days');
+          sql(`INSERT INTO world_config (key, value, updated_at) VALUES ('cooldown_days', ?, ?)
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(value), now);
+          freshDefault.cooldown_days = false;
+          updated = true;
+        }
+        if (patch.transit_seconds !== undefined) {
+          const value = parseStrict(patch.transit_seconds, { min: 0, max: 86400 * 30 }, 'transit_seconds');
+          sql(`INSERT INTO world_config (key, value, updated_at) VALUES ('transit_seconds', ?, ?)
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`).run(String(value), now);
+          freshDefault.transit_seconds = false;
+          updated = true;
+        }
+        if (!updated) throw new ApiError(400, 'No launch config fields provided');
+        return accounts.launchConfig();
+      };
+      return inTransaction() ? run() : transaction(run);
+    },
+    seedLaunchConfig(env, now = Date.now()) {
+      if (!env) return;
+      const patch = {};
+      if (freshDefault.cooldown_days && env.ADF_LAUNCH_COOLDOWN_DAYS !== undefined) {
+        patch.cooldown_days = parseConfigNum(env.ADF_LAUNCH_COOLDOWN_DAYS, DEFAULT_COOLDOWN_DAYS, { min: 0, max: 3650 });
+      }
+      if (freshDefault.transit_seconds && env.ADF_TRANSIT_SECONDS !== undefined) {
+        patch.transit_seconds = parseConfigNum(env.ADF_TRANSIT_SECONDS, DEFAULT_TRANSIT_SECONDS, { min: 0, max: 86400 * 30 });
+      }
+      if (Object.keys(patch).length) accounts.setLaunchConfig(patch, now);
+    },
+    playerCooldown(accountId, now = Date.now()) {
+      const { cooldown_days, transit_seconds } = accounts.launchConfig();
+      const salvo = currentSalvo(accountId);
+      const hasLoading = Boolean(sql(`SELECT 1 FROM ships s WHERE s.account_id = ? AND s.salvo = ?
+        AND s.status = 'loading' AND NOT ${landed('s')} LIMIT 1`).get(accountId, salvo));
+      if (hasLoading) {
+        return { active: false, next_salvo_at: null, next_salvo_at_ms: null, cooldown_days, transit_seconds };
+      }
+      const row = sql('SELECT last_launched_at, next_salvo_at FROM players WHERE id = ?').get(accountId);
+      const anchor = cooldownAnchor(accountId, salvo, row?.last_launched_at ?? null);
+      if (anchor == null) {
+        return { active: false, next_salvo_at: null, next_salvo_at_ms: null, cooldown_days, transit_seconds };
+      }
+      const nextMs = Math.round(anchor + cooldown_days * 86400000);
+      const active = now < nextMs;
+      return {
+        active,
+        next_salvo_at: active ? iso(nextMs) : null,
+        next_salvo_at_ms: active ? nextMs : null,
+        cooldown_days,
+        transit_seconds,
+      };
+    },
+    ensureActiveSalvo(accountId, now = Date.now()) {
+      const salvo = currentSalvo(accountId);
+      const hasLoading = Boolean(sql(`SELECT 1 FROM ships s WHERE s.account_id = ? AND s.salvo = ?
+        AND s.status = 'loading' AND NOT ${landed('s')} LIMIT 1`).get(accountId, salvo));
+      if (hasLoading) return { provisioned: false, salvo };
+      const row = sql('SELECT last_launched_at, site FROM players WHERE id = ?').get(accountId);
+      const anchor = cooldownAnchor(accountId, salvo, row?.last_launched_at ?? null);
+      if (anchor == null) return { provisioned: false, salvo };
+      const { cooldown_days } = accounts.launchConfig();
+      const nextMs = Math.round(anchor + cooldown_days * 86400000);
+      if (now < nextMs) return { provisioned: false, salvo };
+      const nextSalvo = salvo + 1;
+      const run = () => {
+        if (currentSalvo(accountId) !== salvo) return { provisioned: false, salvo: currentSalvo(accountId) };
+        const defaultSite = sql('SELECT site FROM ships WHERE account_id = ? AND salvo = ? AND number = 1').get(accountId, salvo)?.site
+          ?? row.site ?? 'jezero';
+        for (let number = 1; number <= SHIPS.max; number++) {
+          addShip(accountId, number, defaultSite, 'salvo', now, nextSalvo);
+        }
+        return { provisioned: true, salvo: nextSalvo };
+      };
+      return inTransaction() ? run() : transaction(run);
+    },
+
     ships(accountId) {
-      return sql(`SELECT s.number, s.site, s.mode, s.version, s.created_at,
+      const salvo = currentSalvo(accountId);
+      return sql(`SELECT s.id, s.number, s.salvo, s.status, s.site, s.mode, s.version, s.created_at,
+          s.launched_at, s.lands_at, ${landed('s')} AS landed,
           coalesce((SELECT SUM(qty) FROM ship_cargo c WHERE c.ship_id = s.id), 0) AS pieces
-        FROM ships s WHERE s.account_id = ? ORDER BY s.number`).all(accountId)
-        .map((row) => ({ number: row.number, site: row.site, mode: row.mode, version: row.version,
-          pieces: row.pieces, created_at: iso(row.created_at) }));
+        FROM ships s WHERE s.account_id = ? AND s.salvo = ? ORDER BY s.number`).all(accountId, salvo)
+        .map((row) => {
+          const isLanded = Boolean(row.landed);
+          const status = isLanded ? 'landed' : row.status === 'unused' ? 'unused' : row.launched_at != null ? 'in_transit' : 'loading';
+          return {
+            number: row.number, salvo: row.salvo, status, site: row.site, mode: row.mode, version: row.version,
+            pieces: row.pieces, created_at: iso(row.created_at),
+            launched_at: iso(row.launched_at), launched_at_ms: row.launched_at ?? null,
+            lands_at: iso(row.lands_at), lands_at_ms: row.lands_at ?? null,
+          };
+        });
     },
     /** A ship's landing record as the player may see it, or null before it lands. */
     shipLanding(shipId) {
@@ -347,19 +502,70 @@ export function makeAccountStore(sql, transaction) {
       return { site: row.site, spot: row.spot, plot_id: row.plot_id, time: row.time, rect, pieces_landed: things.length - 1, kept, unreached };
     },
     ship(accountId, number) {
-      const row = sql(`SELECT s.id, s.number, s.site, ${landed('s')} AS landed
-        FROM ships s WHERE s.account_id = ? AND s.number = ?`).get(accountId, number);
-      return row && { id: row.id, number: row.number, site: row.site, landed: Boolean(row.landed) };
+      const row = sql(`SELECT s.id, s.number, s.site, s.salvo, s.status, s.launched_at, s.lands_at, ${landed('s')} AS landed
+        FROM ships s WHERE s.account_id = ? AND s.number = ? ORDER BY s.salvo DESC LIMIT 1`).get(accountId, number);
+      if (!row) return undefined;
+      const isLanded = Boolean(row.landed);
+      const status = isLanded ? 'landed' : row.status === 'unused' ? 'unused' : row.launched_at != null ? 'in_transit' : 'loading';
+      return {
+        id: row.id, number: row.number, site: row.site, salvo: row.salvo, status,
+        landed: isLanded, in_transit: !isLanded && row.launched_at != null,
+        launched_at: row.launched_at, lands_at: row.lands_at,
+      };
     },
     /**
      * A landed ship is on Mars: its hold and destination are fixed for good. Landed
      * once it has a record, or once the world holds its plot (the record follows).
      */
     shipLanded: (shipId) => Boolean(sql(`SELECT ${landed('s')} AS landed FROM ships s WHERE s.id = ?`).get(shipId)?.landed),
+    shipInTransit: (shipId) => Boolean(sql(`SELECT 1 FROM ships s WHERE s.id = ? AND s.launched_at IS NOT NULL AND NOT ${landed('s')}`).get(shipId)),
     setShipSite(accountId, number, site) {
       const ship = accounts.ship(accountId, number);
-      if (ship?.landed) throw new ApiError(409, 'ship_landed');
-      return sql('UPDATE ships SET site = ? WHERE account_id = ? AND number = ?').run(site, accountId, number).changes > 0;
+      if (!ship) return false;
+      if (ship.landed) throw new ApiError(409, 'ship_landed');
+      if (ship.in_transit) throw new ApiError(409, 'ship_in_transit');
+      return sql('UPDATE ships SET site = ? WHERE id = ?').run(site, ship.id).changes > 0;
+    },
+    launchSalvoShips(accountId, { shipIds, unusedIds, now, landsAt, nextSalvoAt }) {
+      const run = () => {
+        for (const id of shipIds) {
+          sql(`UPDATE ships SET status = 'in_transit', launched_at = ?, lands_at = ?, version = version + 1 WHERE id = ?`)
+            .run(now, landsAt, id);
+        }
+        for (const id of unusedIds) {
+          sql(`UPDATE ships SET status = 'unused', version = version + 1 WHERE id = ?`).run(id);
+        }
+        sql('UPDATE players SET last_launched_at = ?, next_salvo_at = ? WHERE id = ?').run(now, nextSalvoAt, accountId);
+      };
+      if (inTransaction()) run();
+      else transaction(run);
+    },
+    activeTransits() {
+      return sql(`SELECT s.id AS ship_id, s.number, s.salvo, s.site, s.launched_at, s.lands_at,
+        p.id AS owner_id, p.name AS owner, p.rowid AS signup
+        FROM ships s JOIN players p ON p.id = s.account_id
+        WHERE s.launched_at IS NOT NULL AND NOT ${landed('s')} AND ${active}
+        ORDER BY s.lands_at, s.launched_at, p.rowid, s.number, s.id`).all().map((row) => ({ ...row }));
+    },
+    nextTransitAt() {
+      return sql(`SELECT MIN(s.lands_at) AS t FROM ships s JOIN players p ON p.id = s.account_id
+        WHERE s.launched_at IS NOT NULL AND s.lands_at IS NOT NULL AND NOT ${landed('s')} AND ${active}`).get()?.t ?? null;
+    },
+    dueTransitInput(now) {
+      const due = `s.launched_at IS NOT NULL AND s.lands_at IS NOT NULL AND s.lands_at <= ?
+        AND NOT ${landed('s')} AND ${active}`;
+      return {
+        ships: sql(`SELECT s.id, s.site, s.number, s.salvo, s.launched_at, s.lands_at,
+          p.rowid AS signup, p.id AS owner_id, p.name AS owner_name
+          FROM ships s JOIN players p ON p.id = s.account_id WHERE ${due}
+          ORDER BY s.lands_at, s.launched_at, p.rowid, s.number, s.id`).all(now)
+          .map(({ owner_id, owner_name, ...ship }) => ({ ...ship, owner: { id: owner_id, name: owner_name } })),
+        cargo: sql(`SELECT c.ship_id, c.design_id, c.slot, c.qty FROM ship_cargo c
+          JOIN ships s ON s.id = c.ship_id JOIN players p ON p.id = s.account_id
+          WHERE c.qty > 0 AND ${due}`).all(now).map((row) => ({ ...row })),
+        landed: sql('SELECT ship_id, site, json FROM landings').all()
+          .map(({ ship_id, site, json }) => ({ ship_id, site, rect: JSON.parse(json).rect })),
+      };
     },
 
     /**
@@ -369,11 +575,13 @@ export function makeAccountStore(sql, transaction) {
      */
     landingInput() {
       // A ship whose plot the world already holds has landed, recorded or not.
-      const notLanded = `NOT EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id)
+      const notLanded = `s.status <> 'unused'
+        AND NOT EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id)
         AND NOT EXISTS (SELECT 1 FROM suspended_accounts a WHERE a.account_id = s.account_id)
         ${worldParcels() ? "AND NOT EXISTS (SELECT 1 FROM world_parcels w WHERE w.id = 'plot-' || s.id)" : ''}`;
       return {
-        ships: sql(`SELECT s.id, s.site, s.number, p.rowid AS signup, p.id AS owner_id, p.name AS owner_name
+        ships: sql(`SELECT s.id, s.site, s.number, s.salvo, s.launched_at, s.lands_at,
+          p.rowid AS signup, p.id AS owner_id, p.name AS owner_name
           FROM ships s JOIN players p ON p.id = s.account_id WHERE ${notLanded}`).all()
           .map(({ owner_id, owner_name, ...ship }) => ({ ...ship, owner: { id: owner_id, name: owner_name } })),
         cargo: sql(`SELECT c.ship_id, c.design_id, c.slot, c.qty FROM ship_cargo c JOIN ships s ON s.id = c.ship_id
@@ -397,7 +605,7 @@ export function makeAccountStore(sql, transaction) {
       if (from === to) return out;
       if (new Date().toISOString() >= sql('SELECT closes_at FROM world WHERE season = 1').get().closes_at) return { ...out, closed: true };
       const ships = sql(`SELECT DISTINCT s.id AS ship_id, p.name AS account, s.number FROM ship_cargo c JOIN ships s ON s.id = c.ship_id
-        JOIN players p ON p.id = s.account_id WHERE c.design_id = ? AND NOT ${landed('s')}
+        JOIN players p ON p.id = s.account_id WHERE c.design_id = ? AND s.launched_at IS NULL AND s.status = 'loading' AND NOT ${landed('s')}
         AND NOT EXISTS (SELECT 1 FROM design_owners o WHERE o.design_id = c.design_id AND o.owner_id = s.account_id)
         ORDER BY s.id`).all(from).map((row) => ({ ...row }));
       for (const ship of ships) {
@@ -441,9 +649,12 @@ export function makeAccountStore(sql, transaction) {
       const row = sql('SELECT time, json FROM landing_windows WHERE closes_at = ?').get(closesAt);
       return row && { time: row.time, ...JSON.parse(row.json) };
     },
-    landings() {
-      return sql('SELECT ship_id, account_id, site, spot, plot_id, time, json FROM landings ORDER BY time, plot_id').all()
-        .map(({ json, ...row }) => ({ ...row, ...JSON.parse(json) }));
+    landings({ windowOnly = false } = {}) {
+      const q = windowOnly
+        ? `SELECT l.ship_id, l.account_id, l.site, l.spot, l.plot_id, l.time, l.json FROM landings l
+           LEFT JOIN ships s ON s.id = l.ship_id WHERE s.launched_at IS NULL ORDER BY l.time, l.plot_id`
+        : 'SELECT ship_id, account_id, site, spot, plot_id, time, json FROM landings ORDER BY time, plot_id';
+      return sql(q).all().map(({ json, ...row }) => ({ ...row, ...JSON.parse(json) }));
     },
     /** A ship as the landing plans it, with its hold, whether landed or not. */
     shipHold(shipId) {
@@ -463,8 +674,8 @@ export function makeAccountStore(sql, transaction) {
      */
     worldLandings() {
       if (!worldParcels()) return [];
-      return sql(`SELECT s.id AS ship_id, w.json FROM ships s JOIN world_parcels w ON w.id = 'plot-' || s.id
-        WHERE NOT EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id) ORDER BY s.id`).all().map(({ ship_id, json }) => {
+      return sql(`SELECT s.id AS ship_id, s.launched_at, w.json FROM ships s JOIN world_parcels w ON w.id = 'plot-' || s.id
+        WHERE NOT EXISTS (SELECT 1 FROM landings l WHERE l.ship_id = s.id) ORDER BY s.id`).all().map(({ ship_id, launched_at, json }) => {
         const parcel = JSON.parse(json), prefix = `land-${ship_id}-`, found = new Map();
         const like = prefix.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
         for (const { thing_id, public_json } of sql(`SELECT thing_id, public_json FROM site_events
@@ -478,7 +689,7 @@ export function makeAccountStore(sql, transaction) {
         const order = (id) => id === prefix + 'ship' ? -1 : Number(id.slice(prefix.length));
         const things = [...found.values()].sort((a, b) => order(a.id) - order(b.id))
           .map(({ id, design_id, state }) => ({ id, design_id, pos: state.pos, heading: state.heading }));
-        return { ship_id, site: parcel.site, owner: { id: parcel.owner.id, name: parcel.owner.name }, rect: parcel.rect,
+        return { ship_id, launched_at, site: parcel.site, owner: { id: parcel.owner.id, name: parcel.owner.name }, rect: parcel.rect,
           time: parcel.created, things };
       });
     },
@@ -507,6 +718,7 @@ export function makeAccountStore(sql, transaction) {
         const json = { rect, things, ...(kept?.length && { kept }), ...(unreached?.length && { unreached }) };
         sql(`INSERT INTO landings (ship_id, account_id, site, spot, plot_id, time, json) VALUES (?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (ship_id) DO NOTHING`).run(ship_id, owner.id, site, spot, `plot-${ship_id}`, landed, JSON.stringify(json));
+        sql(`UPDATE ships SET status = 'landed' WHERE id = ?`).run(ship_id);
         for (const { design_id } of things) sql('INSERT OR IGNORE INTO world_designs VALUES (?)').run(design_id);
       }
     },
@@ -545,6 +757,18 @@ export function makeAccountStore(sql, transaction) {
     },
   };
   return accounts;
+
+  function cooldownAnchor(accountId, salvo, lastLaunchedAt) {
+    if (lastLaunchedAt != null) return lastLaunchedAt;
+    // Legacy / window-landed accounts have all ships in this salvo landed without
+    // last_launched_at set. Anchor cooldown to the salvo's latest landing time so
+    // they transition into the next salvo instead of being permanently stranded.
+    const hasInTransit = Boolean(sql(`SELECT 1 FROM ships s WHERE s.account_id = ? AND s.salvo = ?
+      AND s.launched_at IS NOT NULL AND NOT ${landed('s')} LIMIT 1`).get(accountId, salvo));
+    if (hasInTransit) return null;
+    return sql(`SELECT MAX(l.time) AS t FROM landings l JOIN ships s ON s.id = l.ship_id
+      WHERE s.account_id = ? AND s.salvo = ?`).get(accountId, salvo)?.t ?? null;
+  }
 
   function keyView(row) {
     return { id: row.id, label: row.label, hint: row.hint, legacy: Boolean(row.legacy),

@@ -177,7 +177,11 @@ export function nearestSource(site, thing, model, pos) {
     in_reach: best.gap <= best.reach } : { nearest_source: null, in_reach: false };
 }
 
-// What stops a straight drive: a fixed placement's keep-out, a parcel closed
+// Vehicles collide with a placement's physical footprint (`vehicle_r`), not
+// a reactor's radiation keep-out disc (`r`), which applies only to placements and land.
+const obstacleRadius = (entry) => entry.vehicle_r ?? entry.r;
+
+// What stops a straight drive: a fixed placement's physical hull, a parcel closed
 // to this owner, and another owner's work area. Machines never stop machines.
 export function blockedRoute(site, thing, radius, from, to, escape = true, visitPlot, lessor) {
   const box = bounds(from, to, radius), owner = thing.owner?.id;
@@ -185,7 +189,8 @@ export function blockedRoute(site, thing, radius, from, to, escape = true, visit
     site.things.get(holder)?.owner.id !== owner && site.overlapsLease(holder, box))) return true;
   if (site.land.blocks(owner, from, to, radius, visitPlot, lessor)) return true;
   if (!site.space.entries.size) return false;
-  return site.space.query(box, thing.id, ({ center, r }) => {
+  return site.space.query(box, thing.id, (entry) => {
+    const { center } = entry, r = obstacleRadius(entry);
     const clearance = radius + r;
     if (!intersectsCircle(from, to, ...center, clearance)) return false;
     // Allow an object that started in an overlap to move away from its centre.
@@ -257,7 +262,7 @@ export function standsIn(pos, heading, thing, model, box) {
  * the one with the lower ID goes elsewhere, the other waits) or null.
  */
 export function protectedIn(site, thing, box, t, core = box, until = t) {
-  if (site.space.entries.size && site.space.query(box, thing.id, ({ center, r }) => hitsBox(center, r, box))) return 'fixed';
+  if (site.space.entries.size && site.space.query(box, thing.id, (entry) => hitsBox(entry.center, obstacleRadius(entry), box))) return 'fixed';
   const reach = bounds(box.slice(0, 2), box.slice(2), FOOTING_PAD_M);
   let found = null;
   const check = (id) => {
@@ -529,7 +534,7 @@ function waypoint(site, owner, from, target, direct, lessor) {
   for (const reach of [224, 248, 200, 176, 152, 128, 104]) {
     const p = pointToward(from, target, reach / direct);
     if (site.land.mayEnter(owner, p[0], p[1], 0, undefined, lessor) && !site.space.query([p[0], p[1], p[0], p[1]], null,
-      ({ center, r }) => distance(center, p) < r)) return p;
+      (entry) => distance(entry.center, p) < obstacleRadius(entry))) return p;
   }
   return pointToward(from, target, 224 / direct);
 }
@@ -539,7 +544,7 @@ const roundPos = (p) => [round2(p[0]), round2(p[1])];
 // A stop's detail is stored and replayed: candidates are taken in an order that
 // depends only on where they are and their IDs, never on how sets were filled.
 const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-const nearestEdge = (point) => (a, b) => (distance(point, a.center) - a.r) - (distance(point, b.center) - b.r) || byId(a, b);
+const nearestEdge = (point) => (a, b) => (distance(point, a.center) - obstacleRadius(a)) - (distance(point, b.center) - obstacleRadius(b)) || byId(a, b);
 
 /**
  * What stands in a drive's way, for the detail of a no_path or no_entry stop. For
@@ -571,20 +576,24 @@ export function routeDetail(site, thing, model, target, visit = null, { stop = '
     }
   }
   const skip = (entry) => destination && entry.center[0] === destination.center[0] && entry.center[1] === destination.center[1];
-  // Keep-outs over the target, or else the nearest one across a short straight line to it.
+  // Physical footprints over the target, or else the nearest one across a short straight line to it.
   const near = site.space.entries.size ? site.space.find(bounds(target, target, radius), thing.id).filter((e) => !skip(e)) : [];
-  let hit = near.filter(({ center, r }) => distance(target, center) < r + radius).sort(nearestEdge(target))[0];
+  let hit = near.filter((e) => distance(target, e.center) < obstacleRadius(e) + radius).sort(nearestEdge(target))[0];
   if (!hit && direct <= 512 && site.space.entries.size) {
     const along = site.space.find(bounds(from, target, radius), thing.id)
-      .filter((e) => !skip(e)).filter(({ center, r }) => intersectsCircle(from, target, ...center, r + radius) && distance(from, center) >= r + radius);
+      .filter((e) => !skip(e)).filter((e) => {
+        const r = obstacleRadius(e);
+        return intersectsCircle(from, target, ...e.center, r + radius) && distance(from, e.center) >= r + radius;
+      });
     hit = along.sort(nearestEdge(from))[0];
   }
   if (hit) {
     const blocker = site.things.get(hit.id), spec = blocker && site.model(blocker.design_id);
-    const span = distance(from, hit.center), clear = hit.r + radius + 0.5;
+    const hitR = obstacleRadius(hit);
+    const span = distance(from, hit.center), clear = hitR + radius + 0.5;
     const ux = span > EPS ? (from[0] - hit.center[0]) / span : 1, uz = span > EPS ? (from[1] - hit.center[1]) / span : 0;
     Object.assign(detail, { blocker: hit.id, blocker_owner: blocker?.owner.name ?? null, blocker_pos: roundPos(hit.center),
-      keep_out_m: round2(hit.r), clearance_m: round2(hit.r + radius), inside_keep_out: distance(target, hit.center) < hit.r + radius,
+      keep_out_m: round2(hitR), clearance_m: round2(hitR + radius), inside_keep_out: distance(target, hit.center) < hitR + radius,
       nearest_clear: roundPos([hit.center[0] + ux * clear, hit.center[1] + uz * clear]) });
     // A bank or generator is reached by charging from it, not by driving to it (N6).
     if (spec && (spec.battery_Wh > 0 || spec.solar_W > 0 || spec.reactor_W > 0)) {
@@ -645,8 +654,8 @@ function approachSides(site, thing, model, preferred, destination, visit) {
     const parcel = refusingParcel(site, thing, model, p, visit);
     if (parcel) return { ...side, blocked_by: 'plot', parcel: parcel.id, parcel_owner: parcel.owner.name };
     const hit = site.space.entries.size ? site.space.find(bounds(p, p, radius), thing.id)
-      .filter((e) => !own(e) && distance(p, e.center) < e.r + radius).sort(nearestEdge(p))[0] : null;
-    if (hit) return { ...side, blocked_by: 'keep_out', blocker: hit.id, keep_out_m: round2(hit.r) };
+      .filter((e) => !own(e) && distance(p, e.center) < obstacleRadius(e) + radius).sort(nearestEdge(p))[0] : null;
+    if (hit) return { ...side, blocked_by: 'keep_out', blocker: hit.id, keep_out_m: round2(obstacleRadius(hit)) };
     if (!test.allowed(...p)) return { ...side, blocked_by: 'ground' };
     return { ...side, blocked_by: 'clear' };
   });
@@ -678,7 +687,7 @@ function* driveTo(site, thing, model, target, t, localWork = false, visit = null
   if (pending) return { wait: 'reserved', box: pending.box, until: pending.until };
   const test = legs(site, thing, model), radius = test.radius;
   const nearFixed = (p, extra = 0) => site.space.query(bounds(p, p, radius + extra), thing.id,
-    ({ center, r }) => distance(p, center) < r + radius + extra);
+    (entry) => distance(p, entry.center) < obstacleRadius(entry) + radius + extra);
   const clearTarget = (p) => test.allowed(...p) && !nearFixed(p);
   const stands = (p) => mayStand(site, thing, model, p, visit, lessor);
   if (!localWork && !goals && direct > ROUTE_LIMITS.max_m && !clearTarget(target)) return { stop: 'no_path' };

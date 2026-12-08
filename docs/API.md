@@ -183,27 +183,50 @@ leave the account with no password, provider or legacy key.
 
 ### Ships
 
-An account has three ships, all from sign-up, and never more. Each has its own
-hold and destination. A ship with an empty hold does not fly: it stays for a
-later window. Linking a sign-in identity gives no ship.
+Every account starts with a salvo of three empty ships (`salvo: 1`, `number: 1..3`)
+and unlimited prep time. Load 1–3 ships with landable cargo and launch immediately
+with `POST /api/ships/launch` (or MCP `ships_launch`). Empty ships in that salvo are
+retired as `status: "unused"`. Launched ships transit for `transit_seconds` (default
+300 s) and land automatically on Mars. Once `cooldown_days` (default 7, live-configurable)
+has elapsed since `last_launched_at` (or since the salvo's latest landing time for legacy /
+window-landed salvos), accessing ships, manifests, or launching provisions a fresh salvo
+(`salvo + 1`) of three empty ships while keeping all historical landed ship rows intact.
+`GET /api/ships` (and MCP `ships_list`) returns the account's active salvo; plots landed
+from earlier salvos remain queryable via `land_get` and `/api/sites/:site/landed`. Linking
+a sign-in identity gives no ship. Note: the multi-salvo schema migration rebuilds `ships`
+with `UNIQUE(account_id, salvo, number)`, so rolling back to an older server binary
+requires restoring the paired pre-deploy `adf.db` backup.
 
     GET   /api/me (auth) -> {
             player: { id, name }, site, auth: "session" | "agent" | "legacy",
             ships: [ship],
+            cooldown: { active, next_salvo_at, next_salvo_at_ms, cooldown_days, transit_seconds },
             account: { password, claimed, providers: [{ provider, linked_at }], created_at },
             mcp: { url, key, command, link, keys? }
           }
     PATCH /api/me (auth) { site }              -> same as GET. Sets ship 1's destination.
-    GET   /api/ships (auth)                    -> { ships: [ship] }
+    GET   /api/ships (auth)                    -> { ships: [ship], cooldown, server_now_ms }
     PATCH /api/ships/:number (auth) { site }   -> ship
+    POST  /api/ships/launch (auth)             -> {
+            salvo, launched: [{ ship_id, number, salvo, site, status,
+                                launched_at, launched_at_ms, lands_at, lands_at_ms,
+                                spot, target_pos }],
+            unused: [number],
+            launched_at, launched_at_ms, lands_at, lands_at_ms, transit_seconds, cooldown
+          }
 
-    ship = { number, site, mode, version, pieces, created_at, landed, landed_at, plot_id,
+    ship = { ship_id?, number, salvo, status, site, mode, version, pieces, created_at,
+             launched_at, launched_at_ms, lands_at, lands_at_ms,
+             landed, landed_at, plot_id,
              landing_plot: { status, site, spot?, centre?, rect?, side_m?, nearest_public_reactor?: { pos, distance_m } },
              kept: [{ ..., reason, why }], unreached: [...], transit?: { reason, why } }
 
+`status` is `"loading"`, `"in_transit"`, `"landed"` or `"unused"`.
+`POST /api/ships/launch` refuses with 400 `nothing_to_launch` if no ship in the
+active salvo has landable cargo, or 409 `launch_cooldown` with
+`{ next_salvo_at, next_salvo_at_ms, cooldown_days }` while on cooldown.
 `landing_plot.status` is `landed`, `expected` (where the ship would land if
-the window closed now; spots go out in sign-up rounds, so it can move until
-the close), `no_free_spot`, `nothing_landable` or `unknown`. `kept` lists the
+launched now), `no_free_spot`, `nothing_landable` or `unknown`. `kept` lists the
 pieces left in the hold at landing, each with `reason` (`invalid_design`,
 `no_room`, `no_way_out`, `unknown`) and a plain `why`; `unreached` the pieces
 that landed where no machine of the hold can reach them; `transit` says why a
@@ -212,9 +235,10 @@ Unix milliseconds.
 
 `site` in `/api/me` is ship 1's destination, kept for the old client.
 A destination change increments the ship's version and emits a `manifest`
-event with the ship number and new version.
+event with the ship number and new version. Launching emits a `launch` event on
+the account's SSE stream.
 A landed ship's destination and manifest are locked with 409 `ship_landed`
-(`field: "ship"`); it is answered before `window_closed`.
+(`field: "ship"`), and an in-transit ship with 409 `ship_in_transit` (`field: "ship"`).
 `mcp.link` is null for a browser session and for a legacy key: only an agent
 key (`adfk_`) signs in by link, so a legacy key holder makes an agent key to
 get one.
@@ -227,12 +251,18 @@ null for players from before accounts. site: `"jezero"` | `"korolev"`.
     GET /api/world -> { season: 1, window: { opens_at, closes_at }, now,
                         players, ships: { jezero, korolev },
                         phase, landing: { at_close, on, time, done },
+                        transits: [{ ship_id, number, salvo, owner_id, owner, site,
+                                     launched_at, launched_at_ms, lands_at, lands_at_ms,
+                                     spot, target_pos }],
+                        launch_config: { transit_seconds, cooldown_days },
                         next_window: null, next_window_reason,
                         sol: { number, length_s, real_time, next_at },
                         sites: { <site>: { name, lat_deg, lon_east_deg, radius_m, landing_spots,
                                  public_reactors: [[x, z]], public_reactor_keep_out_m,
                                  local_solar_hour, day, sun_elevation_deg, next_sunrise_at, next_sunset_at } } }
          ships counts the ships with cargo, by destination; players counts accounts with a ship.
+         transits lists all currently launched ships awaiting touchdown, in arrival order, with
+         their reserved landing spot and expected Starship touchdown coordinates (`target_pos`).
          phase is open, closed (ships waiting to land) or landed; landing.on is whether this
          server lands ships. next_sunrise_at and next_sunset_at are null only when the sun
          does not cross the horizon in the next two sols. Every time has a *_ms twin in
@@ -381,11 +411,10 @@ many copies they carry, if the author later unpublishes or deletes it. A ship ke
 geometry for packing even when the design is private. Once the
 player has unloaded every copy from all their ships, a deleted or unpublished
 design of someone else can no longer be loaded. Ship mode is `"bay"` (default, including migrated
-ships) or `"pallets"`. A ship must be empty to change mode. Mutations require an
-open launch window. Each cargo, mode or destination change increments `version` and emits
+ships) or `"pallets"`. A ship must be empty to change mode. Active unlaunched
+ships have unlimited prep time with no global window lockout. Each cargo, mode or destination change increments `version` and emits
 a `manifest` event with that version. Requests that leave the ship unchanged
-keep its version. A 409 with `unload_first` or `window_closed` explains those conflicts,
-and `ship_landed` a change to a landed ship. Once the ship has landed, or its
+keep its version. A 409 with `unload_first` explains a mode conflict; `ship_in_transit`, `ship_landed` or `launch_cooldown` explains edits to a locked or retired salvo. Once the ship has landed, or its
 window has landed without it, the manifest also carries `landed`, `kept`,
 `unreached` and `transit` as in `ship`.
 There is no balance and no cost check: cost is reported in joules only.
@@ -1191,8 +1220,9 @@ place in the quota; ships that carry the design keep their cargo.
 `manifest_add({ design_id, count?, slot?, ship? })`,
 `manifest_remove({ design_id, count?, slot?, ship? })` and
 `site_choose({ site, ship? })` use the same rules as the HTTP routes; `ship` is
-1, 2 or 3 and defaults to 1. `ships_list()` returns `{ ships }` as in
-`GET /api/ships`. Add defaults to one copy. Remove defaults to all copies in the selector.
+1, 2 or 3 and defaults to 1. `ships_list()` returns `{ ships, cooldown }` as in
+`GET /api/ships`. `ships_launch()` launches all loaded ships in the active salvo
+immediately, as in `POST /api/ships/launch`. Add defaults to one copy. Remove defaults to all copies in the selector.
 The older absolute `qty` form remains available on `manifest_add`.
 Load failures have `isError: true` with `{ error, field, reason, detail,
 failures }` in `structuredContent`, as in the manifest routes. The MCP guide includes the loading workflow.
@@ -1202,8 +1232,8 @@ failures }` in `structuredContent`, as in the manifest routes. The MCP guide inc
 | Status | `error` values |
 | --- | --- |
 | 400 | `Invalid request`, `Expected JSON body` (MCP POST with no body) |
-| 400 | `bad_input`, `bad_name`, `short_password`, `bad_return`, `bad_code`, `unknown_design_field`, `bad_design_field`, `bad_design_name` |
-| 400 | `Invalid site`, `Invalid design id`, `Invalid ship` |
+| 400 | `bad_input`, `bad_name`, `short_password`, `bad_return`, `bad_code`, `unknown_design_field`, `bad_design_field`, `bad_design_name`, `nothing_to_launch` |
+| 400 | `Invalid site`, `Invalid design id`, `Invalid ship`, `Invalid cooldown_days`, `Invalid transit_seconds`, `No launch config fields provided` |
 | 400 | `Invalid owner`, `Invalid published filter`, `Invalid limit`, `Invalid offset`, `Invalid view`, `Invalid width`, `Invalid height` |
 | 400 | `Invalid manifest mode`, `Invalid quantity`, `Invalid slot`, `Slots require pallet mode` |
 | 400 | `Design JSON is too deeply nested`, `Design numbers must be finite`, `Design JSON is too large`, or the first design validation message from `stats.errors` |
@@ -1211,7 +1241,7 @@ failures }` in `structuredContent`, as in the manifest routes. The MCP guide inc
 | 403 | `agent_key` (an agent key on an account route), `Design belongs to another player`, `design_hidden`, `publish_held` (a moderator has hidden one of the caller's designs) |
 | 404 | `no_ship`, `no_session`, `no_key`, `not_linked`, `no_provider`, `provider_off`, `no_account`, `economy_off`, `Design not found`, `Endpoint not found` |
 | 409 | `name_taken`, `name_reserved`, `design_quota`, `design_superseded`, `design_deleted`, `key_limit`, `identity_taken`, `provider_linked`, `last_sign_in`, `conflict`, `Design id collision` |
-| 409 | `unload_first`, `window_closed`, `piece_limit`, `mass`, `height`, `footprint`, `packing_budget`, `folding_required`, `invalid_design`, `plot_full`, `ship_landed` |
+| 409 | `unload_first`, `window_closed`, `ship_in_transit`, `launch_cooldown`, `piece_limit`, `mass`, `height`, `footprint`, `packing_budget`, `folding_required`, `invalid_design`, `plot_full`, `ship_landed` |
 | 410 | `use_signup` (`POST /api/session`, the old callsign sign-up, is gone) |
 | 413 | `design_too_large` (over 192 KiB), `Request body too large` |
 | 429 | `rate_limit`, `signup_full`, `locked`, `Rate limit reached`, `read_budget`, `storage_rate`, `too_many_streams`, `Too many event streams` (with `Retry-After`) |
@@ -1490,10 +1520,20 @@ the public address it shows whether visitors' own addresses reach the server
 (Deploy, step 8). These routes require `Authorization: Bearer <ADF_ADMIN_KEY>` and return
 404 when the key has not been configured.
 
-    POST /api/admin/designs/:id/hide
-    POST /api/admin/designs/:id/unhide
-    POST /api/admin/accounts/:id/suspend
-    POST /api/admin/accounts/:id/restore
+    POST  /api/admin/designs/:id/hide
+    POST  /api/admin/designs/:id/unhide
+    POST  /api/admin/accounts/:id/suspend
+    POST  /api/admin/accounts/:id/restore
+    GET   /api/admin/launch-config
+          -> { cooldown_days, transit_seconds }
+    PATCH /api/admin/launch-config { cooldown_days?, transit_seconds? }
+          -> { cooldown_days, transit_seconds }
+
+`launch-config` is persisted in `world_config`, seeded from
+`ADF_LAUNCH_COOLDOWN_DAYS` (default `7`, fractional days allowed) and
+`ADF_TRANSIT_SECONDS` (default `300`). Updating `cooldown_days` live takes
+effect immediately for existing active cooldowns (`last_launched_at +
+cooldown_days * 86400000`).
 
 Each moderation action returns 204 and can be repeated. Hiding affects all
 public copies of a design ID, including previews. The owner can still read

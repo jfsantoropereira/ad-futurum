@@ -637,10 +637,17 @@ export function assignSpots({ ships, cargo, describe, spots, landed = [], areas 
     next.set(site, list.length);
     return null;
   };
-  // Every login's first ship with something landable before anyone's second,
-  // seconds before thirds; each round in sign-up order.
-  const bySignup = ships.toSorted((a, b) => a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
-  const holdsOf = new Map(bySignup.map((ship) => [ship.id, holdPieces(holds.get(ship.id) ?? [], describe)]));
+  // In-transit ships claim spots first in launch order so an announced landing
+  // spot stays stable even if transit duration is later shortened for newer
+  // launches; unlaunched ships follow in sign-up rounds.
+  const holdsOf = new Map(ships.map((ship) => [ship.id, holdPieces(holds.get(ship.id) ?? [], describe)]));
+  const orderedTransit = ships
+    .filter((ship) => ship.launched_at != null)
+    .toSorted((a, b) => a.launched_at - b.launched_at ||
+      (a.lands_at ?? Infinity) - (b.lands_at ?? Infinity) || a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
+  const bySignup = ships
+    .filter((ship) => ship.launched_at == null)
+    .toSorted((a, b) => a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
   const rank = new Map(), counted = new Map();
   for (const ship of bySignup) {
     if (!holdsOf.get(ship.id).pieces.length) continue;
@@ -648,8 +655,9 @@ export function assignSpots({ ships, cargo, describe, spots, landed = [], areas 
     rank.set(ship.id, counted.get(owner) ?? 0);
     counted.set(owner, (counted.get(owner) ?? 0) + 1);
   }
-  const ordered = bySignup.toSorted((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) ||
+  const orderedUnlaunched = bySignup.toSorted((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) ||
     a.signup - b.signup || a.number - b.number || compare(a.id, b.id));
+  const ordered = [...orderedTransit, ...orderedUnlaunched];
   return ordered.map((ship) => {
     const { pieces, invalid } = holdsOf.get(ship.id);
     return { ship, pieces, invalid, spot: pieces.length ? freeSpot(ship.site) : null };
@@ -659,32 +667,83 @@ export function assignSpots({ ships, cargo, describe, spots, landed = [], areas 
 let siteData = null;
 /** The spot lists, public reactors and areas, read once: they change only with a deploy. */
 export function landingSites() {
-  siteData ??= { spots: loadSpots(), keepOuts: loadKeepOuts(), areas: loadAreaPolygons() };
+  siteData ??= { spots: loadSpots(), towards: loadTowards(), keepOuts: loadKeepOuts(), areas: loadAreaPolygons() };
   return siteData;
+}
+
+/**
+ * Expected world [x, z] of the Starship placement on `spotPos` facing `towards`,
+ * matching arrange() + layoutPlot() (ship sits at s = h, t = up(R + inset) on the
+ * preferred edge facing `towards`).
+ */
+export function expectedShipPos(spotPos, starshipRadius, towards, rules = LANDING) {
+  const side = rules.plot_side_m, h = side / 2, [cx, cz] = spotPos;
+  const { inset_m: inset, step_m: step } = rules;
+  const shipT = Math.ceil((starshipRadius + inset) / step - 1e-9) * step;
+  const edges = towards
+    ? EDGES.toSorted((a, b) => Math.hypot(cx + a[1].out[0] * h - towards[0], cz + a[1].out[1] * h - towards[1]) -
+      Math.hypot(cx + b[1].out[0] * h - towards[0], cz + b[1].out[1] * h - towards[1]))
+    : EDGES;
+  const { T } = edges[0][1];
+  return [round2(cx + T[0] * (shipT - h)), round2(cz + T[1] * (shipT - h))];
 }
 
 /**
  * Where each ship not yet landed would come down if the window closed now: the
  * landing's own spot order over every hold as it is at this moment. It moves as
  * anyone loads, unloads or picks a site before the close. Map from ship ID to
- * { spot, pos, rect }, or null when no spot would be free; a ship with nothing
- * landable is left out. null when this store cannot read designs as the world does.
+ * { spot, pos, rect, ship_pos }, or null when no spot would be free; a ship with
+ * nothing landable is left out. null when this store cannot read designs as the world does.
  */
 // The last expected spots of each store, with the revision they were worked out at.
 const expectations = new WeakMap();
+// Per-store memoized terrain-exact ship_pos for already-launched in-transit ships
+// (their hold is frozen after launch, so other players' manifest edits reuse this).
+const transitShipPositions = new WeakMap();
 export function expectedSpots(store, data = landingSites()) {
   if (!store.stage?.design) return null;
   // Every hold of every ship is read and laid out only when one of them may have changed.
+  const ground = activeLandings.get(store)?.getGround?.() ?? null;
   const revision = store.landingRevision?.() ?? null, cached = expectations.get(store);
-  if (revision !== null && cached?.revision === revision && cached.data === data) return cached.out;
+  if (revision !== null && cached?.revision === revision && cached.data === data && cached.ground === ground) return cached.out;
   const input = store.landingInput();
   const plots = SITES.flatMap((site) => (store.stage.parcels?.(site) ?? []).map(({ rect }) => ({ site, rect })));
+  const starshipId = store.seededDesign?.('starship.json')?.id ?? null;
+  const starshipDesc = starshipId ? describeStored(store, starshipId) : null;
+  const starship = starshipDesc?.ok && starshipDesc.kind === 'placement' ? { design_id: starshipId, ...starshipDesc } : null;
+  const starshipRadius = starshipDesc?.radius_m ?? null;
+  let posCache = transitShipPositions.get(store);
+  if (!posCache || posCache.ground !== ground) {
+    posCache = { ground, map: new Map() };
+    transitShipPositions.set(store, posCache);
+  }
+  const seenTransitKeys = new Set();
   const out = new Map();
   for (const { ship, pieces, spot } of assignSpots({ ships: input.ships, cargo: input.cargo, describe: (id) => describeStored(store, id),
     spots: data.spots, landed: [...input.landed, ...plots], areas: data.areas, keepOuts: data.keepOuts })) {
-    if (pieces.length) out.set(ship.id, spot);
+    if (!pieces.length) continue;
+    let ship_pos = spot?.pos ?? null;
+    if (spot && starship && ship.launched_at != null && ground?.[ship.site]) {
+      const towards = data.towards?.[ship.site];
+      const holdKey = pieces.map((p) => p.design_id).join(',');
+      const key = `${ship.id}|${ship.site}|${ship.launched_at}|${spot.spot}|${spot.pos[0]},${spot.pos[1]}|${towards?.[0] ?? ''},${towards?.[1] ?? ''}|${starshipId}|${holdKey}`;
+      seenTransitKeys.add(key);
+      if (posCache.map.has(key)) {
+        ship_pos = posCache.map.get(key);
+      } else {
+        const laid = layoutPlot({ spot, pieces, ship: starship, rules: LANDING, ground: legGround(ground[ship.site]), towards });
+        ship_pos = laid.ship?.pos ?? ship_pos;
+        posCache.map.set(key, ship_pos);
+      }
+    } else if (spot && Number.isFinite(starshipRadius)) {
+      ship_pos = expectedShipPos(spot.pos, starshipRadius, data.towards?.[ship.site]);
+    }
+    out.set(ship.id, spot ? { ...spot, ship_pos } : null);
   }
-  if (revision !== null) expectations.set(store, { revision, data, out });
+  for (const key of posCache.map.keys()) {
+    if (!seenTransitKeys.has(key)) posCache.map.delete(key);
+  }
+  if (revision !== null) expectations.set(store, { revision, data, ground, out });
   return out;
 }
 
@@ -926,18 +985,31 @@ const LANDING_DELAY_MS = 60000;
 const shipRefusal = (error) => (error?.status === 409 && /^landing_/.test(error.message) && error.message !== 'landing_late') ||
   (error?.status === 400 && error.message === 'bad_input');
 
+const activeLandings = new WeakMap();
+/** Wake the active landing job for `store` so newly launched ships arm their arrival timer at once. */
+export function wakeLanding(store) {
+  activeLandings.get(store)?.wake?.();
+}
+
 /**
  * The landing job. Nothing happens unless `env.ADF_LANDING === 'on'`. `run()`
  * lands the window if its landing time has come on the world's clock and it is
- * not yet recorded; `start()` runs it then. The world is always called, even
- * with no ship to land, because it holds back everything at or past the
- * landing time until the landing is applied. The window is recorded only once
- * the world has applied it.
+ * not yet recorded; `runTransits()` lands due on-demand in-transit ships as
+ * their `lands_at` arrives; `start()` schedules both. The world is always called
+ * for the window, even with no ship to land, because it holds back everything at
+ * or past the landing time until the landing is applied.
  */
-export function makeLanding({ store, world, env = process.env, spots = loadSpots(), towards = loadTowards(),
-  keepOuts = loadKeepOuts(), areas = loadAreaPolygons(), terrain, clock = () => Date.now(), log = console }) {
+export function makeLanding({ store, world, env = process.env, spots, towards,
+  keepOuts, areas, terrain, clock = () => Date.now(), log = console }) {
   const enabled = env.ADF_LANDING === 'on';
-  let timer = null, stopped = false;
+  const defaults = landingSites();
+  const customSiteData = spots !== undefined || towards !== undefined || keepOuts !== undefined || areas !== undefined;
+  spots ??= defaults.spots;
+  towards ??= defaults.towards;
+  keepOuts ??= defaults.keepOuts;
+  areas ??= defaults.areas;
+  const siteDataObj = customSiteData ? { spots, towards, keepOuts, areas } : defaults;
+  let timer = null, stopped = false, started = false;
   // The ground machines' ways out are tested on: given ({ site: provider } or a
   // Map), or the sites' own terrain files, read when the job is made.
   let ground = terrain instanceof Map ? Object.fromEntries(terrain) : terrain;
@@ -995,16 +1067,16 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
    * Hand the plan to the world. If it refuses the batch for one ship's plot or
    * pieces, land the ships one at a time in the same turn (the world allows it
    * until it writes past the landing time), so a refused ship stays in transit
-   * with its reason and the rest land. If every ship is refused, release the
-   * world's hold with an empty landing.
+   * with its reason and the rest land. If every ship is refused for a window
+   * close, release the world's hold with an empty landing.
    *
    * A world that offers it calls `record` with the ships it landed, inside the
    * transaction that lands them, so the records are written with the plots. With a
    * world that does not, they are written straight after, and a run interrupted in
    * between is put right by the next run from what the world holds (run, below).
    */
-  function apply(time, landings, record) {
-    const call = (batch) => world.landShips({ time, landings: batch, record });
+  function apply(time, landings, record, { onDemand = false } = {}) {
+    const call = (batch) => world.landShips({ time, landings: batch, record, ...(onDemand && { onDemand: true }) });
     try {
       const result = call(landings);
       return { landed: result.landed, skipped: result.skipped, refused: result.refused ?? [] };
@@ -1024,7 +1096,7 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
         out.refused.push({ ship_id: landing.ship_id, reason: error.message });
       }
     }
-    if (!out.landed.length && !out.skipped.length) call([]);
+    if (!onDemand && !out.landed.length && !out.skipped.length) call([]);
     return out;
   }
 
@@ -1035,10 +1107,73 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
   }
 
   /**
+   * Land any on-demand in-transit ships whose `lands_at` has arrived, and recover
+   * any interrupted transit landings already persisted in the world.
+   */
+  function runTransits() {
+    if (!enabled) return { status: 'off', nextAt: null };
+    if (typeof store.nextTransitAt !== 'function') return { status: 'idle', nextAt: null };
+    const interrupted = (store.worldLandings?.() ?? []).filter((found) => found.launched_at != null);
+    if (interrupted.length) {
+      const restored = interrupted.map((found) => ({ ...found, spot: spotOf(found), ...restoredDetails(found, found.time) }));
+      store.transaction(() => store.recordShips(clock(), restored));
+      log.error?.(`landing: ${restored.length} in-transit ship(s) already in world without record, recorded from world: ${restored.map(({ ship_id }) => ship_id).join(', ')}`);
+    }
+    const nextAt = store.nextTransitAt();
+    if (nextAt === null) return { status: 'idle', nextAt: null };
+    if (clock() < nextAt) return { status: 'waiting', time: nextAt };
+    const landTime = clock();
+    const rawDue = store.dueTransitInput(landTime);
+    if (!rawDue.ships.length) return { status: 'idle', nextAt: store.nextTransitAt() };
+    // Preserve spots already announced for other still-in-transit ships (e.g. if
+    // transit_seconds was shortened between launches so a newer ship arrives first).
+    const dueIds = new Set(rawDue.ships.map((s) => s.id));
+    const otherTransits = (store.activeTransits?.() ?? []).filter((tr) => !dueIds.has(tr.ship_id));
+    const reservedByOthers = [];
+    if (otherTransits.length) {
+      const expected = expectedSpots(store, siteDataObj);
+      for (const tr of otherTransits) {
+        const spot = expected?.get(tr.ship_id);
+        if (spot?.rect) reservedByOthers.push({ ship_id: tr.ship_id, site: tr.site, rect: spot.rect });
+      }
+    }
+    const input = reservedByOthers.length
+      ? { ...rawDue, landed: [...rawDue.landed, ...reservedByOthers] }
+      : rawDue;
+    const landing = plan(landTime, { input });
+    const mine = (list, id) => list.filter(({ ship_id }) => ship_id === id);
+    const byShip = new Map(landing.landings.map((planned) => [planned.ship_id,
+      { ...planned, kept: mine(landing.kept, planned.ship_id), unreached: mine(landing.unreached, planned.ship_id) }]));
+    const recorded = new Set();
+    const record = ({ landed }) => {
+      store.recordShips(landTime, landed.map((id) => byShip.get(id)).filter(Boolean));
+      for (const id of landed) recorded.add(id);
+    };
+    const result = apply(landTime, landing.landings, record, { onDemand: true });
+    const applied = new Set([...result.landed, ...result.skipped]), refused = new Set(result.refused.map(({ ship_id }) => ship_id));
+    const missing = landing.landings.filter(({ ship_id }) => !applied.has(ship_id) && !refused.has(ship_id)).map(({ ship_id }) => ship_id);
+    if (missing.length) throw new Error(`landing: the world did not land ${missing.join(', ')}`);
+    const fromWorld = new Map((store.worldLandings?.() ?? []).filter((found) => applied.has(found.ship_id)).map((found) => [found.ship_id, {
+      ...found, spot: spotOf(found),
+      ...(byShip.has(found.ship_id) ? { kept: byShip.get(found.ship_id).kept, unreached: byShip.get(found.ship_id).unreached }
+        : restoredDetails(found, landTime)),
+    }]));
+    const planned = landing.landings.filter(({ ship_id }) => applied.has(ship_id) && !recorded.has(ship_id) && !fromWorld.has(ship_id))
+      .map(({ ship_id }) => byShip.get(ship_id));
+    const writing = [...fromWorld.values(), ...planned];
+    if (writing.length) store.transaction(() => store.recordShips(landTime, writing));
+    const landedNow = landing.landings.filter(({ ship_id }) => applied.has(ship_id)).map(({ ship_id }) => ship_id);
+    if (result.refused.length) log.error?.(`landing: ${result.refused.length} in-transit ship(s) refused by the world: ${JSON.stringify(result.refused)}`);
+    return { status: 'landed', time: landTime, landed: landedNow, waiting: landing.waiting, empty: landing.empty,
+      kept: landing.kept, refused: result.refused, skipped: result.skipped, nextAt: store.nextTransitAt() };
+  }
+
+  /**
    * The world is the truth. A ship whose plot the world holds has landed: it is
    * recorded from what the world holds (the plot, its things, the time the world
    * landed it), never from a new plan, and never counted waiting, empty or refused.
-   * The other ships are planned around every plot the world holds.
+   * The other unlaunched ships are planned around every plot the world holds and
+   * around spots already reserved for in-transit ships (which land at their own ETA).
    */
   function run() {
     if (!enabled) return { status: 'off' };
@@ -1046,8 +1181,26 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
     if (store.landingWindow(at)) return { status: 'done', at };
     const time = landingTime();
     if (clock() < time) return { status: 'waiting', at, time };
-    const restored = store.worldLandings().map((landing) => ({ ...landing, spot: spotOf(landing), ...restoredDetails(landing, time) }));
-    const landing = plan(time);
+    const restored = store.worldLandings().filter((found) => found.launched_at == null)
+      .map((landing) => ({ ...landing, spot: spotOf(landing), ...restoredDetails(landing, time) }));
+    const rawInput = store.landingInput();
+    const inTransit = rawInput.ships.filter((s) => s.launched_at != null);
+    const windowShips = rawInput.ships.filter((s) => s.launched_at == null);
+    const windowIds = new Set(windowShips.map((s) => s.id));
+    const reservedByTransit = [];
+    if (inTransit.length) {
+      const expected = expectedSpots(store, siteDataObj);
+      for (const s of inTransit) {
+        const spot = expected?.get(s.id);
+        if (spot?.rect) reservedByTransit.push({ ship_id: s.id, site: s.site, rect: spot.rect });
+      }
+    }
+    const windowInput = {
+      ships: windowShips,
+      cargo: rawInput.cargo.filter((c) => windowIds.has(c.ship_id)),
+      landed: [...rawInput.landed, ...reservedByTransit],
+    };
+    const landing = plan(time, { input: windowInput });
     // Each ship's record carries what stayed aboard it and what no machine of it can reach.
     const mine = (list, id) => list.filter(({ ship_id }) => ship_id === id);
     const byShip = new Map(landing.landings.map((planned) => [planned.ship_id,
@@ -1064,7 +1217,7 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
     // A ship the world skipped had a plot already: it is recorded from the world if the
     // world's store has it, from this plan otherwise (a world without one, in tests).
     const before = new Map(restored.map((found) => [found.ship_id, found]));
-    const fromWorld = new Map(store.worldLandings().map((found) => [found.ship_id, { ...found, spot: spotOf(found),
+    const fromWorld = new Map(store.worldLandings().filter((found) => found.launched_at == null).map((found) => [found.ship_id, { ...found, spot: spotOf(found),
       ...(byShip.has(found.ship_id) ? { kept: byShip.get(found.ship_id).kept, unreached: byShip.get(found.ship_id).unreached }
         : before.has(found.ship_id) ? { kept: before.get(found.ship_id).kept, unreached: before.get(found.ship_id).unreached } : restoredDetails(found, time)) }]));
     for (const found of restored) if (!fromWorld.has(found.ship_id)) fromWorld.set(found.ship_id, found);
@@ -1077,7 +1230,9 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
     // record, or now) and, for ships still in transit, from this plan: whatever
     // restarts came between, it lists every landed ship and every piece left aboard.
     const writing = [...fromWorld.values(), ...planned];
-    const thisWindow = new Map(store.landings().filter((row) => row.time >= Date.parse(at)).map((row) => [row.ship_id, row]));
+    const inTransitIds = new Set(inTransit.map((s) => s.id));
+    const windowLandings = store.landings({ windowOnly: true });
+    const thisWindow = new Map(windowLandings.filter((row) => row.time >= Date.parse(at) && !inTransitIds.has(row.ship_id)).map((row) => [row.ship_id, row]));
     for (const row of writing) if (!thisWindow.has(row.ship_id)) thisWindow.set(row.ship_id, row);
     const byPiece = (a, b) => compare(a.ship_id, b.ship_id) || (a.n ?? Infinity) - (b.n ?? Infinity);
     const kept = [...[...thisWindow.values()].flatMap((row) => row.kept ?? []),
@@ -1103,9 +1258,16 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
 
   function tick() {
     if (stopped) return;
-    let outcome;
+    const delays = [];
+
+    // Run the window close first so a due reservation is applied and cleared
+    // before any on-demand transit at or after `landingAt` executes.
     try {
-      outcome = run();
+      const outcome = run();
+      if (outcome.status === 'waiting') delays.push(outcome.time - clock());
+      else if (outcome.status === 'landed') {
+        log.log?.(`landing: ${outcome.landed.length} landed, ${outcome.waiting.length} waiting, ${outcome.empty.length} empty, ${outcome.kept.length} pieces kept`);
+      }
     } catch (error) {
       // The world refuses while it is busy (503 overloaded): try again shortly.
       // Anything else is logged and tried again a minute later; the world holds
@@ -1133,23 +1295,47 @@ export function makeLanding({ store, world, env = process.env, spots = loadSpots
           }
         }
       }
-      return arm(busy ? RETRY_MS.overloaded : RETRY_MS.other);
+      delays.push(busy ? RETRY_MS.overloaded : RETRY_MS.other);
     }
-    if (outcome.status === 'waiting') return arm(outcome.time - clock());
-    if (outcome.status === 'landed') {
-      log.log?.(`landing: ${outcome.landed.length} landed, ${outcome.waiting.length} waiting, ${outcome.empty.length} empty, ${outcome.kept.length} pieces kept`);
+
+    try {
+      const transit = runTransits();
+      if (transit.status === 'waiting') delays.push(transit.time - clock());
+      else if (transit.status === 'landed') {
+        log.log?.(`landing (salvo): ${transit.landed.length} landed, ${transit.waiting.length} waiting, ${transit.empty.length} empty, ${transit.kept.length} pieces kept`);
+        if (transit.nextAt !== null) {
+          delays.push(transit.landed.length === 0 ? RETRY_MS.other : transit.nextAt - clock());
+        }
+      }
+    } catch (error) {
+      const busy = error?.status === 503 || error?.message === 'landing_late';
+      if (!busy) log.error?.('landing (salvo):', error);
+      delays.push(busy ? RETRY_MS.overloaded : RETRY_MS.other);
     }
+
+    if (delays.length) arm(Math.min(...delays));
   }
 
-  return {
-    enabled, plan, run, ready,
+  const job = {
+    enabled, plan, run, runTransits, ready,
+    getGround: () => ground,
+    wake() {
+      if (!enabled || stopped || !started) return;
+      ready.then(() => { if (!stopped) arm(0); }, () => {});
+    },
     start() {
-      if (enabled) ready.then(tick, (error) => log.error?.('landing: cannot read the ground:', error));
+      if (enabled) {
+        started = true;
+        ready.then(tick, (error) => log.error?.('landing: cannot read the ground:', error));
+      }
       return enabled;
     },
     stop() {
       stopped = true;
       clearTimeout(timer);
+      if (activeLandings.get(store) === job) activeLandings.delete(store);
     },
   };
+  if (enabled) activeLandings.set(store, job);
+  return job;
 }

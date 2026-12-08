@@ -143,6 +143,8 @@ export function createData(session) {
       }
       return starterNames;
     },
+    ships: () => session.get('/api/ships'),
+    launch: () => session.post('/api/ships/launch', {}),
     setSite: (ship, site) => session.patch(`/api/ships/${ship}`, { site }),
     ship(ship) {
       return {
