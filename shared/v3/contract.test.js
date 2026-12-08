@@ -25,11 +25,24 @@ import {
   normalizeWheelFriction,
   tireSolref,
   TIRE_SOLREF_LIMITS,
+  DEFAULT_SUSPENSION_DAMPING_RATIO,
+  DAMPER_LIMITS,
+  DRILL_LIMITS,
+  DIG_BREACH_DEFAULTS,
 } from './contract.js';
 import {
   CTRL_FRAME_BYTES,
   PHYSICS_DEFAULTS,
   WORKER_PROTOCOL_VERSION,
+  REPLAY_ENVELOPE_VERSION,
+  CONTROL_MODES,
+  CONTROL_LOG_OPS,
+  MACHINE_SNAPSHOT_KEYS,
+  ACTUATE_LIMITS,
+  CONTROL_PROGRAM_FORMAT,
+  CONTROL_PROGRAM_LIMITS,
+  CONTROL_PROGRAM_VARS,
+  CONTROL_PROGRAM_FUNCS,
   clampActuatorEffort,
   actuatorHoldLossW,
   integrateActuatorEnergy_J,
@@ -39,6 +52,8 @@ import {
   validateCheckpointReceipt,
   validateCheckpointSequence,
   makeReplayEnvelope,
+  sanitizeActuateCommand,
+  validateControlProgram,
 } from './worker-protocol.js';
 import {
   evaluateAdf1,
@@ -426,7 +441,7 @@ describe('V3 physics worker & ML control protocol (H2, H3, H4, M3)', () => {
     assert.equal(env.arch, 'arm64');
     assert.equal(env.integrator, 'implicitfast');
     assert.equal(env.model_hash, 'sha256:model1');
-    assert.equal(env.version, WORKER_PROTOCOL_VERSION);
+    assert.equal(env.version, REPLAY_ENVELOPE_VERSION);
   });
 });
 
@@ -624,5 +639,270 @@ describe('Stage 2 adf/1 suspension, linkage & tyre schema (V35 2.1)', () => {
     const res = validateAdf1Structure(d);
     assert.equal(res.ok, true);
     assert.match(res.warnings.join('\n'), /components\[0\]: tyre solref \[-200000, -150\] capped to \[-17000, -150\]/);
+  });
+});
+
+describe('Wave 2 frozen contracts (dampers, drills, actuate, adf-ctrl/1)', () => {
+  function damperDrillRover() {
+    const d = sampleRoverAdf1();
+    d.links.push(
+      { id: 'bogie_l', solids: [{ id: 'bogie_bar', material: 'steel', cad: { op: 'box', size: [0.6, 0.08, 0.08] } }] },
+      { id: 'auger', solids: [{ id: 'auger_bit', material: 'steel', cad: { op: 'cylinder', radius: 0.12, height: 0.8 } }] },
+    );
+    d.joints.push(
+      {
+        id: 'j_bogie_l', type: 'revolute', parent: 'chassis', child: 'bogie_l',
+        parent_pos: [0, -0.2, 0.5], axis: [0, 0, 1], limits: [-25, 25], stowed_q: 0,
+        joint_stiffness: 1800,
+      },
+      {
+        id: 'j_drill_spin', type: 'continuous', parent: 'arm_boom', child: 'auger',
+        parent_pos: [0.6, -0.1, 0], axis: [0, 1, 0], stowed_q: 0,
+        actuator: { mode: 'velocity', power_w: 1200, damping: 40, max_effort: 400 },
+      },
+    );
+    d.components.push(
+      {
+        type: 'damper', id: 'bogie_damper_l', link: 'bogie_l', joint: 'j_bogie_l',
+        damping: 80, min_damping: 10, max_damping: 400, stiffness: 200,
+      },
+      {
+        type: 'damper', id: 'strut_front_l', link: 'chassis', pos: [0.2, 0.1, 0.4],
+        link2: 'bogie_l', pos2: [0.1, 0, 0], damping: 120, stiffness: 600, rest_length: 0.55, range: [0.25, 0.9],
+      },
+      {
+        type: 'drill', id: 'core_drill', link: 'auger', joint: 'j_drill_spin',
+        pos: [0, -0.4, 0], radius: 0.12, length: 0.8, axis: [0, -1, 0],
+      },
+    );
+    return d;
+  }
+
+  it('validates Mode A joint dampers, Mode B spatial tendon dampers, and rejects bypasses', () => {
+    assert.equal(DEFAULT_SUSPENSION_DAMPING_RATIO, 0.65);
+    assert.equal(DAMPER_LIMITS.max_damping, 5000);
+    assert.equal(DRILL_LIMITS.min_radius_m, 0.04);
+    assert.equal(DIG_BREACH_DEFAULTS.min_breach_m, 0.03);
+
+    const ok = validateAdf1Structure(damperDrillRover());
+    assert.equal(ok.ok, true, `unexpected errors: ${ok.errors.join('; ')}`);
+
+    // Reject damper on actuated joint (prevents zero-energy brake bypass)
+    const actuatedDamper = damperDrillRover();
+    actuatedDamper.components.push({
+      type: 'damper', id: 'cheat_brake', link: 'wheel_fl', joint: 'j_wheel_fl', damping: 500,
+    });
+    const actRes = validateAdf1Structure(actuatedDamper);
+    assert.equal(actRes.ok, false);
+    assert.match(actRes.errors.join('\n'), /zero-energy brake bypass/);
+
+    // Reject duplicate damper id, missing id, both joint & link2, link2 === link, out-of-bounds damping
+    const bad = damperDrillRover();
+    bad.components.push(
+      { type: 'damper', id: 'bogie_damper_l', link: 'bogie_l', joint: 'j_bogie_l', damping: 50 },
+      { type: 'damper', link: 'bogie_l', joint: 'j_bogie_l', damping: 50 },
+      { type: 'damper', id: 'both_modes', link: 'chassis', joint: 'j_bogie_l', link2: 'bogie_l', damping: 50 },
+      { type: 'damper', id: 'self_link', link: 'chassis', link2: 'chassis', damping: 50 },
+      { type: 'damper', id: 'bad_bounds', link: 'bogie_l', joint: 'j_bogie_l', damping: 5, min_damping: 20, max_damping: 10 },
+    );
+    const badRes = validateAdf1Structure(bad);
+    assert.equal(badRes.ok, false);
+    const msg = badRes.errors.join('\n');
+    assert.match(msg, /duplicate damper id/);
+    assert.match(msg, /required valid slug for damper/);
+    assert.match(msg, /either joint .* or link2/);
+    assert.match(msg, /must differ from link/);
+    assert.match(msg, /min_damping: must be <= max_damping/);
+    assert.match(msg, /damping: must be >= min_damping/);
+
+    // Reject damper-only keys on non-damper components
+    const leak = damperDrillRover();
+    leak.components[0].damping = 10;
+    assert.match(validateAdf1Structure(leak).errors.join('\n'), /only allowed on damper components/);
+  });
+
+  it('validates drill components and enforces authored actuated joint H2 accounting', () => {
+    // Missing joint rejected
+    const noJoint = damperDrillRover();
+    delete noJoint.components[noJoint.components.length - 1].joint;
+    assert.match(validateAdf1Structure(noJoint).errors.join('\n'), /drill requires an authored actuated joint/);
+
+    // Passive joint rejected
+    const passiveJoint = damperDrillRover();
+    passiveJoint.components[passiveJoint.components.length - 1].joint = 'j_bogie_l';
+    assert.match(validateAdf1Structure(passiveJoint).errors.join('\n'), /must have an actuator/);
+
+    // Separate power_w on drill rejected (must use joint.actuator.power_w)
+    const dupPower = damperDrillRover();
+    dupPower.components[dupPower.components.length - 1].power_w = 500;
+    assert.match(validateAdf1Structure(dupPower).errors.join('\n'), /not drill\.power_w/);
+
+    // Bad radius/length/axis rejected
+    const badGeom = damperDrillRover();
+    Object.assign(badGeom.components[badGeom.components.length - 1], { radius: 0.01, length: 9, axis: [0, 0, 0] });
+    const bgMsg = validateAdf1Structure(badGeom).errors.join('\n');
+    assert.match(bgMsg, /\.radius:/);
+    assert.match(bgMsg, /\.length:/);
+    assert.match(bgMsg, /\.axis:/);
+  });
+
+  it('freezes Wave 2 protocol constants, replay v2, and sanitizeActuateCommand', () => {
+    assert.equal(REPLAY_ENVELOPE_VERSION, 2);
+    assert.ok(CONTROL_MODES.includes('program'));
+    assert.ok(CONTROL_LOG_OPS.includes('set_damping'));
+    assert.ok(CONTROL_LOG_OPS.includes('actuate'));
+    assert.ok(CONTROL_LOG_OPS.includes('program_set'));
+    assert.ok(CONTROL_LOG_OPS.includes('program_stop'));
+    assert.deepEqual([...MACHINE_SNAPSHOT_KEYS], ['dampers', 'excavation', 'actuate', 'program']);
+
+    const env = makeReplayEnvelope({
+      bubble_id: 'b1', arch: 'x86_64', model_hash: 'm', terrain_hash: 't',
+      initial_state_hash: 's0', final_state_hash: 's1',
+    });
+    assert.equal(env.version, 2);
+
+    const ok = sanitizeActuateCommand({
+      throttle: 2.5,
+      steer: -3,
+      scoop_curl: 0.6,
+      dig: true,
+      drill: 1,
+      drill_speed: 1.4,
+      joint_targets: { j_arm_pitch: -0.4 },
+      dampers: { bogie_damper_l: 120 },
+      duration_s: 3.5,
+    });
+    assert.equal(ok.ok, true, ok.errors.join('; '));
+    assert.equal(ok.cmd.throttle, 1);
+    assert.equal(ok.cmd.steer, -1);
+    assert.equal(ok.cmd.scoop_pitch, 0.6);
+    assert.equal(ok.cmd.scoop_curl, undefined);
+    assert.equal(ok.cmd.dig, true);
+    assert.equal(ok.cmd.drill, true);
+    assert.equal(ok.cmd.drill_speed, 1);
+    assert.equal(ok.cmd.duration_s, 3.5);
+
+    const bad = sanitizeActuateCommand({
+      unknown_key: 1,
+      throttle: NaN,
+      dampers: { bogie_damper_l: -5 },
+      duration_s: ACTUATE_LIMITS.max_duration_s + 1,
+    });
+    assert.equal(bad.ok, false);
+    const bmsg = bad.errors.join('\n');
+    assert.match(bmsg, /unknown field/);
+    assert.match(bmsg, /throttle: finite number/);
+    assert.match(bmsg, /dampers\.bogie_damper_l/);
+    assert.match(bmsg, /duration_s:/);
+  });
+
+  it('validates adf-ctrl/1 programs and rejects non-deterministic/unsafe expressions', () => {
+    assert.equal(CONTROL_PROGRAM_FORMAT, 'adf-ctrl/1');
+    assert.ok(CONTROL_PROGRAM_VARS.includes('scoop_clearance_m'));
+    assert.ok(CONTROL_PROGRAM_FUNCS.includes('wrap_deg'));
+    assert.ok(!CONTROL_PROGRAM_FUNCS.includes('sin'));
+
+    const validProg = {
+      format: 'adf-ctrl/1',
+      initial: 'approach',
+      max_runtime_s: 120,
+      vars: { kp: 0.025, digs_done: 0 },
+      states: {
+        approach: {
+          outputs: {
+            throttle: 'clamp(target_dist_m * 0.2, 0.1, 0.8)',
+            steer: 'clamp(wrap_deg(target_bearing_deg) * kp, -1, 1)',
+            dampers: { bogie_damper_l: 'tilt_deg > 12 ? 250 : 80' },
+          },
+          transitions: [
+            { when: 'target_dist_m < 1.5 && speed_mps < 0.4', to: 'plunge' },
+          ],
+        },
+        plunge: {
+          outputs: { throttle: 0, arm_pitch: -0.7, scoop_pitch: -0.5, dig: true },
+          set_vars: { digs_done: 'digs_done + (scoop_breached ? 1 : 0)' },
+          transitions: [
+            { when: 'payload_soil_kg >= 50 || state_t_s > 8', to: 'done' },
+          ],
+        },
+        done: {
+          terminal: true,
+          outputs: { brake: true },
+        },
+      },
+    };
+    const res = validateControlProgram(validProg);
+    assert.equal(res.ok, true, `unexpected errors: ${res.errors.join('; ')}`);
+
+    // Reject exponentiation '**', libm sin(), unknown var, unknown target state
+    const badExpr = structuredClone(validProg);
+    badExpr.states.approach.outputs.throttle = 'target_dist_m ** 2';
+    badExpr.states.approach.outputs.steer = 'sin(heading_deg)';
+    badExpr.states.plunge.set_vars.digs_done = 'mystery_var + 1';
+    badExpr.states.approach.transitions[0].to = 'nonexistent';
+    const bRes = validateControlProgram(badExpr);
+    assert.equal(bRes.ok, false);
+    const msg = bRes.errors.join('\n');
+    assert.match(msg, /exponentiation "\*\*" is forbidden/);
+    assert.match(msg, /disallowed function "sin"/);
+    assert.match(msg, /unknown identifier "mystery_var"/);
+    assert.match(msg, /unknown target state "nonexistent"/);
+
+    // Reject excessive nesting depth
+    const deep = structuredClone(validProg);
+    deep.states.approach.outputs.throttle = '('.repeat(CONTROL_PROGRAM_LIMITS.max_parse_depth + 2) + '1' + ')'.repeat(CONTROL_PROGRAM_LIMITS.max_parse_depth + 2);
+    assert.match(validateControlProgram(deep).errors.join('\n'), /depth_limit/);
+  });
+
+  it('drill validation matches physics-worker: rejects prismatic joint, sibling joint, and misaligned axis', () => {
+    const base = {
+      format: 'adf/1',
+      name: 'Drill Parity Rover',
+      links: [
+        { id: 'chassis', root: true, solids: [{ id: 'body', material: 'aluminum', cad: { op: 'box', size: [1.0, 0.3, 0.8] } }] },
+        { id: 'wheel_l', solids: [{ id: 'w', material: 'rubber', cad: { op: 'cylinder', radius: 0.2, height: 0.1 } }] },
+        { id: 'mast', solids: [{ id: 'm', material: 'aluminum', cad: { op: 'box', size: [0.1, 0.4, 0.1] } }] },
+        { id: 'bit', solids: [{ id: 'b', material: 'steel', cad: { op: 'cylinder', radius: 0.08, height: 0.5 } }] },
+      ],
+      joints: [
+        { id: 'j_wheel', type: 'continuous', parent: 'chassis', child: 'wheel_l', axis: [0, 0, 1], actuator: { mode: 'velocity', max_effort: 40, power_w: 200 } },
+        { id: 'j_feed', type: 'prismatic', parent: 'chassis', child: 'mast', axis: [0, 1, 0], limits: [-0.8, 0.1], actuator: { mode: 'position', max_effort: 500, power_w: 600 } },
+        { id: 'j_spin', type: 'continuous', parent: 'mast', child: 'bit', axis: [0, 1, 0], actuator: { mode: 'velocity', max_effort: 100, power_w: 1000 } },
+      ],
+      components: [
+        { id: 'core_drill', type: 'drill', link: 'bit', joint: 'j_spin', axis: [0, -1, 0], radius: 0.12, length: 0.6 },
+      ],
+    };
+    assert.equal(validateAdf1Structure(base).ok, true);
+
+    // 1. Prismatic joint rejected
+    const prism = structuredClone(base);
+    prism.components[0].joint = 'j_feed';
+    const rPrism = validateAdf1Structure(prism);
+    assert.equal(rPrism.ok, false);
+    assert.match(rPrism.errors.join('\n'), /must be a rotary/);
+
+    // 2. Sibling rotary joint (wheel) does not drive bit link
+    const sibling = structuredClone(base);
+    sibling.components[0].joint = 'j_wheel';
+    const rSib = validateAdf1Structure(sibling);
+    assert.equal(rSib.ok, false);
+    assert.match(rSib.errors.join('\n'), /does not drive drill link/);
+
+    // 3. Perpendicular spin axis rejected
+    const badAxis = structuredClone(base);
+    badAxis.joints[2].axis = [1, 0, 0];
+    const rAxis = validateAdf1Structure(badAxis);
+    assert.equal(rAxis.ok, false);
+    assert.match(rAxis.errors.join('\n'), /must align with spin joint/);
+
+    // 4. Malformed child_rot / parent_rot returns validation errors instead of throwing TypeError
+    const badRot = structuredClone(base);
+    badRot.joints[2].child_rot = 5;
+    badRot.joints[1].parent_rot = 'oops';
+    const rRot = validateAdf1Structure(badRot);
+    assert.equal(rRot.ok, false);
+    assert.match(rRot.errors.join('\n'), /child_rot/);
+    assert.match(rRot.errors.join('\n'), /parent_rot/);
   });
 });

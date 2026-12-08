@@ -324,9 +324,15 @@ export function sourceFlow(site, source, t, observe) {
       if (bank) {
         const input = absorbed(sun, production, cap, balance, start, end, periods, diversions, Boolean(observe));
         const room = Math.max(0, cap - balance + discharged - promised);
-        const net = gross - diversions.reduce((sum, draw) => sum + directReading(draw, 'banks', start, end), 0);
+        const diverted = diversions.reduce((sum, draw) => sum + directReading(draw, 'banks', start, end), 0);
+        const net = gross - diverted;
         const spilled = Math.max(0, Math.round(input.offered - input.stored / efficiency));
-        const accepted = Math.max(0, Math.min(net - spilled, Math.ceil((room + 0.5) / efficiency) - 1));
+        // When diversions split live generation across sub-intervals, ±1 mJ rounding
+        // between gross and directReading must stay in curtailed rather than ratcheting
+        // into phantom stored energy and leaving curtailed negative.
+        const hasDiversion = diverted > 0 || diversions.some((draw) => runsIn(draw, start, end));
+        const absorbedCap = hasDiversion ? Math.floor(input.stored / efficiency + 1e-9) : net - spilled;
+        const accepted = Math.max(0, Math.min(net - spilled, absorbedCap, Math.ceil((room + 0.5) / efficiency) - 1));
         const stored = Math.round(accepted * efficiency);
         balance += stored - discharged + deposit;
         observe?.(sun.sol, 'stored', stored, input.storedMs);
@@ -501,13 +507,13 @@ export function* buildGeneration(site, source, from, to, grant) {
     }
     watts = Math.min(watts, offered, grant);
   }
-  return { generators, banks: [...banks, ...intake], watts };
+  return { generators, banks: [...banks, ...intake], bankOrder: owner.bankIds, watts };
 }
 
-export function buildDraw({ generators, banks, watts }, duration, limit) {
+export function buildDraw({ generators, banks, bankOrder, watts }, duration, limit) {
   const total = (parts) => parts.reduce((sum, [, watts]) => sum + Math.floor(watts * duration), 0);
   const mJ = Math.min(limit, Math.floor(watts * duration), total(generators), banks.length ? total(banks) : Infinity);
-  const take = (parts) => {
+  const take = (parts, order) => {
     let left = mJ;
     const draws = new Map();
     for (const [id, watts] of parts) {
@@ -516,9 +522,20 @@ export function buildDraw({ generators, banks, watts }, duration, limit) {
       if (sent > 0) draws.set(id, (draws.get(id) ?? 0) + sent);
       left -= sent;
     }
-    return [...draws];
+    if (!order?.length || draws.size < 2) return [...draws];
+    // Order bank draws to match owner.bankIds (the binary-split order used by bankShare)
+    // so grossReading and directReading round sub-interval splits consistently.
+    const ordered = [];
+    for (const id of order) {
+      const sent = draws.get(id);
+      if (sent !== undefined) ordered.push([id, sent]);
+    }
+    for (const entry of draws) {
+      if (!order.includes(entry[0])) ordered.push(entry);
+    }
+    return ordered;
   };
-  return { mJ, ...(mJ > 0 && { direct: { generators: take(generators), banks: take(banks) } }) };
+  return { mJ, ...(mJ > 0 && { direct: { generators: take(generators), banks: take(banks, bankOrder) } }) };
 }
 
 // The charges other machines hold at a source past `t`: the round under way.

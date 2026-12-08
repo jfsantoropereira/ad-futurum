@@ -121,7 +121,7 @@ const runsInFlight = new Set();
  * replay, failures, previews }. `can_ship` is the design's whole shipping verdict when `game` is
  * given and the design is stored; else whether the proof alone allows it.
  */
-export async function executeProvingRun({ store, bridge, design, game = null, publicUrl = null, previewUrl = null, who = null }) {
+export async function executeProvingRun({ store, bridge, design, game = null, publicUrl = null, previewUrl = null, who = null, stages = null }) {
   if (!design || typeof design !== 'object' || Array.isArray(design)) throw refusal(400, 'bad_input', { field: 'design', reason: 'expected a design object' });
   if (design.format !== 'adf/1') {
     throw refusal(400, 'bad_input', { field: 'design', reason: 'design_prove runs adf/1 designs; adf/0 designs are grandfathered and ship without a proof' });
@@ -152,6 +152,7 @@ export async function executeProvingRun({ store, bridge, design, game = null, pu
       zones: PROVING_ZONES,
       seed: 0,
       replay_hz: REPLAY_HZ,
+      ...(Array.isArray(stages) ? { stages } : {}),
     }, { timeoutMs: RUN_TIMEOUT_MS });
   } catch (err) {
     throw provingRefusal(err);
@@ -255,13 +256,28 @@ function applySessionEdits(s, receipt) {
   let removed = 0, placed = 0;
   for (const edit of edits) {
     const spec = edit?.spec;
-    if (!spec || spec.shape !== 'box' || !Array.isArray(spec.min) || !Array.isArray(spec.max)) continue;
-    if (![...spec.min, ...spec.max].every(Number.isFinite)) continue;
-    if (estimateShapeVoxels(spec) > MAX_SESSION_EDIT_VOXELS) continue;
-    const inside = (v) => v[0] >= PROVING_BOUNDS.minX && v[0] <= PROVING_BOUNDS.maxX && v[2] >= PROVING_BOUNDS.minZ && v[2] <= PROVING_BOUNDS.maxZ;
-    if (!inside(spec.min) || !inside(spec.max)) continue;
-    const box = { shape: 'box', min: spec.min, max: spec.max };
-    const result = edit.op === 'place' ? s.site.voxels.placeRegion(box) : s.site.voxels.digRegion(box);
+    if (!spec || typeof spec !== 'object') continue;
+    let shapeSpec = null;
+    if (spec.shape === 'box') {
+      if (!Array.isArray(spec.min) || !Array.isArray(spec.max) || spec.min.length < 3 || spec.max.length < 3) continue;
+      if (![...spec.min.slice(0, 3), ...spec.max.slice(0, 3)].every(Number.isFinite)) continue;
+      shapeSpec = { shape: 'box', min: spec.min.slice(0, 3), max: spec.max.slice(0, 3) };
+      if (estimateShapeVoxels(shapeSpec) > MAX_SESSION_EDIT_VOXELS) continue;
+      const inside = (v) => v[0] >= PROVING_BOUNDS.minX && v[0] <= PROVING_BOUNDS.maxX && v[2] >= PROVING_BOUNDS.minZ && v[2] <= PROVING_BOUNDS.maxZ;
+      if (!inside(shapeSpec.min) || !inside(shapeSpec.max)) continue;
+    } else if (spec.shape === 'cylinder') {
+      const { x, z, radius, y0, y1 } = spec;
+      if (![x, z, radius, y0, y1].every(Number.isFinite) || radius <= 0 || y1 <= y0) continue;
+      shapeSpec = { shape: 'cylinder', x, z, radius, y0, y1 };
+      if (estimateShapeVoxels(shapeSpec) > MAX_SESSION_EDIT_VOXELS) continue;
+      if (
+        x - radius < PROVING_BOUNDS.minX || x + radius > PROVING_BOUNDS.maxX ||
+        z - radius < PROVING_BOUNDS.minZ || z + radius > PROVING_BOUNDS.maxZ
+      ) continue;
+    } else {
+      continue;
+    }
+    const result = edit.op === 'place' ? s.site.voxels.placeRegion(shapeSpec) : s.site.voxels.digRegion(shapeSpec);
     removed += result.removedCount ?? 0;
     placed += result.placedCount ?? 0;
     for (const key of result.touchedChunks ?? []) touched.add(key);

@@ -1151,6 +1151,30 @@ export function analyzeThermal(design, stats = null, options = {}) {
   };
 }
 
+/**
+ * Non-blocking advisory warning when a reactor design's net radiator/hull heat
+ * rejection at its throttle threshold (`t_throttle_K`) under Jezero midday ambient
+ * is below its rated reactor waste-heat load. Returns `null` when adequate or when
+ * the design has no reactor.
+ */
+export function reactorThermalWarning(design, stats = null) {
+  const reactorW = stats?.perf?.reactor_W ?? 0;
+  if (!(reactorW > 0)) return null;
+  const model = extractThermalModel(design, stats);
+  const ratedWasteW = reactorGeometry({ power_w: reactorW }).waste_heat_W;
+  const atThrottle = evaluateHeatBalance(model.t_throttle_K, model, DESIGN_AMBIENT.jezero_day, {
+    waste_in_W: 0,
+    heater_enabled: false,
+  });
+  const rejectionAtThrottleW = Math.max(0, atThrottle.rejection_W - atThrottle.solar_in_W);
+  if (rejectionAtThrottleW >= ratedWasteW) return null;
+  return (
+    `reactor radiator rejection at throttle threshold (${Math.round(model.t_throttle_K)} K) ` +
+    `is ${Math.round(rejectionAtThrottleW)} W, below rated waste-heat load (${Math.round(ratedWasteW)} W): ` +
+    `expect thermal throttling at full output; raise the hull thermal limit or add radiators`
+  );
+}
+
 /** V3 pipeline stage handler for `'thermal'`. */
 export function thermalPipelineStage(resolved, stats, options = {}) {
   const slot = analyzeThermal(resolved, stats, options);

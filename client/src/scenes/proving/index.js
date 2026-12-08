@@ -449,6 +449,7 @@ export async function create(ctx) {
         hasVehiclePose = true;
       }
     }
+    vehicleObj.updateDampers?.();
     rig.invalidate();
   }
 

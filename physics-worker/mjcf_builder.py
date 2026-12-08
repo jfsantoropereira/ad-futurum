@@ -23,7 +23,23 @@ from typing import Any, Sequence
 import mujoco
 import numpy as np
 
+from dampers import (
+    DamperSpec,
+    compute_sprung_auto_damping,
+    extract_design_dampers,
+    resolve_damper_ids,
+)
+from excavation import (
+    DrillSpec,
+    ScoopSpec,
+    excavation_tool_link_ids,
+    extract_drill_specs,
+    extract_hopper_capacity_kg,
+    extract_scoop_spec,
+    resolve_excavation_ids,
+)
 from protocol import (
+    DAMPER_LIMITS,
     MARS_GRAVITY_MS2,
     PHYSICS_DEFAULTS,
     adf_quat_to_zup,
@@ -36,6 +52,23 @@ DEFAULT_TERRAIN_GRID = 65  # 1.0 m grid spacing over 64m x 64m
 TERRAIN_GEOM_GROUP = 2
 VOXEL_GEOM_GROUP = 1
 ROBOT_GEOM_GROUP = 0
+# Contact bitmasks (Track D.1):
+# - Bit 0 (1): terrain heightfield & SDF ground surfaces
+# - Bit 1 (2): robot bodies, tools, rocks, and parked-vehicle proxies
+# Regular robot geoms & parked proxies use (3, 3) to collide with both ground and other machines.
+# Non-root, non-wheel excavation tool geoms (scoop_edge / drill) use (2, 2) to pass cleanly into
+# soil/SDF banks (resisted by excavation.apply_soil_resistance) while still colliding with vehicles.
+REGULAR_CONTACT_ATTRS = 'contype="3" conaffinity="3"'
+TOOL_CONTACT_ATTRS = 'contype="2" conaffinity="2"'
+# Parked vehicles near a bubble (machines not simulated in it) are static boxes at their world
+# pose: each its own fixed body, so touching one is an obstacle contact, not ground. Group 1, so
+# the lidar's non-terrain rays see them as they see stones.
+PARKED_GEOM_GROUP = VOXEL_GEOM_GROUP
+MAX_PARKED_PROXIES = 32
+PARKED_MAX_HALF_M = 12.0
+PARKED_MIN_HALF_M = 0.1
+# Sunk this far below the lowest ground under the footprint, so no wheel slips under its edge.
+PARKED_SINK_M = 0.05
 
 # Edited ground (V3.5 Stage 1). Inside a masked 4 m column the smooth SDF mesh is the only
 # collider: the heightfield samples there are pushed this far below the column's lowest mesh
@@ -99,7 +132,7 @@ class ActuatorSpec:
     kv: float
     kp: float
     gear: float = 1.0
-    role: str = "generic"  # 'wheel_l' | 'wheel_r' | 'arm_boom' | 'arm_scoop' | 'generic'
+    role: str = "generic"  # 'wheel_l' | 'wheel_r' | 'arm_boom' | 'arm_scoop' | 'drill' | 'generic'
     limits_si: tuple[float, float] | None = None
 
 
@@ -122,6 +155,13 @@ class MachineModelSpec:
     initial_pos_adf: tuple[float, float, float] = (0.0, 0.85, 0.0)
     # Prefixed MJCF <equality> children for this machine (empty when the design has none).
     equality_xml: str = ""
+    # Track C: attachable/tunable dampers & Mode B spatial tendons
+    dampers: list[DamperSpec] = field(default_factory=list)
+    tendon_xml: str = ""
+    # Track D: geometry-derived excavation hardware & hopper cap
+    scoop: ScoopSpec | None = None
+    drills: list[DrillSpec] = field(default_factory=list)
+    hopper_capacity_kg: float | None = None
 
 
 def _bilinear(arr: np.ndarray, u: float, v: float) -> float:
@@ -385,6 +425,8 @@ class BubbleModelBundle:
     machines: list[MachineModelSpec]
     model_hash: str
     terrain_patch_hash: str
+    # Ids of the parked-vehicle proxies built in, in order (parked_0, parked_1, ...).
+    parked_ids: list[str] = field(default_factory=list)
 
 
 def _finite_vec(v: Any, n: int) -> list[float] | None:
@@ -914,7 +956,7 @@ def _default_rover_xml(
     <body name="{p}chassis" pos="{pos_zup[0]:.6f} {pos_zup[1]:.6f} {pos_zup[2]:.6f}" quat="{qw:.6f} 0 0 {qz:.6f}">
       <freejoint name="{p}root"/>
       <inertial pos="0 0 0" mass="140.0" diaginertia="28.0 52.0 64.0"/>
-      <geom name="{p}chassis_box" type="box" size="0.95 0.52 0.20" group="{ROBOT_GEOM_GROUP}" friction="0.8 0.01 0.001" rgba="0.82 0.78 0.72 1"/>
+      <geom name="{p}chassis_box" type="box" size="0.95 0.52 0.20" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="0.8 0.01 0.001" rgba="0.82 0.78 0.72 1"/>
       <site name="{p}imu_site" pos="0 0 0.15" size="0.03"/>
       <site name="{p}lidar_site" pos="0.75 0 0.35" size="0.04"/>
 
@@ -922,33 +964,33 @@ def _default_rover_xml(
       <body name="{p}wheel_fl" pos="0.72 0.70 -0.22">
         <joint name="{p}j_wheel_fl" type="hinge" axis="0 1 0" damping="0.15" armature="0.25"/>
         <inertial pos="0 0 0" mass="14.0" diaginertia="0.60 1.05 0.60"/>
-        <geom name="{p}g_wheel_fl" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" friction="1.1 0.02 0.002"/>
+        <geom name="{p}g_wheel_fl" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="1.1 0.02 0.002"/>
       </body>
       <body name="{p}wheel_fr" pos="0.72 -0.70 -0.22">
         <joint name="{p}j_wheel_fr" type="hinge" axis="0 1 0" damping="0.15" armature="0.25"/>
         <inertial pos="0 0 0" mass="14.0" diaginertia="0.60 1.05 0.60"/>
-        <geom name="{p}g_wheel_fr" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" friction="1.1 0.02 0.002"/>
+        <geom name="{p}g_wheel_fr" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="1.1 0.02 0.002"/>
       </body>
       <body name="{p}wheel_rl" pos="-0.72 0.70 -0.22">
         <joint name="{p}j_wheel_rl" type="hinge" axis="0 1 0" damping="0.15" armature="0.25"/>
         <inertial pos="0 0 0" mass="14.0" diaginertia="0.60 1.05 0.60"/>
-        <geom name="{p}g_wheel_rl" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" friction="1.1 0.02 0.002"/>
+        <geom name="{p}g_wheel_rl" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="1.1 0.02 0.002"/>
       </body>
       <body name="{p}wheel_rr" pos="-0.72 -0.70 -0.22">
         <joint name="{p}j_wheel_rr" type="hinge" axis="0 1 0" damping="0.15" armature="0.25"/>
         <inertial pos="0 0 0" mass="14.0" diaginertia="0.60 1.05 0.60"/>
-        <geom name="{p}g_wheel_rr" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" friction="1.1 0.02 0.002"/>
+        <geom name="{p}g_wheel_rr" type="cylinder" size="0.35 0.13" zaxis="0 1 0" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="1.1 0.02 0.002"/>
       </body>
 
       <!-- 2-DoF front excavator arm + scoop -->
       <body name="{p}arm_boom" pos="0.95 0 0.05">
         <joint name="{p}j_arm_boom" type="hinge" axis="0 1 0" limited="true" range="-0.85 1.15" damping="1.5" armature="0.3"/>
         <inertial pos="0.45 0 0" mass="16.0" diaginertia="0.4 1.6 1.6"/>
-        <geom name="{p}g_arm_boom" type="box" pos="0.45 0 0" size="0.48 0.08 0.07" group="{ROBOT_GEOM_GROUP}"/>
+        <geom name="{p}g_arm_boom" type="box" pos="0.45 0 0" size="0.48 0.08 0.07" group="{ROBOT_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS}/>
         <body name="{p}scoop_bucket" pos="0.92 0 0">
           <joint name="{p}j_scoop" type="hinge" axis="0 1 0" limited="true" range="-1.20 1.20" damping="1.0" armature="0.15"/>
           <inertial pos="0.18 0 -0.05" mass="10.0" diaginertia="0.3 0.5 0.5"/>
-          <geom name="{p}g_scoop" type="box" pos="0.18 0 -0.05" size="0.22 0.34 0.12" group="{ROBOT_GEOM_GROUP}" friction="0.9 0.01 0.001"/>
+          <geom name="{p}g_scoop" type="box" pos="0.18 0 -0.05" size="0.22 0.34 0.12" group="{ROBOT_GEOM_GROUP}" {TOOL_CONTACT_ATTRS} friction="0.9 0.01 0.001"/>
         </body>
       </body>
     </body>
@@ -985,6 +1027,13 @@ def _default_rover_xml(
         lidar_body_name=f"{p}chassis",
         wheel_radius_m=0.35,
         track_width_m=1.40,
+        scoop=ScoopSpec(
+            link_id="scoop_bucket",
+            body_name=f"{p}scoop_bucket",
+            tip_local_zup=(0.36, 0.0, -0.12),
+            width_m=0.50,
+            depth_m=0.25,
+        ),
     )
     return body_xml, act_xml, spec
 
@@ -1047,16 +1096,37 @@ def _wheel_contact_attrs_by_link(components: Sequence[Any]) -> dict[str, str]:
     return out
 
 
-def _passive_joint_attrs(joint: dict[str, Any]) -> str:
+def _passive_joint_attrs(
+    joint: dict[str, Any],
+    *,
+    auto_damping: float | None = None,
+    damping_add: float = 0.0,
+    stiffness_add: float = 0.0,
+    has_mode_a_damper: bool = False,
+) -> str:
     """damping / stiffness / springref / armature for an adf/1 joint (authoring units -> SI)."""
     jtype = joint.get("type")
     damp = _fnum(joint.get("joint_damping"))
     arm = _fnum(joint.get("armature"))
-    out = f'damping="{(damp if damp is not None else DEFAULT_JOINT_DAMPING):.5f}" '
+    if damp is not None:
+        base_damp = damp
+    elif has_mode_a_damper:
+        base_damp = 0.0
+    elif auto_damping is not None:
+        base_damp = auto_damping
+    else:
+        base_damp = DEFAULT_JOINT_DAMPING
+    total_damp = max(0.0, base_damp + float(damping_add))
+    if has_mode_a_damper:
+        total_damp = min(float(DAMPER_LIMITS["max_damping"]), total_damp)
+    damp_str = "0" if total_damp == 0.0 else f"{total_damp:.17g}"
+    out = f'damping="{damp_str}" '
     out += f'armature="{(arm if arm is not None else DEFAULT_JOINT_ARMATURE):.5f}"'
     k = _fnum(joint.get("joint_stiffness"))
-    if k is not None:
-        out += f' stiffness="{k:.6f}"'
+    if k is not None or stiffness_add > 0.0:
+        total_k = max(0.0, (k if k is not None else 0.0) + float(stiffness_add))
+        k_str = "0" if total_k == 0.0 else f"{total_k:.17g}"
+        out += f' stiffness="{k_str}"'
     ref = _fnum(joint.get("springref"))
     if ref is not None:
         ref_si = ref if jtype == "prismatic" else ref * DEG_TO_RAD
@@ -1248,45 +1318,61 @@ def _extract_cad_primitives(
     return [{"type": "box", "size_adf": (0.9, 0.3, 0.7), "pos_adf": cur_pos, "quat_adf": cur_q, "friction": "0.9 0.02 0.002"}]
 
 
-def _prim_to_geom_xml(name: str, prim: dict[str, Any], contact_attrs: str | None = None) -> str:
+def _prim_to_geom_xml(
+    name: str,
+    prim: dict[str, Any],
+    contact_attrs: str | None = None,
+    bitmask_attrs: str = REGULAR_CONTACT_ATTRS,
+) -> str:
     pos_z = adf_vec_to_zup(prim["pos_adf"])
     quat_z = adf_quat_to_zup(prim["quat_adf"])
     pos_attr = f'pos="{pos_z[0]:.6f} {pos_z[1]:.6f} {pos_z[2]:.6f}" quat="{quat_z[0]:.6f} {quat_z[1]:.6f} {quat_z[2]:.6f} {quat_z[3]:.6f}"'
+    bm = f" {bitmask_attrs}" if bitmask_attrs else ""
     ptype = prim["type"]
     if ptype == "box":
         sx, sy, sz = prim["size_adf"]
         hx, hy, hz = max(0.01, sx * 0.5), max(0.01, sz * 0.5), max(0.01, sy * 0.5)
         fr = prim.get("friction", "1.0 0.02 0.002")
-        xml = f'<geom name="{name}" type="box" size="{hx:.5f} {hy:.5f} {hz:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}" friction="{fr}"/>'
+        xml = f'<geom name="{name}" type="box" size="{hx:.5f} {hy:.5f} {hz:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"{bm} friction="{fr}"/>'
     elif ptype == "cylinder":
         r = max(0.01, float(prim["radius"]))
         h = max(0.01, float(prim["height"]) * 0.5)
         fr = prim.get("friction", "1.1 0.02 0.002")
-        xml = f'<geom name="{name}" type="cylinder" size="{r:.5f} {h:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}" friction="{fr}"/>'
+        xml = f'<geom name="{name}" type="cylinder" size="{r:.5f} {h:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"{bm} friction="{fr}"/>'
     elif ptype == "capsule":
         r = max(0.01, float(prim["radius"]))
         h = max(0.01, float(prim["height"]) * 0.5 - r)
-        xml = f'<geom name="{name}" type="capsule" size="{r:.5f} {h:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"/>'
+        xml = f'<geom name="{name}" type="capsule" size="{r:.5f} {h:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"{bm}/>'
     else:
         r = max(0.01, float(prim.get("radius", 0.25)))
-        xml = f'<geom name="{name}" type="sphere" size="{r:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"/>'
+        xml = f'<geom name="{name}" type="sphere" size="{r:.5f}" {pos_attr} group="{ROBOT_GEOM_GROUP}"{bm}/>'
     if contact_attrs:
         xml = _FRICTION_ATTR_RE.sub("", xml)
         xml = xml[:-2] + f" {contact_attrs}/>"
     return xml
 
 
-def _adf1_solid_geoms_xml(name: str, solid: dict[str, Any], contact_attrs: str | None = None) -> list[str]:
+def _adf1_solid_geoms_xml(
+    name: str,
+    solid: dict[str, Any],
+    contact_attrs: str | None = None,
+    bitmask_attrs: str = REGULAR_CONTACT_ATTRS,
+) -> list[str]:
     """Convert an adf/1 link solid (including shell/fillet/chamfer/transform/boolean) to MuJoCo geoms."""
     prims = _extract_cad_primitives(solid.get("cad") or {})
     if len(prims) == 1:
-        return [_prim_to_geom_xml(name, prims[0], contact_attrs)]
-    return [_prim_to_geom_xml(f"{name}_{pi}", prim, contact_attrs) for pi, prim in enumerate(prims)]
+        return [_prim_to_geom_xml(name, prims[0], contact_attrs, bitmask_attrs)]
+    return [_prim_to_geom_xml(f"{name}_{pi}", prim, contact_attrs, bitmask_attrs) for pi, prim in enumerate(prims)]
 
 
-def _adf1_solid_geom_xml(name: str, solid: dict[str, Any], contact_attrs: str | None = None) -> str:
+def _adf1_solid_geom_xml(
+    name: str,
+    solid: dict[str, Any],
+    contact_attrs: str | None = None,
+    bitmask_attrs: str = REGULAR_CONTACT_ATTRS,
+) -> str:
     """Single-geom wrapper kept for backwards compatibility."""
-    return "\n".join(_adf1_solid_geoms_xml(name, solid, contact_attrs))
+    return "\n".join(_adf1_solid_geoms_xml(name, solid, contact_attrs, bitmask_attrs))
 
 
 def _adf1_support_points(design: dict[str, Any]) -> list[tuple[float, float, float, float]]:
@@ -1503,11 +1589,22 @@ def _adf1_design_xml(
     for j in joints:
         children_by_parent.setdefault(j["parent"], []).append(j)
 
-    # Identify scoop/lidar links from components
-    scoop_link = next((c["link"] for c in components if c.get("type") == "scoop_edge"), None)
+    # Identify scoop/lidar/tool/drill specs and damper build plan from components
     lidar_link = next((c["link"] for c in components if c.get("type") == "lidar"), root_link["id"])
     wheel_joints = {c.get("joint") for c in components if c.get("type") == "wheel_drive"}
+    scoop_spec = extract_scoop_spec(design, p, _extract_cad_primitives)
+    drill_specs = extract_drill_specs(design, p)
+    scoop_link = scoop_spec.link_id if scoop_spec is not None else None
+    drill_joints = {d.joint_name[len(p):] for d in drill_specs}
     wheel_contact = _wheel_contact_attrs_by_link(components)
+    damper_plan = extract_design_dampers(design, p)
+    auto_damping_map = compute_sprung_auto_damping(
+        design,
+        physics_by_link,
+        mode_a_joint_ids=damper_plan.mode_a_joint_ids,
+        extract_prims_fn=_extract_cad_primitives,
+    )
+    tool_links = excavation_tool_link_ids(design, scoop=scoop_spec, drills=drill_specs)
 
     qw = math.cos(0.5 * heading_rad)
     qz = math.sin(0.5 * heading_rad)
@@ -1553,21 +1650,32 @@ def _adf1_design_xml(
         else:
             jtype = parent_joint["type"]
             if jtype != "fixed":
+                jid = parent_joint["id"]
                 mj_type = "slide" if jtype == "prismatic" else "hinge"
                 lim_attr = ""
                 if jtype in ("revolute", "prismatic") and parent_joint.get("limits"):
                     scale = 1.0 if jtype == "prismatic" else DEG_TO_RAD
                     lo, hi = parent_joint["limits"][0] * scale, parent_joint["limits"][1] * scale
                     lim_attr = f' limited="true" range="{lo:.6f} {hi:.6f}"'
+                j_attrs = _passive_joint_attrs(
+                    parent_joint,
+                    auto_damping=auto_damping_map.get(jid),
+                    damping_add=damper_plan.joint_damping_add.get(jid, 0.0),
+                    stiffness_add=damper_plan.joint_stiffness_add.get(jid, 0.0),
+                    has_mode_a_damper=(jid in damper_plan.mode_a_joint_ids),
+                )
                 lines.append(
-                    f'{pad}  <joint name="{p}{parent_joint["id"]}" type="{mj_type}" '
+                    f'{pad}  <joint name="{p}{jid}" type="{mj_type}" '
                     f'pos="{joint_pos_zup[0]:.6f} {joint_pos_zup[1]:.6f} {joint_pos_zup[2]:.6f}" '
                     f'axis="{joint_axis_zup[0]:.6f} {joint_axis_zup[1]:.6f} {joint_axis_zup[2]:.6f}" '
-                    f'{_passive_joint_attrs(parent_joint)}{lim_attr}/>'
+                    f'{j_attrs}{lim_attr}/>'
                 )
+        for site_xml in damper_plan.sites_by_link.get(link_id, ()):
+            lines.append(f"{pad}  {site_xml}")
+        bm_attrs = TOOL_CONTACT_ATTRS if link_id in tool_links else REGULAR_CONTACT_ATTRS
         for si, solid in enumerate(lk.get("solids") or []):
             sname = f"{p}{link_id}_s{si}"
-            for gxml in _adf1_solid_geoms_xml(sname, solid, wheel_contact.get(link_id)):
+            for gxml in _adf1_solid_geoms_xml(sname, solid, wheel_contact.get(link_id), bm_attrs):
                 lines.append(f"{pad}  {gxml}")
         for child_j in children_by_parent.get(link_id, []):
             lines.append(emit_body(child_j["child"], child_j, indent + 2))
@@ -1608,7 +1716,9 @@ def _adf1_design_xml(
                 f'forcelimited="true" forcerange="{-max_effort:.6f} {max_effort:.6f}"/>'
             )
         role = "generic"
-        if j["id"] in wheel_joints or "wheel" in j["id"]:
+        if j["id"] in drill_joints:
+            role = "drill"
+        elif j["id"] in wheel_joints or "wheel" in j["id"]:
             ppos = j.get("parent_pos") or [0, 0, 0]
             role = "wheel_l" if ppos[2] <= 0 else "wheel_r"
         elif "scoop" in j["id"]:
@@ -1650,6 +1760,11 @@ def _adf1_design_xml(
         scoop_body_name=f"{p}{scoop_link}" if scoop_link else None,
         lidar_body_name=f"{p}{lidar_link}" if lidar_link else f"{p}{root_link['id']}",
         equality_xml=_adf1_equality_xml(design, p),
+        dampers=damper_plan.specs,
+        tendon_xml=damper_plan.tendon_xml,
+        scoop=scoop_spec,
+        drills=drill_specs,
+        hopper_capacity_kg=extract_hopper_capacity_kg(design),
     )
     return body_xml, "\n".join(act_lines), spec
 
@@ -1670,7 +1785,7 @@ def _voxel_boxes_xml(voxels: Sequence[dict[str, Any]]) -> str:
         hx, hy, hz = size_adf[0] * 0.5, size_adf[2] * 0.5, size_adf[1] * 0.5
         lines.append(
             f'    <geom name="voxel_{idx}" type="box" pos="{pos_z[0]:.6f} {pos_z[1]:.6f} {pos_z[2]:.6f}" '
-            f'size="{hx:.5f} {hy:.5f} {hz:.5f}" group="{VOXEL_GEOM_GROUP}" friction="0.9 0.01 0.001"/>'
+            f'size="{hx:.5f} {hy:.5f} {hz:.5f}" group="{VOXEL_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="0.9 0.01 0.001"/>'
         )
     return "\n".join(lines)
 
@@ -1688,7 +1803,7 @@ def _rocks_xml(rocks: Sequence[dict[str, Any]]) -> str:
         lines.append(
             f'    <geom name="rock_{idx}" type="{gtype}" pos="{pos_z[0]:.6f} {pos_z[1]:.6f} {pos_z[2]:.6f}" '
             f'quat="{q[0]:.6f} {q[1]:.6f} {q[2]:.6f} {q[3]:.6f}" size="{rx:.5f} {rz:.5f} {ry:.5f}" '
-            f'group="{VOXEL_GEOM_GROUP}" friction="{fr}"/>'
+            f'group="{VOXEL_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="{fr}"/>'
         )
     return "\n".join(lines)
 
@@ -1704,14 +1819,87 @@ def _sdf_pieces_xml(pieces: Sequence[np.ndarray], friction: Sequence[str]) -> tu
     return "\n".join(assets), "\n".join(geoms)
 
 
+def normalize_parked(parked: Sequence[Any] | None) -> list[dict[str, Any]]:
+    """Parked-vehicle proxies as the builder reads them; malformed ones are dropped, never thrown on.
+
+    Each is `{ id, pos: [x, z] | [x, y, z] (ADF metres, the footprint centre), heading (deg about
+    +Y), size: [length_x, height_y, width_z] (full metres) }`. Without a y the box stands on the
+    ground under its footprint.
+    """
+    out: list[dict[str, Any]] = []
+    for p in parked or ():
+        if len(out) >= MAX_PARKED_PROXIES:
+            break
+        if not isinstance(p, dict):
+            continue
+        pos = p.get("pos")
+        if not isinstance(pos, (list, tuple)) or len(pos) not in (2, 3):
+            continue
+        try:
+            pos_f = [float(v) for v in pos]
+            size = [float(v) for v in (p.get("size") or ())]
+            heading = float(p.get("heading", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if len(size) != 3 or not all(math.isfinite(v) for v in (*pos_f, *size, heading)):
+            continue
+        half = [min(PARKED_MAX_HALF_M, max(PARKED_MIN_HALF_M, 0.5 * v)) for v in size]
+        out.append({
+            "id": str(p.get("id") or f"parked-{len(out)}"),
+            "x": pos_f[0],
+            "y": pos_f[1] if len(pos_f) == 3 else None,
+            "z": pos_f[-1],
+            "heading_rad": heading * DEG_TO_RAD,
+            "half": half,
+        })
+    return out
+
+
+def _parked_xml(parked: Sequence[dict[str, Any]], terrain: TerrainPatch) -> str:
+    """Static boxes (one fixed body each) for parked vehicles, standing on the patch's ground."""
+    lines: list[str] = []
+    for idx, p in enumerate(parked):
+        hx, hy_up, hz = p["half"]  # ADF half extents: length (x), height (y), width (z)
+        x_zup, y_zup = p["x"], -p["z"]
+        c, s_ = math.cos(p["heading_rad"]), math.sin(p["heading_rad"])
+        if p["y"] is None:
+            # The lowest and highest ground under the footprint (corners and centre).
+            zs = [terrain.sample_surface_zup(x_zup, y_zup)]
+            for sx in (-1.0, 1.0):
+                for sz in (-1.0, 1.0):
+                    lx, ly = sx * hx, sz * hz  # local Z-up (x forward, y left = -ADF z)
+                    zs.append(terrain.sample_surface_zup(x_zup + c * lx - s_ * ly, y_zup + s_ * lx + c * ly))
+            bottom = min(zs) - PARKED_SINK_M
+            top = max(zs) + 2.0 * hy_up
+        else:
+            bottom = p["y"] - hy_up
+            top = p["y"] + hy_up
+        half_h = max(PARKED_MIN_HALF_M, 0.5 * (top - bottom))
+        cz = bottom + half_h
+        qw, qz = math.cos(0.5 * p["heading_rad"]), math.sin(0.5 * p["heading_rad"])
+        lines.append(
+            f'    <body name="parked_{idx}" pos="{x_zup:.6f} {y_zup:.6f} {cz:.6f}" quat="{qw:.6f} 0 0 {qz:.6f}">\n'
+            f'      <geom name="parked_{idx}_box" type="box" size="{hx:.5f} {hz:.5f} {half_h:.5f}" '
+            f'group="{PARKED_GEOM_GROUP}" {REGULAR_CONTACT_ATTRS} friction="0.8 0.01 0.001" rgba="0.6 0.6 0.6 1"/>\n'
+            f'    </body>'
+        )
+    return "\n".join(lines)
+
+
 def build_bubble_model(
     machines_cfg: Sequence[dict[str, Any]],
     terrain: TerrainPatch,
     *,
     dt_s: float = PHYSICS_DEFAULTS["dt_s"],
     integrator: str = PHYSICS_DEFAULTS["integrator"],
+    parked: Sequence[Any] | None = None,
 ) -> BubbleModelBundle:
-    """Compile a full MuJoCo 4.1 MjModel + MjData for a Mars physics bubble."""
+    """Compile a full MuJoCo 4.1 MjModel + MjData for a Mars physics bubble.
+
+    Regular robot geoms and parked proxies use bitmask (3, 3) to collide with both ground and
+    other vehicles; non-root, non-wheel excavation tool geoms use (2, 2) so scoops/drills breach
+    terrain/SDF soil under resistive forces while preserving vehicle-to-vehicle collisions.
+    """
     cx_zup, cy_zup = terrain.center_zup
     half = terrain.half_m
     base_z = 2.0  # thickness beneath z_min
@@ -1763,12 +1951,17 @@ def build_bubble_model(
         machine_specs.append(spec)
 
     voxels_xml = _voxel_boxes_xml(terrain.voxels)
+    parked_list = normalize_parked(parked)
+    if parked_list:
+        # Only with proxies, so every other bubble keeps its XML and model_hash.
+        body_blocks = [*body_blocks, _parked_xml(parked_list, terrain) + "\n"]
     # Last guard: a piece MuJoCo still refuses to hull is dropped rather than failing the
     # whole bubble (it is a sliver; _piece_ok should already have caught it).
     for _ in range(64):
         xml = _bubble_xml(
             terrain, body_blocks, actuator_blocks, voxels_xml, dt_s, integrator, cx_zup, cy_zup, half, base_z,
             equality_blocks=[s.equality_xml for s in machine_specs if s.equality_xml],
+            tendon_blocks=[s.tendon_xml for s in machine_specs if s.tendon_xml],
         )
         try:
             model = mujoco.MjModel.from_xml_string(xml)
@@ -1783,7 +1976,9 @@ def build_bubble_model(
         raise RuntimeError("too many SDF pieces rejected by MuJoCo")
     model.hfield_data[:] = terrain.normalized_hfield_data()
     data = mujoco.MjData(model)
-    return _finish_bundle(xml, model, data, terrain, machine_specs)
+    bundle = _finish_bundle(xml, model, data, terrain, machine_specs)
+    bundle.parked_ids = [p["id"] for p in parked_list]
+    return bundle
 
 
 def _bubble_xml(
@@ -1798,6 +1993,7 @@ def _bubble_xml(
     half: float,
     base_z: float,
     equality_blocks: Sequence[str] = (),
+    tendon_blocks: Sequence[str] = (),
 ) -> str:
     sdf_assets_xml, sdf_geoms_xml = _sdf_pieces_xml(terrain.sdf_pieces, terrain.sdf_piece_friction)
     # Joined so a patch without rocks or SDF pieces gives the same XML (and model_hash) as before.
@@ -1822,6 +2018,9 @@ def _bubble_xml(
   </actuator>
 </mujoco>
 """
+    if tendon_blocks:
+        td_xml = "  <tendon>\n" + "\n".join(tendon_blocks) + "\n  </tendon>\n"
+        xml = xml.replace("</mujoco>\n", td_xml + "</mujoco>\n")
     if equality_blocks:
         # Only when a machine has couplings, so every other bubble keeps its XML and model_hash.
         eq_xml = "  <equality>\n" + "\n".join(equality_blocks) + "\n  </equality>\n"
@@ -1836,13 +2035,15 @@ def _finish_bundle(
     terrain: TerrainPatch,
     machine_specs: list[MachineModelSpec],
 ) -> BubbleModelBundle:
-    # Resolve actuator indices in model
+    # Resolve actuator, damper, and excavation indices in compiled model
     for spec in machine_specs:
         for act in spec.actuators:
             aid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, act.name)
             if aid < 0:
                 raise RuntimeError(f"Actuator {act.name} missing from compiled MuJoCo model")
             act.index = int(aid)
+    resolve_damper_ids(model, machine_specs)
+    resolve_excavation_ids(model, machine_specs)
 
     mujoco.mj_forward(model, data)
 

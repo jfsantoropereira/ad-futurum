@@ -8,18 +8,40 @@
 // inset, never added on the outside, so a design that packs never shows a
 // piece poking through its pallet. tools/factory/part-bounds.mjs checks it.
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { expandParts, motorGeometry, reactorGeometry } from '../../../shared/design.js';
 import { MATERIALS, BATTERY_CHEM, SOLAR_TECH, MOTOR, FABRICATOR, ISRU_APPARATUS } from '../../../shared/materials.js';
 import { isAdf1, resolveAdf1Params } from '../../../shared/v3/contract.js';
 import { computeForwardKinematics } from '../../../shared/cad/kinematics.js';
-import { toon, glow, edges, PALETTE } from '../gfx/toon.js';
+import { toon, glow, PALETTE } from '../gfx/toon.js';
 
 const D2R = Math.PI / 180;
+const noRaycast = () => {};
+// Materials are shared by every design drawn: a fleet of one design makes no
+// new material per copy. Nothing may change a material it got from here.
 const matCache = new Map();
 function material(color, extra) {
   const key = color + (extra ? JSON.stringify(extra) : '');
   if (!matCache.has(key)) matCache.set(key, toon(color, extra));
   return matCache.get(key);
+}
+const glowCache = new Map();
+function glowMat(color) {
+  const key = String(color);
+  if (!glowCache.has(key)) glowCache.set(key, glow(color));
+  return glowCache.get(key);
+}
+const lineCache = new Map();
+function lineMat(color, opacity) {
+  const key = color + '|' + opacity;
+  if (!lineCache.has(key)) lineCache.set(key, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+  return lineCache.get(key);
+}
+/** edges() from toon.js, with the shared line material. */
+function edgeLines(geometry, color = PALETTE.ink, opacity = 0.35, angle = 28) {
+  const lines = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, angle), lineMat(color, opacity));
+  lines.raycast = noRaycast;
+  return lines;
 }
 
 function wedgeGeometry(x, y, z) {
@@ -74,14 +96,14 @@ function seamLines(r, n, y0, y1, profile) {
     }
   }
   const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const l = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: PALETTE.ink, transparent: true, opacity: 0.28 }));
-  l.raycast = () => {};
+  const l = new THREE.LineSegments(geo, lineMat(PALETTE.ink, 0.28));
+  l.raycast = noRaycast;
   return l;
 }
 
 function mesh(geometry, color, withEdges, extra) {
   const m = new THREE.Mesh(geometry, material(color, extra));
-  if (withEdges) m.add(edges(geometry));
+  if (withEdges) m.add(edgeLines(geometry));
   return m;
 }
 
@@ -100,8 +122,8 @@ function foldLines(x, y, z) {
     pts.push(x / 2 + 0.002, yy, -z * k, x / 2 + 0.002, yy, z * k, -x / 2 - 0.002, yy, -z * k, -x / 2 - 0.002, yy, z * k);
   }
   const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const l = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: PALETTE.ink, transparent: true, opacity: 0.3 }));
-  l.raycast = () => {};
+  const l = new THREE.LineSegments(geo, lineMat(PALETTE.ink, 0.3));
+  l.raycast = noRaycast;
   return l;
 }
 
@@ -155,8 +177,8 @@ function reactorPart(p, g, E) {
     for (const yy of [t / 2 - inset * 0.25, -t / 2 + inset * 0.25]) pts.push(0, plateY + yy, 0, u, plateY + yy, side / 2, 0, plateY + yy, 0, u, plateY + yy, -side / 2, 0, plateY + yy, 0, side / 2, plateY + yy, u, 0, plateY + yy, 0, -side / 2, plateY + yy, u);
   }
   const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-  const pipes = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: '#2b2d33', transparent: true, opacity: 0.45 }));
-  pipes.raycast = () => {}; g.add(pipes);
+  const pipes = new THREE.LineSegments(lg, lineMat('#2b2d33', 0.45));
+  pipes.raycast = noRaycast; g.add(pipes);
   // the hub is flush with the plate's top and stands proud below it, into the core
   const hub = mesh(new THREE.CylinderGeometry(Math.min(R * 0.5, side * 0.12), Math.min(R * 0.5, side * 0.12), t * 1.6, 16), '#2b2d33', false);
   hub.position.y = h / 2 - t * 0.8; g.add(hub);
@@ -287,7 +309,7 @@ function buildPart(p, out, opt) {
       const inset = Math.min(0.05, x * 0.02, z * 0.02);
       g.add(mesh(new THREE.BoxGeometry(x, 0.032, z), p.color || tech.color, false));
       const frame = new THREE.BoxGeometry(x, 0.034, z);
-      g.add(edges(frame, PALETTE.paper, 0.7));
+      g.add(edgeLines(frame, PALETTE.paper, 0.7));
       frame.dispose();
       const cols = Math.min(12, Math.max(1, Math.round(x / 0.5))), rows = Math.min(12, Math.max(1, Math.round(z / 0.5)));
       const pts = [];
@@ -295,8 +317,8 @@ function buildPart(p, out, opt) {
       for (let j = 1; j < rows; j++) { const zz = -z / 2 + (j * z) / rows; pts.push(-x / 2 + inset, 0.0175, zz, x / 2 - inset, 0.0175, zz); }
       if (pts.length) {
         const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
-        const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: PALETTE.paper, transparent: true, opacity: 0.35 }));
-        lines.raycast = () => {}; g.add(lines);
+        const lines = new THREE.LineSegments(lg, lineMat(PALETTE.paper, 0.35));
+        lines.raycast = noRaycast; g.add(lines);
       }
       break;
     }
@@ -313,14 +335,14 @@ function buildPart(p, out, opt) {
       box.position.x = -lx / 2; g.add(box);
       const rows = Math.min(10, Math.max(2, Math.round(y / 0.25)));
       for (let i = 0; i < rows; i++) {
-        const led = new THREE.Mesh(new THREE.BoxGeometry(lx, 0.02, z * 0.7), glow(i % 3 ? '#7fe0c0' : PALETTE.accent));
+        const led = new THREE.Mesh(new THREE.BoxGeometry(lx, 0.02, z * 0.7), glowMat(i % 3 ? '#7fe0c0' : PALETTE.accent));
         led.position.set(x / 2 - lx / 2, -y / 2 + ((i + 0.5) * y) / rows, 0); g.add(led);
       }
       break;
     }
     case 'light': {
       const r = p.radius || 0.08;
-      const bulb = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), glow(p.color || '#ffe2b0'));
+      const bulb = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), glowMat(p.color || '#ffe2b0'));
       g.add(bulb);
       out.lights.push({ object: g, part: p });
       break;
@@ -611,6 +633,349 @@ function buildWheelDriveDetail(comp, link, resolved, opt) {
   return g;
 }
 
+function _alignUpToDir(group, dir) {
+  const up = new THREE.Vector3(0, 1, 0);
+  if (dir.y < -0.9999) group.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+  else group.quaternion.setFromUnitVectors(up, dir);
+}
+
+function buildDamperDetail(comp, resolved, opt) {
+  const g = new THREE.Group();
+  const k = opt.detail ?? 0.85;
+  const bodyColor = comp.color || '#d97706';
+  const joint = typeof comp.joint === 'string' && comp.joint
+    ? (resolved.joints ?? []).find((j) => j.id === comp.joint)
+    : null;
+
+  let p1Local;
+  if (Array.isArray(comp.pos) && comp.pos.length === 3) {
+    p1Local = new THREE.Vector3(comp.pos[0], comp.pos[1], comp.pos[2]);
+  } else if (joint && comp.link === joint.child && Array.isArray(joint.child_pos) && joint.child_pos.length === 3) {
+    p1Local = new THREE.Vector3(joint.child_pos[0], joint.child_pos[1], joint.child_pos[2]);
+  } else if (joint && comp.link === joint.parent && Array.isArray(joint.parent_pos) && joint.parent_pos.length === 3) {
+    p1Local = new THREE.Vector3(joint.parent_pos[0], joint.parent_pos[1], joint.parent_pos[2]);
+  } else {
+    p1Local = new THREE.Vector3(0, 0, 0);
+  }
+
+  // Mode A: rotary/joint damper cartridge collar aligned to the joint axis at its anchor
+  const collar = mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.056, seg(16, k, 8)), bodyColor, opt.edges);
+  g.add(collar);
+  const core = mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.068, seg(12, k, 6)), PALETTE.steel, false);
+  g.add(core);
+  g.position.copy(p1Local);
+
+  if (joint && Array.isArray(joint.axis) && joint.axis.length === 3) {
+    const axis = new THREE.Vector3(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (axis.lengthSq() > 1e-8) {
+      axis.normalize();
+      if (comp.link === joint.child && Array.isArray(joint.child_rot) && joint.child_rot.length === 3) {
+        axis.applyEuler(new THREE.Euler(joint.child_rot[0] * D2R, joint.child_rot[1] * D2R, joint.child_rot[2] * D2R, 'XYZ'));
+      }
+      _alignUpToDir(g, axis);
+    }
+  }
+  return g;
+}
+
+const _dmP1 = new THREE.Vector3();
+const _dmP2 = new THREE.Vector3();
+const _dmDelta = new THREE.Vector3();
+const _dmDir = new THREE.Vector3();
+
+function updateDynamicDamper(entry, links, syncWorld = false) {
+  const link1 = links[entry.link1];
+  const link2 = links[entry.link2];
+  const strut = entry.strut;
+  if (!link1 || !link2 || !strut) return;
+
+  _dmP1.copy(entry.pos1).applyQuaternion(link1.quaternion).add(link1.position);
+  _dmP2.copy(entry.pos2).applyQuaternion(link2.quaternion).add(link2.position);
+  _dmDelta.subVectors(_dmP2, _dmP1);
+  const len = _dmDelta.length();
+
+  if (len <= 1e-4) {
+    entry.cyl.visible = false;
+    entry.rod.visible = false;
+    entry.eye2.visible = false;
+    for (let i = 0; i < entry.coils.length; i++) entry.coils[i].visible = false;
+    // Keep eye1 visible at zero scale so Three.js still fires its onBeforeRender hook if the strut extends again.
+    entry.eye1.visible = true;
+    entry.eye1.scale.setScalar(0);
+    entry.eye1.updateMatrix();
+    entry.eye1.updateMatrixWorld(true);
+    entry.lastP1.copy(link1.position);
+    entry.lastQ1.copy(link1.quaternion);
+    entry.lastP2.copy(link2.position);
+    entry.lastQ2.copy(link2.quaternion);
+    entry.initialized = true;
+    return;
+  }
+  strut.visible = true;
+  entry.cyl.visible = true;
+  entry.rod.visible = true;
+  entry.eye1.visible = true;
+  entry.eye1.scale.setScalar(1);
+  entry.eye2.visible = true;
+  for (let i = 0; i < entry.coils.length; i++) entry.coils[i].visible = true;
+  _dmDir.copy(_dmDelta).divideScalar(len);
+  strut.position.copy(_dmP1);
+  _alignUpToDir(strut, _dmDir);
+
+  const cylLen = Math.max(0.01, Math.min(entry.bodyLen, len * 0.85));
+  entry.cyl.scale.set(1, cylLen, 1);
+  entry.cyl.position.y = cylLen * 0.5;
+
+  const rodLen = Math.max(0.01, Math.min(entry.rodLen, len));
+  entry.rod.scale.set(1, rodLen, 1);
+  entry.rod.position.y = len - rodLen * 0.5;
+
+  entry.eye1.position.y = 0;
+  entry.eye2.position.y = len;
+
+  const coils = entry.coils;
+  const nCoils = coils.length;
+  for (let i = 0; i < nCoils; i++) {
+    const frac = 0.14 + (i / Math.max(1, nCoils - 1)) * 0.68;
+    coils[i].position.y = len * frac;
+  }
+
+  entry.lastP1.copy(link1.position);
+  entry.lastQ1.copy(link1.quaternion);
+  entry.lastP2.copy(link2.position);
+  entry.lastQ2.copy(link2.quaternion);
+  entry.initialized = true;
+
+  if (syncWorld && strut.parent) {
+    strut.updateMatrix();
+    strut.matrixWorld.multiplyMatrices(strut.parent.matrixWorld, strut.matrix);
+    for (let i = 0; i < strut.children.length; i++) {
+      const ch = strut.children[i];
+      ch.updateMatrix();
+      ch.matrixWorld.multiplyMatrices(strut.matrixWorld, ch.matrix);
+    }
+  }
+}
+
+function attachDynamicDamperHooks(entry, links) {
+  const onBefore = () => {
+    const l1 = links[entry.link1];
+    const l2 = links[entry.link2];
+    if (!l1 || !l2) return;
+    if (
+      entry.initialized &&
+      entry.lastP1.equals(l1.position) &&
+      entry.lastQ1.equals(l1.quaternion) &&
+      entry.lastP2.equals(l2.position) &&
+      entry.lastQ2.equals(l2.quaternion)
+    ) {
+      return;
+    }
+    updateDynamicDamper(entry, links, true);
+  };
+  for (const ch of entry.strut.children) {
+    if (ch.isMesh) {
+      ch.frustumCulled = false;
+      ch.userData.adfSkipOutline = true;
+      ch.onBeforeRender = onBefore;
+    }
+  }
+}
+
+function buildDynamicDamperAssembly(comp, links, opt) {
+  const link1 = links[comp.link];
+  const link2 = links[comp.link2];
+  if (!link1 || !link2) return null;
+
+  const k = opt.detail ?? 0.85;
+  const bodyColor = comp.color || '#d97706';
+  const pos1 = Array.isArray(comp.pos) && comp.pos.length === 3
+    ? new THREE.Vector3(comp.pos[0], comp.pos[1], comp.pos[2])
+    : new THREE.Vector3(0, 0, 0);
+  const pos2 = Array.isArray(comp.pos2) && comp.pos2.length === 3
+    ? new THREE.Vector3(comp.pos2[0], comp.pos2[1], comp.pos2[2])
+    : new THREE.Vector3(0, 0, 0);
+
+  const restP1 = pos1.clone().applyQuaternion(link1.quaternion).add(link1.position);
+  const restP2 = pos2.clone().applyQuaternion(link2.quaternion).add(link2.position);
+  const restLen = Math.max(0.08, restP1.distanceTo(restP2));
+  const rBody = Math.min(0.045, Math.max(0.022, restLen * 0.055));
+  const rRod = rBody * 0.48;
+  const bodyLen = restLen * 0.56;
+  const rodLen = restLen * 0.56;
+  const eyeR = rBody * 0.85;
+
+  const strut = new THREE.Group();
+  strut.name = `${comp.id || 'damper'}_strut`;
+
+  // Unit-height cylinders scaled dynamically along local +Y so shared template geometries never reallocate
+  const cylGeo = new THREE.CylinderGeometry(rBody, rBody, 1.0, seg(14, k, 8));
+  const cyl = mesh(cylGeo, bodyColor, false);
+  strut.add(cyl);
+
+  const rodGeo = new THREE.CylinderGeometry(rRod, rRod, 1.0, seg(10, k, 6));
+  const rod = mesh(rodGeo, PALETTE.steel, false);
+  strut.add(rod);
+
+  const eyeGeo = new THREE.SphereGeometry(eyeR, seg(10, k, 6), seg(8, k, 4));
+  const eye1 = mesh(eyeGeo, PALETTE.ink, false);
+  const eye2 = mesh(eyeGeo, PALETTE.ink, false);
+  strut.add(eye1, eye2);
+
+  const coils = [];
+  if (Number(comp.stiffness) > 0) {
+    const nCoils = Math.max(4, Math.min(8, Math.round(restLen / 0.09)));
+    const rCoil = rBody * 1.32;
+    const tubeR = Math.max(0.005, rBody * 0.16);
+    const coilGeo = new THREE.TorusGeometry(rCoil, tubeR, 6, seg(14, k, 8));
+    coilGeo.rotateX(Math.PI / 2);
+    for (let i = 0; i < nCoils; i++) {
+      const ring = mesh(coilGeo, PALETTE.ink, false);
+      strut.add(ring);
+      coils.push(ring);
+    }
+  }
+
+  strut.traverse((child) => {
+    if (child.isMesh) {
+      child.castShadow = true;
+      child.receiveShadow = true;
+      child.frustumCulled = false;
+      child.userData.adfSkipOutline = true;
+    }
+  });
+
+  const entry = {
+    id: comp.id || strut.name,
+    link1: comp.link,
+    link2: comp.link2,
+    pos1,
+    pos2,
+    bodyLen,
+    rodLen,
+    strut,
+    cyl,
+    rod,
+    eye1,
+    eye2,
+    coils,
+    lastP1: new THREE.Vector3(),
+    lastQ1: new THREE.Quaternion(),
+    lastP2: new THREE.Vector3(),
+    lastQ2: new THREE.Quaternion(),
+    initialized: false,
+  };
+  attachDynamicDamperHooks(entry, links);
+  updateDynamicDamper(entry, links, false);
+  return entry;
+}
+
+function cloneDynamicDamperAssembly(srcEntry, links) {
+  const strut = new THREE.Group();
+  strut.name = srcEntry.strut.name;
+  strut.raycast = noRaycast;
+
+  const clonePart = (m) => {
+    const c = new THREE.Mesh(m.geometry, m.material);
+    c.raycast = noRaycast;
+    c.castShadow = true;
+    c.receiveShadow = true;
+    c.frustumCulled = false;
+    c.userData.adfSkipOutline = true;
+    strut.add(c);
+    return c;
+  };
+
+  const cyl = clonePart(srcEntry.cyl);
+  const rod = clonePart(srcEntry.rod);
+  const eye1 = clonePart(srcEntry.eye1);
+  const eye2 = clonePart(srcEntry.eye2);
+  const coils = srcEntry.coils.map(clonePart);
+
+  const entry = {
+    id: srcEntry.id,
+    link1: srcEntry.link1,
+    link2: srcEntry.link2,
+    pos1: srcEntry.pos1.clone(),
+    pos2: srcEntry.pos2.clone(),
+    bodyLen: srcEntry.bodyLen,
+    rodLen: srcEntry.rodLen,
+    strut,
+    cyl,
+    rod,
+    eye1,
+    eye2,
+    coils,
+    lastP1: new THREE.Vector3(),
+    lastQ1: new THREE.Quaternion(),
+    lastP2: new THREE.Vector3(),
+    lastQ2: new THREE.Quaternion(),
+    initialized: false,
+  };
+  attachDynamicDamperHooks(entry, links);
+  updateDynamicDamper(entry, links, false);
+  return entry;
+}
+
+function buildDrillDetail(comp, opt) {
+  const g = new THREE.Group();
+  const k = opt.detail ?? 0.85;
+  const radius = Math.max(0.04, Math.min(0.50, Number(comp.radius) || 0.125));
+  const length = Math.max(0.25, Math.min(4.0, Number(comp.length) || 0.80));
+  const pos = Array.isArray(comp.pos) && comp.pos.length === 3
+    ? new THREE.Vector3(comp.pos[0], comp.pos[1], comp.pos[2])
+    : new THREE.Vector3(0, 0, 0);
+  const rawAxis = Array.isArray(comp.axis) && comp.axis.length === 3
+    ? new THREE.Vector3(comp.axis[0], comp.axis[1], comp.axis[2])
+    : new THREE.Vector3(0, -1, 0);
+  const dir = rawAxis.lengthSq() > 1e-8 ? rawAxis.normalize() : new THREE.Vector3(0, -1, 0);
+
+  g.position.copy(pos);
+  _alignUpToDir(g, dir);
+
+  // Mounting chuck collar at base
+  const chuckH = Math.min(0.10, length * 0.14);
+  const chuck = mesh(new THREE.CylinderGeometry(radius * 1.12, radius * 1.12, chuckH, seg(16, k, 8)), PALETTE.ink, false);
+  chuck.position.y = chuckH * 0.5;
+  g.add(chuck);
+
+  // Central auger shaft
+  const tipH = Math.min(radius * 1.4, length * 0.22);
+  const shaftLen = Math.max(0.05, length - tipH * 0.8);
+  const shaft = mesh(new THREE.CylinderGeometry(radius * 0.42, radius * 0.42, shaftLen, seg(14, k, 8)), comp.color || PALETTE.steel, false);
+  shaft.position.y = shaftLen * 0.5;
+  g.add(shaft);
+
+  // Conical carbide cutting tip
+  const tip = mesh(new THREE.CylinderGeometry(radius * 0.08, radius * 0.96, tipH, seg(16, k, 8)), '#383b42', opt.edges);
+  tip.position.y = length - tipH * 0.5;
+  g.add(tip);
+
+  // Helical auger flighting segments along the bit
+  const flightStart = chuckH + 0.02;
+  const flightEnd = Math.max(flightStart + 0.04, length - tipH);
+  const flightSpan = flightEnd - flightStart;
+  const nFlights = Math.max(4, Math.min(20, Math.round(flightSpan / Math.max(0.055, radius * 0.7))));
+  const bladeT = Math.max(0.008, radius * 0.12);
+  const bladeW = radius * 0.62;
+  const bladeD = radius * 0.36;
+  const fluteGeo = new THREE.BoxGeometry(bladeW, bladeT, bladeD);
+  for (let i = 0; i < nFlights; i++) {
+    const frac = (i + 0.5) / nFlights;
+    const angle = frac * Math.PI * 6.0;
+    const y = flightStart + frac * flightSpan;
+    for (const side of [0, Math.PI]) {
+      const a = angle + side;
+      const flute = mesh(fluteGeo, comp.color || '#8c949e', false);
+      flute.position.set(Math.cos(a) * radius * 0.66, y, Math.sin(a) * radius * 0.66);
+      flute.rotation.set(0.32, -a, 0.24, 'YXZ');
+      g.add(flute);
+    }
+  }
+
+  return g;
+}
+
 function buildAdf1DesignObject(design, opt = {}) {
   const state = opt.state === 'stowed' ? 'stowed' : 'deployed';
   const paramRes = resolveAdf1Params(design);
@@ -618,16 +983,21 @@ function buildAdf1DesignObject(design, opt = {}) {
   const linkMeshes = opt.linkMeshes ?? design.link_meshes ?? design._linkMeshes ?? null;
   const poses = computeForwardKinematics(resolved, state);
 
+  const linksList = resolved.links ?? [];
+  const rootLinkId = (linksList.find((l) => l.root) ?? linksList[0])?.id ?? null;
+
   const out = {
     group: new THREE.Group(),
     links: {},
-    linkOrder: (resolved.links ?? []).map((l) => l.id),
+    linkOrder: linksList.map((l) => l.id),
+    rootLinkId,
     isAdf1: true,
     wheels: [],
     rotors: [],
     scoops: [],
     hoppers: [],
     lights: [],
+    dampers: [],
     box: new THREE.Box3(),
     parts: [],
     nodes: [],
@@ -635,7 +1005,12 @@ function buildAdf1DesignObject(design, opt = {}) {
   const o = { edges: opt.edges ?? (resolved.links?.length ?? 0) <= 32, detail: opt.detail ?? 0.85, seams: false };
 
   const compsByLink = new Map();
+  const modeBDampers = [];
   for (const c of resolved.components ?? []) {
+    if (c.type === 'damper' && typeof c.link2 === 'string' && c.link2) {
+      modeBDampers.push(c);
+      continue;
+    }
     if (!compsByLink.has(c.link)) compsByLink.set(c.link, []);
     compsByLink.get(c.link).push(c);
   }
@@ -674,6 +1049,10 @@ function buildAdf1DesignObject(design, opt = {}) {
       const cRot = comp.rot ?? [0, 0, 0];
       if (comp.type === 'wheel_drive') {
         linkGroup.add(buildWheelDriveDetail(comp, link, resolved, o));
+      } else if (comp.type === 'damper') {
+        linkGroup.add(buildDamperDetail(comp, resolved, o));
+      } else if (comp.type === 'drill') {
+        linkGroup.add(buildDrillDetail(comp, o));
       } else if (
         comp.type === 'battery' || comp.type === 'computer' || comp.type === 'starlink' ||
         comp.type === 'solar_panel' || comp.type === 'tank' || comp.type === 'light' ||
@@ -705,6 +1084,19 @@ function buildAdf1DesignObject(design, opt = {}) {
     out.links[link.id] = linkGroup;
     out.nodes.push(linkGroup);
   }
+
+  // Mode B point-to-point dampers live directly on out.group so they articulate smoothly
+  // between link1 and link2 under live poses and are never baked rigidly into link1.
+  for (const comp of modeBDampers) {
+    const entry = buildDynamicDamperAssembly(comp, out.links, o);
+    if (entry) {
+      out.group.add(entry.strut);
+      out.dampers.push(entry);
+    }
+  }
+  out.updateDampers = () => {
+    for (const entry of out.dampers) updateDynamicDamper(entry, out.links, false);
+  };
 
   out.group.name = resolved.name || 'adf1_design';
   out.group.updateMatrixWorld(true);
@@ -739,7 +1131,190 @@ export function buildDesignObject(design, opt = {}) {
   return out;
 }
 
-/** Free GPU memory for an object built here. Shared materials are kept. */
+// ---- adf/1 templates: one built design, many copies drawn from its buffers
+//
+// A fleet of one adf/1 design is built once. Each copy is a group a link (so
+// live poses can move them) holding the template's own geometry and
+// materials: no buffer is uploaded twice. Everything on a link moves with it,
+// so the template bakes each link to one mesh a material and one line set a
+// line material: a copy costs a few draw calls a link, not one a part. The
+// built tree is kept as it was (never drawn) for what needs the parts apart,
+// such as the ink hulls (gfx/light.js buildOutlineHulls). The template is
+// counted: the last release frees its geometry.
+const adf1Templates = new Map();
+const _one = new THREE.Vector3(1, 1, 1);
+
+/** The parts of each link as a few meshes in the link's own frame: [{ kind, geometry, material, matrix? }] a link id. */
+function bakeLinks(template, geometries) {
+  const out = new Map(), inv = new THREE.Matrix4(), m = new THREE.Matrix4();
+  template.group.updateMatrixWorld(true);
+  for (const id of template.linkOrder) {
+    const link = template.links[id];
+    if (!link) continue;
+    inv.copy(link.matrixWorld).invert();
+    const groups = new Map(), loose = [];
+    link.traverse((o) => {
+      if (o === link || !o.geometry || !o.material || Array.isArray(o.material) || !(o.isMesh || o.isLineSegments)) return;
+      for (let p = o; p && p !== link; p = p.parent) if (!p.visible) return;
+      m.multiplyMatrices(inv, o.matrixWorld);
+      const kind = o.isMesh ? 'mesh' : 'lines';
+      const keep = kind === 'lines' ? ['position'] : o.material.vertexColors ? ['position', 'normal', 'color'] : ['position', 'normal'];
+      if (keep.some((k) => k !== 'normal' && !o.geometry.attributes[k])) { loose.push({ kind, geometry: o.geometry, material: o.material, matrix: m.clone() }); return; }
+      const g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+      for (const name of Object.keys(g.attributes)) if (!keep.includes(name)) g.deleteAttribute(name);
+      for (const name of Object.keys(g.morphAttributes)) delete g.morphAttributes[name];
+      g.clearGroups();
+      if (kind === 'mesh' && !g.attributes.normal) g.computeVertexNormals();
+      g.applyMatrix4(m);
+      // (A mirroring transform turns the faces inside out once it is baked in: they are wound back.)
+      if (kind === 'mesh' && m.determinant() < 0) {
+        for (const a of Object.values(g.attributes)) {
+          const n = a.itemSize, arr = a.array;
+          for (let i = 0; i + 2 < a.count; i += 3) for (let k = 0; k < n; k++) { const t = arr[(i + 1) * n + k]; arr[(i + 1) * n + k] = arr[(i + 2) * n + k]; arr[(i + 2) * n + k] = t; }
+        }
+      }
+      const key = kind + ':' + o.material.uuid + ':' + o.renderOrder;
+      if (!groups.has(key)) groups.set(key, { kind, material: o.material, renderOrder: o.renderOrder, list: [] });
+      groups.get(key).list.push(g);
+    });
+    const entries = [];
+    for (const { kind, material, renderOrder, list } of groups.values()) {
+      const merged = list.length === 1 ? list[0] : mergeGeometries(list, false);
+      // (Parts that cannot be merged, their attributes differing, are drawn one by one, already in the link's frame.)
+      const parts = merged ? [merged] : list;
+      if (merged && merged !== list[0]) list.forEach((g) => g.dispose());
+      for (const g of parts) {
+        g.computeBoundingSphere();
+        geometries.add(g);
+        entries.push({ kind, geometry: g, material, renderOrder });
+      }
+    }
+    for (const e of loose) { geometries.add(e.geometry); entries.push(e); }
+    out.set(id, entries);
+  }
+  return out;
+}
+
+const linkMeshIds = new WeakMap();
+let nextLinkMeshId = 1;
+function linkMeshKey(lm) {
+  if (!lm || typeof lm !== 'object') return '-';
+  let id = linkMeshIds.get(lm);
+  if (!id) { id = nextLinkMeshId++; linkMeshIds.set(lm, id); }
+  return String(id);
+}
+
+/**
+ * The shared template of an adf/1 design. `key` names the design (its file, or
+ * its id): two different designs must not share one. opt as buildDesignObject.
+ * Returns { key, cacheKey, refCount, box, linkOrder, rootLinkId, rootRestMatrix,
+ * rootRestInvMatrix, template, geometries }. rootRestInvMatrix takes the root
+ * link's world pose (as the physics streams it) to where the whole design stands:
+ * M_group = M_root * rootRestInvMatrix. Call releaseAdf1Template when done.
+ */
+export function acquireAdf1Template(design, key, opt = {}) {
+  const state = opt.state === 'stowed' ? 'stowed' : 'deployed';
+  const cacheKey = `${key}|${state}|${opt.edges ?? '-'}|${opt.detail ?? '-'}|${linkMeshKey(opt.linkMeshes)}`;
+  let t = adf1Templates.get(cacheKey);
+  if (t) { t.refCount++; return t; }
+  const template = buildAdf1DesignObject(design, opt);
+  const geometries = new Set();
+  template.group.traverse((o) => {
+    o.raycast = noRaycast;
+    if (o.geometry) geometries.add(o.geometry);
+  });
+  const baked = bakeLinks(template, geometries);
+  for (const g of geometries) g.userData.adfShared = true;
+  const rootLinkId = template.rootLinkId ?? template.linkOrder[0] ?? null;
+  const root = rootLinkId ? template.links[rootLinkId] : null;
+  const rootRestMatrix = new THREE.Matrix4();
+  if (root?.userData?.restPos) rootRestMatrix.compose(root.userData.restPos, root.userData.restQuat, _one);
+  t = {
+    key, cacheKey, refCount: 1,
+    box: template.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5)) : template.box.clone(),
+    linkOrder: [...template.linkOrder],
+    rootLinkId,
+    rootRestMatrix, rootRestInvMatrix: rootRestMatrix.clone().invert(),
+    template, baked, geometries: [...geometries],
+  };
+  adf1Templates.set(cacheKey, t);
+  return t;
+}
+
+function bareCopy(src) {
+  const dst = new THREE.Group();
+  dst.name = src.name;
+  dst.position.copy(src.position); dst.quaternion.copy(src.quaternion); dst.scale.copy(src.scale);
+  dst.visible = src.visible; dst.layers.mask = src.layers.mask;
+  dst.raycast = noRaycast;
+  // (Shallow: the link spec is read, never changed; the rest pose is each copy's own.)
+  dst.userData = { ...src.userData };
+  if (src.userData.restPos) dst.userData.restPos = src.userData.restPos.clone();
+  if (src.userData.restQuat) dst.userData.restQuat = src.userData.restQuat.clone();
+  return dst;
+}
+
+/**
+ * A copy of a template to draw: the same shape as buildDesignObject returns for
+ * adf/1 ({ group, links, linkOrder, rootLinkId, nodes, box, ... }), each link
+ * holding the template's baked meshes (its geometry and materials, nothing new
+ * on the GPU). disposeDesignObject on it frees nothing shared.
+ */
+export function cloneAdf1Instance(t) {
+  const src = t.template, group = bareCopy(src.group), links = {}, byNode = new Map();
+  for (const id of src.linkOrder) {
+    const from = src.links[id];
+    if (!from) { links[id] = null; continue; }
+    const link = bareCopy(from);
+    for (const e of t.baked.get(id) ?? []) {
+      const o = e.kind === 'mesh' ? new THREE.Mesh(e.geometry, e.material) : new THREE.LineSegments(e.geometry, e.material);
+      if (e.matrix) e.matrix.decompose(o.position, o.quaternion, o.scale);
+      o.renderOrder = e.renderOrder ?? 0;
+      o.raycast = noRaycast;
+      if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
+      link.add(o);
+    }
+    group.add(link);
+    links[id] = link;
+    byNode.set(from, link);
+  }
+  const dampers = [];
+  for (const srcEntry of src.dampers ?? []) {
+    const entry = cloneDynamicDamperAssembly(srcEntry, links);
+    group.add(entry.strut);
+    dampers.push(entry);
+  }
+  const updateDampers = () => {
+    for (const entry of dampers) updateDynamicDamper(entry, links, false);
+  };
+  // (A lamp and such were parts of a link: on a copy they are its link.)
+  const linkOf = (o) => { for (let p = o; p; p = p.parent) if (byNode.has(p)) return byNode.get(p); return group; };
+  const pick = (list) => list.map((e) => ({ ...e, object: linkOf(e.object) }));
+  return {
+    group, links, linkOrder: [...src.linkOrder], rootLinkId: t.rootLinkId ?? src.rootLinkId ?? src.linkOrder[0] ?? null, isAdf1: true,
+    wheels: pick(src.wheels), rotors: pick(src.rotors), scoops: pick(src.scoops), hoppers: pick(src.hoppers), lights: pick(src.lights),
+    dampers, updateDampers,
+    box: t.box.clone(), parts: src.parts, nodes: src.linkOrder.map((id) => links[id]).filter(Boolean),
+  };
+}
+
+/** Lets go of a template (or its cacheKey). The last one out frees its geometry. */
+export function releaseAdf1Template(templateOrCacheKey) {
+  const t = typeof templateOrCacheKey === 'string' ? adf1Templates.get(templateOrCacheKey) : templateOrCacheKey;
+  if (!t || --t.refCount > 0) return;
+  if (adf1Templates.get(t.cacheKey) === t) adf1Templates.delete(t.cacheKey);
+  for (const g of t.geometries) g.dispose();
+  t.geometries.length = 0;
+}
+
+/** Free GPU memory for an object built here. Shared materials, and the geometry of a shared adf/1 template, are kept. */
 export function disposeDesignObject(group) {
-  group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
+  const seen = new Set();
+  group.traverse((o) => {
+    const g = o.geometry;
+    if (g && g.userData?.adfShared !== true && !seen.has(g)) {
+      seen.add(g);
+      g.dispose();
+    }
+  });
 }

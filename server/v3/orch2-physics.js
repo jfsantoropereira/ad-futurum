@@ -6,11 +6,16 @@
 //       GET  /api/v3/bubbles
 //       POST /api/v3/machines/:id/control-mode
 //       GET  /api/v3/machines/:id/replay
+//       GET  /api/v3/machines/:id/telemetry
+//       POST /api/v3/machines/:id/actuate
+//       POST /api/v3/machines/:id/damping
+//       POST /api/v3/machines/:id/control-program
 //   - WebSockets (TWO separate WebSocketServer instances — NEVER shared!):
 //       /ws/v3/control/:machineId  (50 Hz authenticated 88 B binary control + 380 B obs)
 //       /ws/v3/poses/:site         (20 Hz lightweight WebGL pose fan-out)
 //   - MCP tools:
-//       bubble_status, machine_control_mode, machine_ml_endpoint
+//       bubble_status, machine_control_mode, machine_ml_endpoint,
+//       machine_telemetry, machine_actuate, machine_set_damping, machine_control_program
 
 import { z } from 'zod';
 import { WebSocketServer } from 'ws';
@@ -18,16 +23,20 @@ import { ApiError, SITES, refusal } from '../input.js';
 import { sha256 } from '../auth.js';
 import { actuatedJoints } from '../../shared/v3/contract.js';
 import {
+  ACTUATE_LIMITS,
   CONTROL_MODES,
+  CONTROL_PROGRAM_FORMAT,
   CTRL_FRAME_BYTES,
   PHYSICS_DEFAULTS,
   SUPPORTED_ARCHS,
   WORKER_PROTOCOL_VERSION,
   decodeControlFrame,
+  sanitizeActuateCommand,
+  validateControlProgram,
 } from '../../shared/v3/worker-protocol.js';
 import { createPhysicsBridge, isProvingId } from '../physics-bridge.js';
 
-export const MCP_WRITES = ['machine_control_mode'];
+export const MCP_WRITES = ['machine_control_mode', 'machine_actuate', 'machine_set_damping', 'machine_control_program'];
 
 const OBS_FRAME_BYTES = 380;
 const POSE_BACKPRESSURE_BYTES = 65_536;
@@ -98,6 +107,88 @@ function lookupMachineAndVerifyOwner(stage, machineId, caller) {
   return snap;
 }
 
+/** A machine anyone may read: it exists and is a machine (spectators see everything). */
+function lookupMachine(stage, machineId) {
+  if (typeof machineId !== 'string' || !machineId) throw refusal(400, 'bad_input', { field: 'machine_id', reason: 'machine id required' });
+  if (!stage?.v3 || typeof stage.v3.getMachineSnapshot !== 'function') throw new ApiError(404, 'world_off');
+  let snap;
+  try {
+    snap = stage.v3.getMachineSnapshot(machineId);
+  } catch {
+    throw new ApiError(404, 'not_found');
+  }
+  if (snap.thing?.kind && snap.thing.kind !== 'machine') throw new ApiError(409, 'not_machine');
+  return snap;
+}
+
+/** Bridge and worker errors as API refusals: bad input 400, no worker 503, pinning or launch 409. */
+function controlError(err, field) {
+  if (err instanceof ApiError) return err;
+  const msg = String(err?.message ?? err);
+  if (err?.status === 400 || err instanceof RangeError) return refusal(400, 'bad_input', { field, reason: msg.slice(0, 600) });
+  if (err?.code === 'detached' || msg === 'detached') return new ApiError(409, 'in_flight');
+  if (msg.includes('no_online_') || msg.includes('not connected') || msg.includes('RPC timeout') || msg.includes('bubble_not_active')) {
+    return refusal(503, 'physics_unavailable', { reason: msg.slice(0, 200), retryAfter: 5 });
+  }
+  if (msg.includes('arch_mismatch')) return new ApiError(409, msg);
+  if (msg.includes('not in active bubble')) return refusal(503, 'physics_unavailable', { reason: 'bubble is being rebuilt', retryAfter: 2 });
+  return refusal(400, 'bad_input', { field, reason: msg.slice(0, 600) });
+}
+
+const ACTUATE_KEYS = ['throttle', 'steer', 'arm_pitch', 'scoop_pitch', 'scoop_curl', 'dig', 'drill', 'drill_speed', 'brake', 'joint_targets', 'dampers', 'duration_s'];
+
+/** Pick the actuate fields out of MCP args or an HTTP body (anything else is refused by the sanitizer). */
+function actuateCommandOf(body) {
+  const cmd = {};
+  for (const [k, v] of Object.entries(body ?? {})) {
+    if (k === 'machine_id' || k === 'id') continue;
+    if (v !== undefined) cmd[k] = v;
+  }
+  const checked = sanitizeActuateCommand(cmd);
+  if (!checked.ok) throw refusal(400, 'bad_input', { field: 'cmd', reason: checked.errors.join('; ').slice(0, 600), detail: { errors: checked.errors } });
+  return checked.cmd;
+}
+
+/** The code-control writes, shared by MCP and HTTP: owner and open world checked first. */
+function codeControl(stage, bridge) {
+  const owned = (machineId, caller) => {
+    if (!caller) throw new ApiError(401, 'auth_required');
+    requireOpenWorld(stage);
+    if (typeof machineId !== 'string' || !machineId) throw refusal(400, 'bad_input', { field: 'machine_id', reason: 'machine id required' });
+    return lookupMachineAndVerifyOwner(stage, machineId, caller);
+  };
+  return {
+    async telemetry(machineId) {
+      lookupMachine(stage, machineId);
+      return bridge.getMachineTelemetry(machineId);
+    },
+    async actuate(machineId, body, caller) {
+      const snap = owned(machineId, caller);
+      const cmd = actuateCommandOf(body);
+      try { return await bridge.actuateMachine(machineId, cmd, { site: snap.siteId, owner: caller.id }); } catch (err) { throw controlError(err, 'cmd'); }
+    },
+    async damping(machineId, dampers, caller) {
+      const snap = owned(machineId, caller);
+      if (!dampers || typeof dampers !== 'object' || Array.isArray(dampers) || !Object.keys(dampers).length) {
+        throw refusal(400, 'bad_input', { field: 'dampers', reason: 'object mapping damper id -> damping required' });
+      }
+      try { return await bridge.setMachineDamping(machineId, dampers, { site: snap.siteId, owner: caller.id }); } catch (err) { throw controlError(err, 'dampers'); }
+    },
+    async program(machineId, action, program, caller) {
+      const snap = owned(machineId, caller);
+      if (action === 'stop') {
+        try { return await bridge.stopMachineControlProgram(machineId); } catch (err) { throw controlError(err, 'action'); }
+      }
+      if (action !== 'set') throw refusal(400, 'bad_input', { field: 'action', reason: 'expected set or stop' });
+      const checked = validateControlProgram(program);
+      if (!checked.ok) {
+        throw refusal(400, 'bad_program', { field: 'program', reason: checked.errors.slice(0, 8).join('; ').slice(0, 900), detail: { errors: checked.errors } });
+      }
+      try { return await bridge.setMachineControlProgram(machineId, program, { site: snap.siteId, owner: caller.id }); } catch (err) { throw controlError(err, 'program'); }
+    },
+  };
+}
+
 function authenticateUpgradeRequest(store, req, urlObj) {
   if (!store || typeof store.credential !== 'function') return null;
   let token = null;
@@ -157,7 +248,9 @@ function describeMlEndpoint(bridge, stage, machineId, snap = null, store = null)
       arch: bubble.arch,
       status: bubble.status,
       worker_id: bubble.worker_id,
+      machines: [...(bubble.machines ?? [])],
     } : null,
+    blocked: bridge.blockedState?.(machineId) ?? null,
     ws_control_path: `/ws/v3/control/${encodeURIComponent(machineId)}`,
     ws_pose_path: `/ws/v3/poses/${encodeURIComponent(site)}`,
     protocol: {
@@ -228,6 +321,38 @@ export function mountRoutes(app, ctx) {
     }
   });
 
+  // Code control (Track E): live telemetry, timed actuation, damper tuning, adf-ctrl/1 programs.
+  const control = codeControl(stage, bridge);
+  const callerOf = (res) => (player ? player(res) : res.locals?.auth?.player);
+  const send = (res, value) => res.set('Cache-Control', 'no-store').json(value);
+  const readAsync = (fn) => [
+    ...(visitor ? [visitor] : []),
+    ...(limit ? [limit('worldRead')] : []),
+    async (req, res) => send(res, await fn(req, res)),
+  ];
+
+  // GET /api/v3/machines/:id/telemetry — live kinematics, contacts, energy, lidar, program state
+  app.get('/api/v3/machines/:id/telemetry', ...readAsync((req) => control.telemetry(req.params.id)));
+
+  // POST /api/v3/machines/:id/actuate — bounded direct actuation for duration_s of sim time
+  app.post('/api/v3/machines/:id/actuate', ...writeMiddlewares, async (req, res) => {
+    send(res, await control.actuate(req.params.id, req.body ?? {}, callerOf(res)));
+  });
+
+  // POST /api/v3/machines/:id/damping — { dampers: { id: N*s/m } }
+  app.post('/api/v3/machines/:id/damping', ...writeMiddlewares, async (req, res) => {
+    const body = req.body ?? {};
+    for (const k of Object.keys(body)) if (k !== 'dampers') throw refusal(400, 'bad_input', { field: k, reason: 'unknown field' });
+    send(res, await control.damping(req.params.id, body.dampers, callerOf(res)));
+  });
+
+  // POST /api/v3/machines/:id/control-program — { action: 'set' | 'stop', program? }
+  app.post('/api/v3/machines/:id/control-program', ...writeMiddlewares, async (req, res) => {
+    const body = req.body ?? {};
+    for (const k of Object.keys(body)) if (k !== 'action' && k !== 'program') throw refusal(400, 'bad_input', { field: k, reason: 'unknown field' });
+    send(res, await control.program(req.params.id, body.action, body.program, callerOf(res)));
+  });
+
   // GET /api/v3/machines/:id/replay — latest deterministic replay envelope metadata
   app.get('/api/v3/machines/:id/replay', ...readWrap('machines', (req) => {
     const machineId = req.params.id;
@@ -277,6 +402,76 @@ export function registerMcpTools(ctx) {
         const snap = lookupMachineAndVerifyOwner(stage, id, player);
         const updated = await bridge.setControlMode(id, mode, { site: snap.siteId, ...opts });
         return result(updated);
+      },
+      false,
+    );
+  }
+
+  if (stage.mode === 'open') {
+    // Code control (Track E): live telemetry and the three writes.
+    const control = codeControl(stage, bridge);
+    tool(
+      'machine_telemetry',
+      'Live telemetry of a machine from its physics bubble this tick: pos [x,y,z] m, vel, speed_mps, heading_deg, tilt_deg, yaw_rate_deg_s, wheel and chassis contacts, battery_mJ and battery_frac, power_w, payload_soil_kg, lidar ranges and sectors (m), joints {q, qd}, actuators (effort, power), dampers, scoop clearance, drill state, target distance and bearing, control_mode and the adf-ctrl/1 program state. With no running bubble: bubble_active false and what the world last recorded.',
+      {
+        machine_id: arg(z.string(), 'Machine ID from machines_list or site_things', { required: true }),
+      },
+      async ({ machine_id }) => {
+        rate?.('worldRead', req, player);
+        return result(await control.telemetry(machine_id));
+      },
+      true,
+    );
+    const unit = (what) => arg(z.number().min(-1).max(1), what, { check: z.number() });
+    const flag = (what) => arg(z.boolean(), what, { check: z.union([z.boolean(), z.number()]) });
+    tool(
+      'machine_actuate',
+      `Drive your machine directly for duration_s seconds of simulation time (${ACTUATE_LIMITS.min_duration_s}-${ACTUATE_LIMITS.max_duration_s}, default ${ACTUATE_LIMITS.default_duration_s}), then it holds still (brake_hold). Wakes its physics bubble. Inputs are -1..1 (steer > 0 turns right); joint_targets sets actuated joints by id in SI units; dampers tunes damper components. Stops a running adf-ctrl/1 program. Energy is drawn from the machine's battery.`,
+      {
+        machine_id: arg(z.string(), 'Machine ID from machines_list', { required: true }),
+        throttle: unit('Drive, -1 (reverse) to 1 (forward)'),
+        steer: unit('Steer, -1 (left) to 1 (right)'),
+        arm_pitch: unit('Boom pitch command'),
+        scoop_pitch: unit('Scoop pitch command'),
+        scoop_curl: unit('Alias of scoop_pitch'),
+        dig: flag('Lower boom and scoop into the ground and dig'),
+        drill: flag('Run the drill'),
+        drill_speed: unit('Drill speed, -1 to 1 (default 1 while drill is on)'),
+        brake: flag('Hold the wheels'),
+        joint_targets: arg(z.record(z.string(), z.number()), 'Per-joint targets by joint id, SI units (rad, rad/s, m)', { check: z.record(z.string(), z.unknown()) }),
+        dampers: arg(z.record(z.string(), z.number().min(0)), 'Damper id -> damping (N*s/m or N*m*s/rad)', { check: z.record(z.string(), z.unknown()) }),
+        duration_s: arg(z.number().min(ACTUATE_LIMITS.min_duration_s).max(ACTUATE_LIMITS.max_duration_s), 'Seconds of simulation time to apply this command', { check: z.number() }),
+      },
+      async ({ machine_id, ...rest }) => {
+        rate?.('worldWrite', req, player);
+        return result(await control.actuate(machine_id, rest, player));
+      },
+      false,
+    );
+    tool(
+      'machine_set_damping',
+      'Tune the damping of your machine\'s damper components at runtime (each value is clamped to that damper\'s min_damping..max_damping). Wakes its physics bubble.',
+      {
+        machine_id: arg(z.string(), 'Machine ID from machines_list', { required: true }),
+        dampers: arg(z.record(z.string(), z.number().min(0)), 'Damper id -> damping (N*s/m or N*m*s/rad)', { required: true, check: z.record(z.string(), z.unknown()) }),
+      },
+      async ({ machine_id, dampers }) => {
+        rate?.('worldWrite', req, player);
+        return result(await control.damping(machine_id, dampers, player));
+      },
+      false,
+    );
+    tool(
+      'machine_control_program',
+      `Upload (action "set") or stop (action "stop") an ${CONTROL_PROGRAM_FORMAT} program: a state machine your machine runs itself 50 times a second. program = {format:"${CONTROL_PROGRAM_FORMAT}", initial, vars?, max_runtime_s?, states:{name:{outputs?, set_vars?, transitions?:[{when, to}], terminal?}}}. Expressions use telemetry names (x, z, speed_mps, heading_deg, target_dist_m, target_bearing_deg, lidar_front_m, battery_frac, t_s, state_t_s, ...), your vars, + - * / % comparisons && || ! ?: and abs min max clamp sqrt sign wrap_deg. A terminal state or max_runtime_s ends it and the machine holds still.`,
+      {
+        machine_id: arg(z.string(), 'Machine ID from machines_list', { required: true }),
+        action: arg(z.enum(['set', 'stop']), 'set uploads and starts program; stop ends the running one', { required: true, check: z.string() }),
+        program: arg(z.looseObject({}), `The ${CONTROL_PROGRAM_FORMAT} program (for action set)`, { check: z.unknown() }),
+      },
+      async ({ machine_id, action, program }) => {
+        rate?.('worldWrite', req, player);
+        return result(await control.program(machine_id, action, program, player));
       },
       false,
     );

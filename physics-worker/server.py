@@ -68,6 +68,9 @@ class BubbleRecord:
     pace_realtime: bool = True
 
 
+MACHINE_CONTROL_TYPES = ("machine_telemetry_req", "machine_actuate", "machine_set_damping", "machine_control_program")
+
+
 def _verify_replay_in_process(envelope: dict[str, Any]) -> dict[str, Any]:
     """ProcessPoolExecutor target for offloading deterministic replay verification."""
     from replay import verify_replay_envelope
@@ -329,6 +332,7 @@ class PhysicsWorkerServer:
             t_start_ms=t_start_ms,
             seed=seed,
             arch=self.arch,
+            parked=msg.get("parked") if isinstance(msg.get("parked"), list) else None,
         )
         if msg.get("snapshot"):
             bubble.restore_snapshot(msg["snapshot"])
@@ -361,6 +365,7 @@ class PhysicsWorkerServer:
             "terrain_patch_hash": bubble.terrain_patch_hash,
             "initial_state_hash": bubble.ckpt_initial_state_hash,
             "machines": [m.spec.machine_id for m in bubble.machines],
+            "parked": list(bubble.parked_ids),
         }
 
     def _begin_hibernate(self, bubble_id: str) -> BubbleRecord | None:
@@ -409,6 +414,66 @@ class PhysicsWorkerServer:
         }
 
     # ------------------------------------------------------------------
+    # Code control (Track E): telemetry, timed actuation, dampers, adf-ctrl/1 programs
+    # ------------------------------------------------------------------
+
+    def machine_control_rpc(self, mtype: str, msg: dict[str, Any]) -> dict[str, Any]:
+        """One of the Wave 2 machine messages, applied under the bubble's lock between ticks."""
+        mid = str(msg["machine_id"])
+        bid = msg.get("bubble_id") or self._machine_to_bubble.get(mid)
+        rec = self._bubbles.get(str(bid))
+        if not rec or mid not in rec.bubble.machines_by_id:
+            raise KeyError(f"machine {mid} not in active bubble")
+        base = {"machine_id": mid, "bubble_id": rec.bubble_id, "ok": True}
+        with rec.lock:
+            b = rec.bubble
+            if mtype == "machine_telemetry_req":
+                return {"type": "machine_telemetry_res", **base, "telemetry": b.get_machine_telemetry(mid)}
+            if mtype == "machine_actuate":
+                res = b.set_actuate_command(mid, msg.get("cmd") or {})
+                return {"type": "machine_actuate_ack", **base, "actuate": res, "control_mode": b.machines_by_id[mid].control_mode}
+            if mtype == "machine_set_damping":
+                applied = b.set_damping(mid, msg.get("dampers") or {})
+                return {"type": "machine_set_damping_ack", **base, "applied": applied,
+                        "dampers": dict(b.machines_by_id[mid].dampers)}
+            action = msg.get("action")
+            if action == "set":
+                state = b.set_control_program(mid, msg.get("program"))
+            elif action == "stop":
+                state = b.stop_control_program(mid)
+            else:
+                raise ValueError('action: expected "set" or "stop"')
+            m = b.machines_by_id[mid]
+            return {"type": "machine_control_program_ack", **base, "action": action, "program": state,
+                    "control_mode": m.control_mode}
+
+    def control_mode_rpc(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Handle `machine_control_mode`, optionally preserving active code control."""
+        mid = str(msg["machine_id"])
+        bid = msg.get("bubble_id") or self._machine_to_bubble.get(mid)
+        rec = self._bubbles.get(str(bid))
+        if not rec:
+            raise KeyError(f"machine {mid} not in active bubble")
+        with rec.lock:
+            req_mode = str(msg["mode"])
+            m_state = rec.bubble.machines_by_id.get(mid)
+            if msg.get("preserve_code_control") and m_state is not None:
+                prog_active = m_state.control_mode == "program" and m_state.program is not None and m_state.program.active
+                act_active = m_state.control_mode == "manual_drive" and bool(m_state.actuate and m_state.actuate.get("active"))
+                if prog_active or act_active:
+                    req_mode = m_state.control_mode
+                elif req_mode == "program":
+                    req_mode = "stock_firmware"
+                elif msg.get("speculative_mode") and req_mode == "manual_drive" and m_state.control_mode != "manual_drive":
+                    req_mode = "stock_firmware"
+            rec.bubble.set_control_mode(mid, req_mode)
+            if "waypoint" in msg:
+                rec.bubble.set_waypoint(mid, msg["waypoint"], dig=msg.get("dig"))
+            if "manual" in msg and isinstance(msg["manual"], dict):
+                rec.bubble.set_manual_command(mid, msg["manual"])
+        return {"type": "machine_control_mode_ack", "machine_id": mid, "mode": req_mode, "ok": True}
+
+    # ------------------------------------------------------------------
     # WebSocket route handlers
     # ------------------------------------------------------------------
 
@@ -449,18 +514,9 @@ class PhysicsWorkerServer:
                     elif mtype == "bubble_hibernate":
                         reply = await self.hibernate_bubble_async(str(msg["bubble_id"]))
                     elif mtype == "machine_control_mode":
-                        mid = str(msg["machine_id"])
-                        bid = msg.get("bubble_id") or self._machine_to_bubble.get(mid)
-                        rec = self._bubbles.get(str(bid))
-                        if not rec:
-                            raise KeyError(f"machine {mid} not in active bubble")
-                        with rec.lock:
-                            rec.bubble.set_control_mode(mid, str(msg["mode"]))
-                            if "waypoint" in msg:
-                                rec.bubble.set_waypoint(mid, msg["waypoint"], dig=msg.get("dig"))
-                            if "manual" in msg and isinstance(msg["manual"], dict):
-                                rec.bubble.set_manual_command(mid, msg["manual"])
-                        reply = {"type": "machine_control_mode_ack", "machine_id": mid, "mode": msg["mode"], "ok": True}
+                        reply = self.control_mode_rpc(msg)
+                    elif mtype in MACHINE_CONTROL_TYPES:
+                        reply = self.machine_control_rpc(mtype, msg)
                     elif mtype == "bubble_step_once":
                         # Deterministic testing helper: force immediate checkpoint emission
                         bid = str(msg["bubble_id"])

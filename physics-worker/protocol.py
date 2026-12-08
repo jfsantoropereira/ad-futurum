@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 WORKER_PROTOCOL_VERSION = 1
+REPLAY_ENVELOPE_VERSION = 2
 SUPPORTED_ARCHS = ("x86_64", "arm64")
 MAX_ACTUATORS_PER_PACKET = 16
 CTRL_FRAME_BYTES = 24 + MAX_ACTUATORS_PER_PACKET * 4  # 88 B
@@ -20,6 +21,33 @@ OBS_FRAME_BYTES = 380  # 28 B header + 224 B kinematics/state + 128 B (32x float
 
 MARS_GRAVITY_MS2 = 3.721
 DEFAULT_MOTOR_EFFICIENCY = 0.9
+
+# Wave 2 frozen constants (mirror shared/v3/contract.js & shared/v3/worker-protocol.js)
+DEFAULT_SUSPENSION_DAMPING_RATIO = 0.65
+
+DAMPER_LIMITS = {
+    "max_damping": 5000.0,
+    "max_stiffness": 50000.0,
+    "max_rest_length_m": 12.0,
+    "max_per_design": 32,
+}
+
+DRILL_LIMITS = {
+    "min_radius_m": 0.04,
+    "max_radius_m": 0.50,
+    "default_radius_m": 0.125,
+    "min_length_m": 0.25,
+    "max_length_m": 4.0,
+    "default_length_m": 0.80,
+}
+
+DIG_BREACH_DEFAULTS = {
+    "min_breach_m": 0.03,
+    "max_bite_depth_m": 0.22,
+    "min_sweep_speed_mps": 0.04,
+    "min_drill_rpm": 15.0,
+    "soil_resistance_n_per_m": 1400.0,
+}
 
 PHYSICS_DEFAULTS = {
     "engine": "mujoco",
@@ -40,7 +68,45 @@ PHYSICS_DEFAULTS = {
     "arch_pinned": True,
 }
 
-CONTROL_MODES = ("stock_firmware", "external_ws", "manual_drive", "brake_hold")
+CONTROL_MODES = ("stock_firmware", "external_ws", "manual_drive", "brake_hold", "program")
+CONTROL_LOG_OPS = (
+    "mode", "waypoint", "manual", "ctrl", "machine_update", "voxel_edit",
+    "set_damping", "actuate", "program_set", "program_stop",
+)
+MACHINE_SNAPSHOT_KEYS = ("dampers", "excavation", "actuate", "program")
+
+ACTUATE_LIMITS = {
+    "min_duration_s": 0.05,
+    "max_duration_s": 15.0,
+    "default_duration_s": 2.0,
+    "max_joint_targets": 16,
+    "max_dampers_per_call": 32,
+}
+
+CONTROL_PROGRAM_FORMAT = "adf-ctrl/1"
+CONTROL_PROGRAM_LIMITS = {
+    "max_bytes": 16_384,
+    "max_states": 32,
+    "max_transitions_per_state": 16,
+    "max_transitions_total": 64,
+    "max_vars": 32,
+    "max_expr_len": 160,
+    "max_ast_nodes": 64,
+    "max_parse_depth": 16,
+    "max_runtime_s": 600.0,
+}
+CONTROL_PROGRAM_VARS = (
+    "t_s", "state_t_s", "tick",
+    "x", "y", "z", "vx", "vy", "vz", "speed_mps",
+    "heading_deg", "tilt_deg", "yaw_rate_deg_s",
+    "wheel_contacts", "chassis_contact", "contact_flags",
+    "battery_frac", "power_w", "payload_soil_kg",
+    "lidar_min_m", "lidar_front_m", "lidar_left_m", "lidar_right_m", "lidar_rear_m",
+    "scoop_clearance_m", "scoop_breached", "drill_depth_m", "drill_active",
+    "target_x", "target_z", "target_dist_m", "target_bearing_deg",
+)
+CONTROL_PROGRAM_FUNCS = ("abs", "min", "max", "clamp", "sqrt", "sign", "wrap_deg")
+
 MACHINE_STATUSES = ("ok", "tipped", "stuck", "deadman", "browned_out")
 STATUS_TO_CODE = {name: idx for idx, name in enumerate(MACHINE_STATUSES)}
 CODE_TO_STATUS = {idx: name for idx, name in enumerate(MACHINE_STATUSES)}
@@ -65,7 +131,7 @@ assert _CTRL_STRUCT.size == CTRL_FRAME_BYTES
 #   16       uint8       version
 #   17       uint8       status_code
 #   18       uint8       joint_count
-#   19       uint8       contact_flags (bit0=ground, bit1=scoop, bit2=body)
+#   19       uint8       contact_flags (bit0=ground, bit1=scoop, bit2=body, bit3=another vehicle)
 #   20..27   float64     battery_mJ
 #   28..39   float32[3]  root_pos (ADF Y-up)
 #   40..55   float32[4]  root_quat (ADF Y-up, [w, x, y, z])

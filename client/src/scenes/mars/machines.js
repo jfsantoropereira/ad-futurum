@@ -71,13 +71,19 @@
 // mesh that is rewritten only where a machine has moved. A machine out of the
 // frame is not worked out at all. Lamps and the sinter glow are one more
 // instanced mesh, hopper loads one, a carrier's pallet one, dust one.
+// An adf/1 vehicle is built once a design (acquireAdf1Template): a dozen of
+// the nearest (six on a phone) are drawn link by link on copies sharing its
+// buffers, taken from and given back to a pool; out to a few hundred metres
+// each design is one instanced mesh of rigid copies, with no shadow or ink;
+// beyond that it is a stand-in in the same mesh as everything else's.
 import * as THREE from 'three';
 import { stateAt } from '@shared/sim/index.js';
 import { unpackPlan } from '@shared/sim/state.js';
 import { biteBounds, GRADED, PAVED } from '@shared/ground.js';
 import { expandParts, computeDesign } from '@shared/design.js';
 import { isAdf1 } from '@shared/v3/contract.js';
-import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
+import { disposeDesignObject, acquireAdf1Template, cloneAdf1Instance, releaseAdf1Template } from '../../design/buildMesh.js';
+import { buildOutlineHulls } from '../../gfx/light.js';
 import { makeKit, soup, soupGeometry } from './baseKits.js';
 import { palletKit } from './baseShip.js';
 import { palletRun } from './carrierRun.js';
@@ -105,6 +111,11 @@ const GROUND_KEEP = 32;               // regions held at once
 const VOXEL_RADIUS_M = Math.min(512, Math.max(GROUND_M, 256)); // voxel chunk fetch radius
 const TILE_M = 8;                     // the engine's tiles (shared/ground.js: 32 cells of 0.25 m)
 const DETAIL = { reach: 230, most: 10 };
+// adf/1 vehicles (effective metres, times the quality): every link drawn and posed inside `near` (a dozen at most,
+// six on a phone); one rigid copy in an instanced mesh a design out to `mid`; the shared stand-ins beyond.
+// The second number of each is where one already that close lets go of it.
+const ADF1_LOD = { nearIn: 55, nearOut: 64, midIn: 250, midOut: 270 };
+const ADF1_STAND_MOVE = 0.35;         // m: a far adf/1 stand-in is written again once it has moved this far
 const QUALITY = { full: 1, phone: 0.75 };
 const RETRY_MS = 30000;
 const POLL_MS = 5000;
@@ -194,8 +205,11 @@ export function createV3PosePlayer({
   liveTimeoutMs = 2500,
   eagerConnect = false,
 } = {}) {
-  const targets = new Map(); // machineId -> { obj, linkOrder }
+  const targets = new Map(); // machineId -> { obj, linkOrder, ref: Float32Array | null (the pose last counted as a move) }
   const buffers = new Map(); // machineId -> { prev, next, recvMs, intervalMs, linkIds, status, seq, appliedSeq, settled, moving, rootPos }
+  // What apply() hands back: the same object every frame.
+  const movedIds = new Set();
+  const applied = { liveCount: 0, movedCount: 0, movedIds };
   const pA = new THREE.Vector3();
   const pB = new THREE.Vector3();
   const qA = new THREE.Quaternion();
@@ -240,6 +254,16 @@ export function createV3PosePlayer({
       if (linkObj.userData?.restPos) linkObj.position.copy(linkObj.userData.restPos);
       if (linkObj.userData?.restQuat) linkObj.quaternion.copy(linkObj.userData.restQuat);
     }
+    obj.updateDampers?.();
+  }
+
+  function rootIndexOf(buf, order, rootLinkId) {
+    const id = rootLinkId ?? buf?.rootLinkId ?? null;
+    if (id && Array.isArray(order)) {
+      const idx = order.indexOf(id);
+      if (idx >= 0) return idx;
+    }
+    return 0;
   }
 
   function ingestFrame(frame, recvMs = performance.now()) {
@@ -250,19 +274,25 @@ export function createV3PosePlayer({
     for (const m of frame.machines) {
       if (!m || typeof m.id !== 'string' || !Array.isArray(m.links)) continue;
       const existing = buffers.get(m.id);
+      const target = targets.get(m.id);
       const continuous = Boolean(existing && (recvMs - existing.recvMs) <= liveTimeoutMs);
       const dt = continuous ? Math.max(16, Math.min(250, recvMs - existing.recvMs)) : interpWindowMs;
       const prev = continuous ? existing.next : m.links;
       const moving = !continuous || posesDiffer(prev, m.links);
-      const root0 = Array.isArray(m.links[0]) && m.links[0].length >= 3
-        ? [m.links[0][0], m.links[0][1], m.links[0][2]]
+      const linkIds = Array.isArray(m.link_ids) ? m.link_ids : existing?.linkIds ?? null;
+      const rootLinkId = target?.rootLinkId ?? existing?.rootLinkId ?? null;
+      const rIdx = rootIndexOf({ rootLinkId }, linkIds ?? target?.linkOrder, rootLinkId);
+      const rLink = m.links[rIdx] ?? m.links[0];
+      const root0 = Array.isArray(rLink) && rLink.length >= 3
+        ? [rLink[0], rLink[1], rLink[2]]
         : (existing?.rootPos ?? null);
       buffers.set(m.id, {
         prev,
         next: m.links,
         recvMs,
         intervalMs: dt,
-        linkIds: Array.isArray(m.link_ids) ? m.link_ids : existing?.linkIds ?? null,
+        linkIds,
+        rootLinkId,
         status: typeof m.status === 'string' ? m.status : existing?.status ?? null,
         seq: (existing?.seq ?? 0) + 1,
         appliedSeq: 0,
@@ -273,13 +303,17 @@ export function createV3PosePlayer({
     }
   }
 
+  // A shadow is worth drawing again once a link has gone this far from where it last counted as moved.
+  const SHADOW_MOVE_M = 0.015, SHADOW_TURN = 1.25e-5;      // (1 - |q.q'|: about 0.01 rad)
+  const one = { live: false, moved: false, shadowMoved: false };
   function applyOne(machineId, target, nowMs) {
     const buf = buffers.get(machineId);
     const linksMap = target.obj?.links;
-    if (!buf || !linksMap) return { live: false, moved: false };
+    one.live = one.moved = one.shadowMoved = false;
+    if (!buf || !linksMap) return one;
     const age = nowMs - buf.recvMs;
     const live = age <= liveTimeoutMs;
-    if (!live && buf.settled) return { live: false, moved: false };
+    if (!live && buf.settled) return one;
 
     // MuJoCo streams site world-space ADF Y-up transforms for every link, so the
     // parent group must stay at identity to avoid double-transforming link poses.
@@ -293,6 +327,12 @@ export function createV3PosePlayer({
     const alpha = Math.max(0, Math.min(1, age / Math.max(1, buf.intervalMs)));
     const order = buf.linkIds ?? target.linkOrder ?? Object.keys(linksMap);
     const n = Math.min(order.length, buf.next.length);
+    if (target.rootLinkId && !buf.rootLinkId) buf.rootLinkId = target.rootLinkId;
+    const rootIdx = rootIndexOf(buf, order, target.rootLinkId);
+    // (A first pose, or one with another number of links, is a move: the reference is laid down afresh.)
+    let shadowMoved = false;
+    if (!target.ref || target.ref.length !== n * 7) { target.ref = new Float32Array(n * 7).fill(NaN); shadowMoved = true; }
+    const ref = target.ref;
     for (let i = 0; i < n; i++) {
       const linkObj = linksMap[order[i]];
       const b = buf.next[i];
@@ -306,27 +346,76 @@ export function createV3PosePlayer({
       qA.set(a[4], a[5], a[6], a[3]).normalize();
       qB.set(b[4], b[5], b[6], b[3]).normalize();
       linkObj.quaternion.copy(qA).slerp(qB, alpha);
-      if (i === 0) {
-        buf.rootPos = [linkObj.position.x, linkObj.position.y, linkObj.position.z];
+      if (i === rootIdx) setRoot(buf, linkObj.position);
+      if (!shadowMoved) {
+        const p = linkObj.position, q = linkObj.quaternion, k = i * 7;
+        if (!(Math.abs(p.x - ref[k]) <= SHADOW_MOVE_M && Math.abs(p.y - ref[k + 1]) <= SHADOW_MOVE_M && Math.abs(p.z - ref[k + 2]) <= SHADOW_MOVE_M
+          && 1 - Math.abs(q.x * ref[k + 3] + q.y * ref[k + 4] + q.z * ref[k + 5] + q.w * ref[k + 6]) <= SHADOW_TURN)) shadowMoved = true;
+      }
+    }
+    if (shadowMoved) {
+      for (let i = 0; i < n; i++) {
+        const linkObj = linksMap[order[i]], k = i * 7;
+        if (!linkObj) continue;
+        const p = linkObj.position, q = linkObj.quaternion;
+        ref[k] = p.x; ref[k + 1] = p.y; ref[k + 2] = p.z; ref[k + 3] = q.x; ref[k + 4] = q.y; ref[k + 5] = q.z; ref[k + 6] = q.w;
       }
     }
 
+    target.obj?.updateDampers?.();
     if (!live && alpha >= 1) buf.settled = true;
-    const moved = live && (buf.moving || buf.appliedSeq !== buf.seq);
+    one.live = live;
+    one.moved = live && (buf.moving || buf.appliedSeq !== buf.seq);
+    one.shadowMoved = shadowMoved;
     buf.appliedSeq = buf.seq;
-    return { live, moved };
+    return one;
   }
 
+  function setRoot(buf, p) {
+    if (buf.rootPos) { buf.rootPos[0] = p.x; buf.rootPos[1] = p.y; buf.rootPos[2] = p.z; }
+    else buf.rootPos = [p.x, p.y, p.z];
+  }
+
+  /**
+   * Poses every attached machine. Returns { liveCount, movedCount, movedIds }:
+   * movedIds holds the attached machines whose links moved enough to show in a
+   * shadow (1.5 cm, or about 0.01 rad, since they last did). The object and the
+   * set are the same each call: read them before the next.
+   */
   function apply(nowMs = performance.now()) {
-    let liveCount = 0;
-    let movedCount = 0;
-    if (disposed || targets.size === 0) return { liveCount, movedCount };
+    applied.liveCount = applied.movedCount = 0;
+    movedIds.clear();
+    if (disposed || targets.size === 0) return applied;
     for (const [machineId, target] of targets) {
       const res = applyOne(machineId, target, nowMs);
-      if (res.live) liveCount++;
-      if (res.moved) movedCount++;
+      if (res.live) applied.liveCount++;
+      if (res.moved) applied.movedCount++;
+      if (res.shadowMoved) movedIds.add(machineId);
     }
-    return { liveCount, movedCount };
+    return applied;
+  }
+
+  /**
+   * The root link of a machine as drawn at nowMs, attached or not: into outPos
+   * and outQuat. False when there is no pose for it. Allocates nothing.
+   */
+  function getRootTransform(machineId, nowMs, outPos, outQuat, rootLinkId = null) {
+    const buf = buffers.get(machineId);
+    if (!buf?.next?.length) return false;
+    const target = targets.get(machineId);
+    if (rootLinkId && !buf.rootLinkId) buf.rootLinkId = rootLinkId;
+    const order = buf.linkIds ?? target?.linkOrder;
+    const idx = rootIndexOf(buf, order, rootLinkId ?? target?.rootLinkId);
+    const b = buf.next[idx] ?? buf.next[0];
+    if (!Array.isArray(b) || b.length < 7) return false;
+    const a = (Array.isArray(buf.prev?.[idx]) && buf.prev[idx].length >= 7) ? buf.prev[idx] : b;
+    const alpha = Math.max(0, Math.min(1, (nowMs - buf.recvMs) / Math.max(1, buf.intervalMs)));
+    outPos.set(a[0], a[1], a[2]).lerp(pB.set(b[0], b[1], b[2]), alpha);
+    qA.set(a[4], a[5], a[6], a[3]).normalize();
+    qB.set(b[4], b[5], b[6], b[3]).normalize();
+    outQuat.copy(qA).slerp(qB, alpha);
+    setRoot(buf, outPos);
+    return true;
   }
 
   function isLive(machineId, nowMs = performance.now()) {
@@ -344,9 +433,19 @@ export function createV3PosePlayer({
     if (target?.obj) restoreRestPose(target.obj);
   }
 
-  function getRootPos(machineId) {
+  function getRootPos(machineId, rootLinkId = null) {
     const buf = buffers.get(machineId);
-    return buf?.rootPos ? [...buf.rootPos] : null;
+    if (!buf) return null;
+    const target = targets.get(machineId);
+    const want = rootLinkId ?? target?.rootLinkId ?? buf.rootLinkId ?? null;
+    if (want && want !== buf.rootLinkId) {
+      buf.rootLinkId = want;
+      const order = buf.linkIds ?? target?.linkOrder;
+      const idx = rootIndexOf(buf, order, want);
+      const rLink = buf.next?.[idx];
+      if (Array.isArray(rLink) && rLink.length >= 3) buf.rootPos = [rLink[0], rLink[1], rLink[2]];
+    }
+    return buf.rootPos ? [...buf.rootPos] : null;
   }
 
   function getMachineInfo(machineId, nowMs = performance.now()) {
@@ -425,18 +524,30 @@ export function createV3PosePlayer({
   }
 
   return {
-    attach(machineId, obj, linkOrder = null) {
+    attach(machineId, obj, linkOrder = null, rootLinkId = null) {
       const order = Array.isArray(linkOrder)
         ? [...linkOrder]
         : (Array.isArray(obj?.linkOrder) ? [...obj.linkOrder] : null);
-      const entry = { obj, linkOrder: order };
+      const resolvedRoot = rootLinkId ?? obj?.rootLinkId ?? order?.[0] ?? null;
+      let radius = 4;
+      if (obj?.box && !obj.box.isEmpty()) {
+        const dx = obj.box.max.x - obj.box.min.x;
+        const dy = obj.box.max.y - obj.box.min.y;
+        const dz = obj.box.max.z - obj.box.min.z;
+        const span = Math.hypot(dx, dy, dz) * 0.5 + 1;
+        if (Number.isFinite(span) && span > radius) radius = span;
+      }
+      const entry = { obj, linkOrder: order, rootLinkId: resolvedRoot, radius, ref: null };
       targets.set(machineId, entry);
-      if (buffers.has(machineId)) applyOne(machineId, entry, performance.now());
+      const buf = buffers.get(machineId);
+      // (A copy taken from a pool has never been posed: a pose that has settled is put on it once more.)
+      if (buf) { buf.settled = false; applyOne(machineId, entry, performance.now()); }
       if (active && !ws) connect();
     },
-    detach(machineId) {
+    /** keepBuffer: stop posing its links but keep its pose, so where it is can still be read (getRootTransform). */
+    detach(machineId, { keepBuffer = false } = {}) {
       targets.delete(machineId);
-      buffers.delete(machineId);
+      if (!keepBuffer) buffers.delete(machineId);
     },
     ingestFrame,
     apply,
@@ -444,6 +555,13 @@ export function createV3PosePlayer({
     hasPose,
     clearPose,
     getRootPos,
+    getRootTransform,
+    getRadius(machineId) {
+      return targets.get(machineId)?.radius ?? 4;
+    },
+    getRootLinkId(machineId) {
+      return targets.get(machineId)?.rootLinkId ?? buffers.get(machineId)?.rootLinkId ?? null;
+    },
     getMachineInfo,
     listAttached() {
       return [...targets.keys()];
@@ -496,8 +614,10 @@ export function createMachines({
 }) {
   const Q = QUALITY[terrain.quality] ?? 1;
   const list = base.machines.map((m, index) => ({
-    ...m, index, id: `season0-${site}-machine-${m.key}`, set: null, row: null, known: false,
-    isAdf1: isAdf1(m.design), adf1Obj: null, adf1Lit: null,
+    ...m, index, id: `season0-${site}-machine-${m.key}`, set: null, row: null, known: false, removed: false,
+    isAdf1: isAdf1(m.design), adf1: null, tier: null, wantTier: null, rig: null, posed: false, lodDist: Infinity,
+    rootPos: new THREE.Vector3(), rootQuat: new THREE.Quaternion(), standAt: new Float64Array(8).fill(NaN),
+    lastCast: [NaN, NaN, NaN, 0],
     x: m.pos[0], z: m.pos[1], y: m.y, yaw: m.heading, turn: new THREE.Quaternion().setFromRotationMatrix(m.matrix), matrix: m.matrix.clone(),
     activity: 'idle', load: 0, spin: 0, near: false, drawn: false, seen: false, dirty: true, seatAt: [NaN, NaN], moving: false, tool: 0, carrying: false,
     cargo: base.layout.machines?.find((x) => x.key === m.key)?.cargo ?? null, far0: 0, farN: 0, at: new THREE.Vector3(m.pos[0], m.y, m.pos[1]),
@@ -529,47 +649,145 @@ export function createMachines({
   const DUST = 96, dustPos = new Float32Array(DUST * 3), dustCol = new Float32Array(DUST * 4), dustAge = new Float32Array(DUST).fill(9), dustVel = new Float32Array(DUST * 3);
   let dustNext = 0;
 
-  function dressAdf1(m) {
-    if (!m.adf1Obj) return;
-    if ((m.adf1Lit?.rig ?? null) === (rig ?? null)) return;
-    if (m.adf1Lit) {
-      m.adf1Lit.ink?.dispose();
-      m.adf1Lit.undo(true);
-      m.adf1Lit = null;
-    }
+  // ---- adf/1 vehicles: one template a design, a few posed copies near the camera, the rest rigid
+  // design key -> { key, template, midLit, far, box, radius, capacity, members, rigs (every copy made), pool (copies not in use), midMesh, midN, hulls }
+  const adf1Designs = new Map();
+  const ADF1_NEAR_MAX = terrain.quality === 'phone' ? 6 : 12;
+  const adf1Key = (m) => m.file || m.design?.name || 'adf1';
+  const adf1Cands = [];
+
+  /** Puts a copy in the rig's materials and hangs the design's ink hulls on it (made once a design, shared by every copy). */
+  function dressNear(r) {
+    if ((r.lit?.rig ?? null) === (rig ?? null)) return;
+    if (r.lit) { r.lit.ink?.dispose(); r.lit.undo(true); r.lit = null; }
     if (!rig) return;
-    const undo = rig.adopt(m.adf1Obj.group, { cast: true });
-    const movers = Object.values(m.adf1Obj.links || {}).filter(Boolean);
-    const ink = rig.outlineObject(m.adf1Obj.group, { movers });
-    m.adf1Lit = { rig, undo, ink };
+    const undo = rig.adopt(r.obj.group, { cast: true });
+    const movers = Object.values(r.obj.links).filter(Boolean);
+    let ink;
+    if (rig.attachOutlineHulls) {
+      const t = r.d.template.template;
+      r.d.hulls ??= buildOutlineHulls(t.group, { movers: Object.values(t.links).filter(Boolean) });
+      ink = rig.attachOutlineHulls(r.obj.group, r.d.hulls, { movers });
+    } else ink = rig.outlineObject(r.obj.group, { movers });
+    r.lit = { rig, undo, ink };
+  }
+  function destroyNearRig(r) {
+    if (r.lit) { r.lit.ink?.dispose(); r.lit.undo(true); r.lit = null; }
+    r.obj.group.removeFromParent();
+    disposeDesignObject(r.obj.group);
+    const idx = r.d.rigs.indexOf(r);
+    if (idx >= 0) r.d.rigs.splice(idx, 1);
+    if (r.d.rigs.length === 0 && r.d.hulls) { r.d.hulls.dispose(); r.d.hulls = null; }
+  }
+  /** Bounds total idle pooled rigs across all designs so traversing many distinct designs does not grow retained rigs unboundedly. */
+  function trimAdf1Pools() {
+    let idle = 0;
+    for (const d of adf1Designs.values()) idle += d.pool.length;
+    if (idle <= ADF1_NEAR_MAX) return;
+    for (const d of adf1Designs.values()) {
+      while (idle > ADF1_NEAR_MAX && d.pool.length > 0) {
+        const r = d.pool.shift();
+        destroyNearRig(r);
+        idle--;
+      }
+      if (idle <= ADF1_NEAR_MAX) break;
+    }
+  }
+  /** A posed copy for a machine coming close: from its design's pool, or a new one (no new buffers: cloneAdf1Instance). */
+  function acquireNear(m) {
+    const d = m.adf1;
+    let r = d.pool.pop();
+    if (!r) {
+      const obj = cloneAdf1Instance(d.template);
+      obj.group.name = `adf1-${d.key}`;
+      group.add(obj.group);
+      r = { obj, d, lit: null, owner: null };
+      d.rigs.push(r);
+      dressNear(r);
+    }
+    const obj = r.obj;
+    // (A copy last posed for another machine: back to its rest pose before it is put anywhere.)
+    for (const id of obj.linkOrder) {
+      const l = obj.links[id];
+      if (!l?.userData.restPos) continue;
+      l.position.copy(l.userData.restPos); l.quaternion.copy(l.userData.restQuat);
+    }
+    obj.group.position.set(0, 0, 0); obj.group.quaternion.identity();
+    obj.updateDampers?.();
+    obj.group.visible = true;
+    r.owner = m; m.rig = r;
+    v3Poses.attach(m.id, obj, obj.linkOrder, obj.rootLinkId);
+  }
+  /** Back to the pool. Its pose is kept, so the rigid copy that takes over stands where it stood. */
+  function releaseNear(m, { keepBuffer = true } = {}) {
+    const r = m.rig;
+    if (!r) return;
+    v3Poses.detach(m.id, { keepBuffer });
+    r.obj.group.visible = false; r.owner = null; m.rig = null;
+    r.d.pool.push(r);
+  }
+  function midOf(d) {
+    if (d.midMesh || !d.midLit) return d.midMesh;
+    const g = soupGeometry(d.midLit);
+    geometries.push(g);
+    const im = new THREE.InstancedMesh(g, undefined, Math.max(1, d.members.length));
+    im.count = 0; im.visible = false;
+    // (No shadow and no ink: one draw call a design, and nothing in the shadow passes.)
+    d.midMesh = adopt(im, 'object', false);
+    return im;
+  }
+  /** Out of the picture (not shown, or out of the frame): no posed copy, no stand-in. */
+  function adf1Off(m, { keepBuffer = true } = {}) {
+    if (m.rig) releaseNear(m, { keepBuffer });
+    if (m.tier !== null && m.set) clearCast(m, MOTION);
+    m.tier = null; m.near = false;
+    if (m.drawn) writeStandIn(m, false);
+  }
+  function setTier(m, tier) {
+    if (m.tier === tier) return;
+    const wasCasting = m.tier === 'near' || m.tier === 'far';
+    if (m.tier === 'near') releaseNear(m);
+    if (tier === 'near') acquireNear(m);
+    m.tier = tier; m.near = tier === 'near';
+    // (What casts changes here: a posed copy and a stand-in cast, the rigid middle copy does not.)
+    if (tier === 'mid' && wasCasting) clearCast(m, MOTION);
+    else castAt(m, MOTION);
   }
 
   const build = (async () => {
-    const found = await Promise.all(list.map((m) => (m.isAdf1 ? null : kitSet(m.file, m.design))));
+    // One template and one rigid kit (with its stand-in) a design, however many machines are of it.
+    const adf1Firsts = new Map();
+    for (const m of list) if (m.isAdf1 && m.design && !adf1Firsts.has(adf1Key(m))) adf1Firsts.set(adf1Key(m), m);
+    const adf1Build = Promise.all([...adf1Firsts].map(async ([key, m0]) => {
+      let template;
+      try { template = acquireAdf1Template(m0.design, key); } catch { return; }
+      const kit = await makeKit(m0.design, async () => {}, { lines: false, detail: 0.45, far: true, farTris: 110, hide: false }).catch(() => null);
+      if (disposed) { releaseAdf1Template(template); return; }
+      const box = template.box;
+      adf1Designs.set(key, {
+        key, template, box, radius: box.getBoundingSphere(new THREE.Sphere()).radius,
+        midLit: kit?.lit?.count ? kit.lit : null, far: kit?.far?.count ? kit.far : kit?.lit?.count ? kit.lit : null,
+        capacity: computeDesign(m0.design).perf?.battery_Wh ?? 0,
+        members: [], rigs: [], pool: [], midMesh: null, midN: 0, hulls: null,
+      });
+    }));
+    const [found] = await Promise.all([Promise.all(list.map((m) => (m.isAdf1 ? null : kitSet(m.file, m.design)))), adf1Build]);
     if (disposed) return;
     let farVerts = 0;
     list.forEach((m, i) => {
-      if (m.isAdf1 && m.design) {
-        try {
-          const obj = buildDesignObject(m.design);
-          obj.group.traverse((o) => { o.raycast = noRaycast; });
-          obj.group.visible = false;
-          group.add(obj.group);
-          m.adf1Obj = obj;
-          const box = obj.box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5)) : obj.box;
-          const radius = box.getBoundingSphere(new THREE.Sphere()).radius;
-          m.set = {
-            box, radius,
-            axles: [Math.min(-0.3, box.min.x * 0.8), Math.max(0.3, box.max.x * 0.8)],
-            half: Math.max(0.3, (box.max.z - box.min.z) * 0.4),
-            wheels: [], bulbs: [],
-            capacity: computeDesign(m.design).perf?.battery_Wh ?? 0,
-          };
-          v3Poses.attach(m.id, obj, obj.linkOrder);
-          if (running) v3Poses.start();
-        } catch {
-          m.adf1Obj = null;
-        }
+      if (m.isAdf1) {
+        const d = m.design ? adf1Designs.get(adf1Key(m)) : null;
+        if (!d) return;
+        m.adf1 = d; d.members.push(m);
+        const box = d.box;
+        m.set = {
+          box, radius: d.radius, far: d.far,
+          axles: [Math.min(-0.3, box.min.x * 0.8), Math.max(0.3, box.max.x * 0.8)],
+          half: Math.max(0.3, (box.max.z - box.min.z) * 0.4),
+          wheels: [], bulbs: [],
+          capacity: d.capacity,
+        };
+        m.far0 = farVerts; m.farN = d.far?.count ?? 0; farVerts += m.farN;
         return;
       }
       m.set = found[i];
@@ -632,7 +850,7 @@ export function createMachines({
   function dress() {
     if (bulbs) bulbs.material = rig ? rig.lit(bulbMat, 'unlit') : bulbMat;
     if (dust) dust.material = rig ? rig.lit(dustMat, 'points') : dustMat;
-    for (const m of list) if (m.adf1Obj) dressAdf1(m);
+    for (const d of adf1Designs.values()) for (const r of d.rigs) dressNear(r);
   }
   function meshesOf(d) {
     if (d.body) return d;
@@ -648,6 +866,37 @@ export function createMachines({
   const serverNow = () => (offset === null ? null : performance.now() + offset);
   const M = new THREE.Matrix4(), T = new THREE.Matrix4(), R = new THREE.Matrix4(), S = new THREE.Matrix4(), q = new THREE.Quaternion(), tilt = new THREE.Quaternion(), v = new THREE.Vector3(), w = new THREE.Vector3(), one = new THREE.Vector3(1, 1, 1);
   const frustum = new THREE.Frustum(), sphere = new THREE.Sphere(), view = new THREE.Matrix4();
+  // Shadows follow what moves, and only where a map covers it (rig.invalidateAt): at the rig's capped rate for
+  // what is seen close, lazily for stand-ins far off. Previous footprints are invalidated too so a teleport or
+  // frustum exit never leaves a stale shadow behind.
+  const MOTION = { motion: true, lazy: false, y: 0 }, LAZY = { motion: true, lazy: true, y: 0 };
+  const posedCast = new Map(); // external attached V3 id -> [x, y, z, r]
+  function invalidatePoint(x, y, z, r, how) {
+    if (!rig || !Number.isFinite(x) || !Number.isFinite(z)) return;
+    if (!rig.invalidateAt) { rig.invalidate(how.lazy); return; }
+    how.y = Number.isFinite(y) ? y : 0;
+    rig.invalidateAt(x, z, r, how);
+  }
+  function castAt(m, how, x = m?.x, y = m?.y, z = m?.z, r = (m?.set?.radius ?? 2) + 1) {
+    if (!rig) return;
+    if (m?.lastCast && Number.isFinite(m.lastCast[0])) {
+      const [px, py, pz, pr] = m.lastCast;
+      if (Math.hypot(x - px, z - pz) > 0.5) invalidatePoint(px, py, pz, pr, how);
+    }
+    invalidatePoint(x, y, z, r, how);
+    if (m?.lastCast && Number.isFinite(x) && Number.isFinite(z)) {
+      m.lastCast[0] = x; m.lastCast[1] = Number.isFinite(y) ? y : 0; m.lastCast[2] = z; m.lastCast[3] = r;
+    }
+  }
+  function clearCast(m, how = MOTION) {
+    if (!m?.lastCast) return;
+    if (Number.isFinite(m.lastCast[0])) {
+      invalidatePoint(m.lastCast[0], m.lastCast[1], m.lastCast[2], m.lastCast[3], how);
+      m.lastCast[0] = NaN;
+    } else if (Number.isFinite(m.x) && Number.isFinite(m.z)) {
+      invalidatePoint(m.x, m.y, m.z, (m.set?.radius ?? 2) + 1, how);
+    }
+  }
 
   /** Stands a machine on the ground under its wheels, at (m.x, m.z) heading m.yaw. Near the camera on the ground as it is dug; far off on a cheaper reading. */
   function seat(m, near) {
@@ -709,7 +958,7 @@ export function createMachines({
     if (ground.regions.length && row.plan_seq != null && row.plan?.length) queueBites(row);
     const m = byId.get(row.id);
     if (!m) return;
-    m.row = row; m.known = true; m.dirty = true; m.legOf = null;
+    m.row = row; m.known = true; m.removed = false; m.dirty = true; m.legOf = null;
   }
   function queueBites(row) {
     let plan;
@@ -757,7 +1006,16 @@ export function createMachines({
     if (event.removed) {
       knownPlans.delete(event.removed);
       const m = byId.get(event.removed);
-      if (m) { m.row = null; m.known = false; m.dirty = true; }
+      if (m) {
+        if (m.adf1) adf1Off(m, { keepBuffer: false });
+        else clearCast(m, MOTION);
+        v3Poses.clearPose(m.id);
+        m.posed = false;
+        m.row = null; m.known = false; m.removed = true; m.dirty = true;
+      } else {
+        v3Poses.clearPose(event.removed);
+        posedCast.delete(event.removed);
+      }
     }
   }
 
@@ -1122,7 +1380,7 @@ export function createMachines({
 
   // ---- every frame
   const lightPool = [], workLights = [];
-  let frame = 0, lastCast = 0, followed = null;
+  let followed = null;
   // How the camera's target is moving, in the scene's own seconds: its speed, how long it has been at rest, how far
   // ahead it will stop if it goes on slowing as it is (Infinity when it is not slowing), how long it has been outside the page.
   // slowing: for how many frames running it has been (one long frame is not a camera slowing). led: the page was last moved ahead of it.
@@ -1141,13 +1399,11 @@ export function createMachines({
 
   function update(dt, camera, look) {
     if (disposed) return;
-    frame++;
     const clock = performance.now();
     // Apply lightweight V3 streamed link poses every frame (zero browser physics), even while Season 0 kits build.
     const v3Applied = v3Poses.apply(clock);
-    const v3Moving = v3Applied.movedCount > 0;
     if (!ready) {
-      if (rig && v3Moving && frame - lastCast >= 4) { rig.invalidate(); lastCast = frame; }
+      castPosed(v3Applied.movedIds);
       return;
     }
     // Where to follow: the place the camera looks at.
@@ -1210,7 +1466,7 @@ export function createMachines({
     const wrap = (a) => ((a + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
     for (const m of list) {
       if (!m.set) continue;
-      let x = m.pos[0], z = m.pos[1], yaw = m.heading, activity = 'idle', load = 0, shown = link.decided || !running;
+      let x = m.pos[0], z = m.pos[1], yaw = m.heading, activity = 'idle', load = 0, shown = !m.removed && (link.decided || !running);
       if (now !== null) {
         if (!m.known) shown = false;
         else {
@@ -1221,14 +1477,26 @@ export function createMachines({
           known++;
         }
       }
-      if (m.adf1Obj && v3Poses.isLive(m.id, clock)) {
-        shown = true;
-        const rp = v3Poses.getRootPos(m.id);
-        if (rp) { x = rp[0]; m.y = rp[1]; z = rp[2]; m.x = x; m.z = z; m.at.set(x, m.y, z); }
+      // (Live or hibernated physics: the declared root link as drawn this frame, whether a posed copy is attached or not.)
+      m.posed = (!m.removed && m.adf1) ? v3Poses.getRootTransform(m.id, clock, m.rootPos, m.rootQuat, m.adf1.template.rootLinkId) : false;
+      if (m.posed) {
+        if (v3Poses.isLive(m.id, clock)) {
+          shown = true;
+          x = m.rootPos.x; m.y = m.rootPos.y; z = m.rootPos.z; m.x = x; m.z = z; m.at.copy(m.rootPos);
+        } else if (Math.hypot(x - m.rootPos.x, z - m.rootPos.z) > 0.75) {
+          // Hibernated, and the plan/layout target moved past the cutoff: release the pose BEFORE easing so travel accumulates cleanly.
+          v3Poses.clearPose(m.id);
+          m.posed = false;
+          m.seatAt[0] = NaN;
+        } else {
+          // Hibernated within cutoff: hold the last physics root pose without fighting plan easing.
+          x = m.rootPos.x; m.y = m.rootPos.y; z = m.rootPos.z; m.x = x; m.z = z; m.at.copy(m.rootPos);
+        }
       }
       m.shown = shown;
       if (!shown) {
-        if (m.adf1Obj) m.adf1Obj.group.visible = false;
+        if (m.adf1) adf1Off(m);
+        else if (m.near || m.drawn) clearCast(m, MOTION);
         if (m.drawn) writeStandIn(m, false);
         m.near = false; m.planAt = null; m.stale = true;
         continue;
@@ -1241,7 +1509,8 @@ export function createMachines({
       const step = m.planAt ? Math.hypot(x - m.planAt[0], z - m.planAt[1]) : 0;
       (m.planAt ??= [0, 0])[0] = x; m.planAt[1] = z;
       if (!m.seen && m !== followed) {
-        if (m.adf1Obj && !v3Poses.isLive(m.id, clock)) m.adf1Obj.group.visible = false;
+        if (m.adf1) adf1Off(m);
+        else if (m.near) clearCast(m, MOTION);
         m.moving = step > 1e-4; if (m.moving) moving++; m.x = x; m.z = z; m.activity = activity; m.load = load; m.stale = true;
         continue;
       }
@@ -1275,50 +1544,41 @@ export function createMachines({
       }
       m.x = nx; m.z = nz; m.activity = activity; m.load = load;
       const d = Math.hypot(nx - p.x, m.y - p.y, nz - p.z) * lens;
+      if (m.adf1) { m.lodDist = d; adf1Cands.push(m); continue; }
       if (d < DETAIL.reach * Q * (m.near ? 1.12 : 1)) picks.push([d, m]);
       else m.wantNear = false;
     }
     picks.sort((a, b) => a[0] - b[0]);
     picks.forEach(([, m], i) => { m.wantNear = i < DETAIL.most; });
+    // adf/1: the nearest few are posed in full (the one being followed first, always), the rest of the middle
+    // distance is the rigid copy, and beyond that the stand-in. Demote leaving Near rigs first so same-design
+    // handoffs reuse pooled rigs immediately before trimming excess idle pools.
+    adf1Cands.sort((a, b) => (a === followed ? -1 : b === followed ? 1 : a.lodDist - b.lodDist));
+    let granted = 0;
+    for (const m of adf1Cands) {
+      const was = m.tier, dd = m.lodDist, d = m.adf1;
+      if ((m === followed || dd < (was === 'near' ? ADF1_LOD.nearOut : ADF1_LOD.nearIn) * Q) && granted < ADF1_NEAR_MAX) { m.wantTier = 'near'; granted++; }
+      else if (dd < (was === 'near' || was === 'mid' ? ADF1_LOD.midOut : ADF1_LOD.midIn) * Q) m.wantTier = d.midLit ? 'mid' : 'far';
+      else m.wantTier = d.far ? 'far' : 'mid';
+    }
+    for (const m of adf1Cands) if (m.tier === 'near' && m.wantTier !== 'near') setTier(m, m.wantTier);
+    for (const m of adf1Cands) if (m.tier !== m.wantTier) setTier(m, m.wantTier);
+    adf1Cands.length = 0;
+    trimAdf1Pools();
 
     // Pass 2: seat and draw.
     for (const d of designs.values()) d.n = d.w = d.t = 0;
-    let soils = 0, loads = 0, lamps = 0, lit = 0, nearMoving = false, farMoving = false, dusty = false, near = 0, far = 0;
+    for (const d of adf1Designs.values()) d.midN = 0;
+    let soils = 0, loads = 0, lamps = 0, lit = 0, dusty = false, near = 0, far = 0, adf1Near = 0, adf1Mid = 0, adf1Far = 0;
     const tint = new THREE.Color();
     for (const m of list) {
       if (!m.set || !m.shown || !m.seen && m !== followed) {
-        if (m.adf1Obj && !m.shown) m.adf1Obj.group.visible = false;
         if (m.set && m.shown && m.near) { m.near = false; m.dirty = true; }
         continue;
       }
-      if (m.adf1Obj) {
-        m.adf1Obj.group.visible = true;
-        if (v3Poses.isLive(m.id, clock)) {
-          const rp = v3Poses.getRootPos(m.id);
-          if (rp) { m.x = rp[0]; m.y = rp[1]; m.z = rp[2]; m.at.set(rp[0], rp[1], rp[2]); }
-          nearMoving = true;
-        } else if (v3Poses.hasPose(m.id)) {
-          const rp = v3Poses.getRootPos(m.id);
-          if (rp && Math.hypot(m.x - rp[0], m.z - rp[2]) > 0.75) {
-            v3Poses.clearPose(m.id);
-            seat(m, true);
-            const lift = Number.isFinite(m.set.box?.min?.y) ? -m.set.box.min.y : 0;
-            m.adf1Obj.group.position.set(m.at.x, m.at.y + lift, m.at.z);
-            m.adf1Obj.group.quaternion.copy(m.turn);
-            m.adf1Obj.group.scale.set(1, 1, 1);
-          } else if (rp) {
-            m.x = rp[0]; m.y = rp[1]; m.z = rp[2]; m.at.set(rp[0], rp[1], rp[2]);
-          }
-        } else {
-          seat(m, true);
-          const lift = Number.isFinite(m.set.box?.min?.y) ? -m.set.box.min.y : 0;
-          m.adf1Obj.group.position.set(m.at.x, m.at.y + lift, m.at.z);
-          m.adf1Obj.group.quaternion.copy(m.turn);
-          m.adf1Obj.group.scale.set(1, 1, 1);
-          if (m.moving) nearMoving = true;
-        }
-        near++;
-        m.near = true;
+      if (m.adf1) {
+        drawAdf1(m, clock);
+        if (m.tier === 'near') adf1Near++; else if (m.tier === 'mid') adf1Mid++; else if (m.tier === 'far') adf1Far++;
         m.dirty = false;
         continue;
       }
@@ -1350,13 +1610,12 @@ export function createMachines({
           const [sx, sy, sz] = set.hopper.size, f = Math.min(1, m.load / (sx * sy * sz));
           soil.setMatrixAt(soils++, M.copy(m.matrix).multiply(T.makeTranslation(set.hopper.pos[0], set.hopper.pos[1] + 0.04, set.hopper.pos[2])).multiply(S.makeScale(sx * 0.92, Math.max(0.05, sy * f * 1.05), sz * 0.92)));
         }
-        if (m.moving) nearMoving = true;
+        if (m.moving) castAt(m, MOTION);
         // Dust where a blade is in the ground, and a little behind a machine driving on soil.
         if (set.blade && (m.activity === 'dig' || m.activity === 'grade') && m.moving) { dusty = true; puff(m, set.blade, 3, dt); }
       } else {
         far++;
-        if (!m.drawn || m.dirty || wasNear) writeStandIn(m, true);
-        if (m.moving) farMoving = true;
+        if (!m.drawn || m.dirty || wasNear) { writeStandIn(m, true); castAt(m, LAZY); }
       }
       m.dirty = false;
       // A carrier's pallet: on it from its stand at the ship to its stand in the yard.
@@ -1400,6 +1659,14 @@ export function createMachines({
         if (n) mesh.instanceMatrix.needsUpdate = true;
       }
     }
+    for (const d of adf1Designs.values()) {
+      const mesh = d.midMesh;
+      if (!mesh) continue;
+      if (mesh.count !== d.midN) mesh.count = d.midN;
+      mesh.visible = d.midN > 0;
+      if (d.midN) mesh.instanceMatrix.needsUpdate = true;
+    }
+    near += adf1Near; far += adf1Mid + adf1Far;
     if (soil) { soil.count = soils; soil.visible = soils > 0; if (soils) soil.instanceMatrix.needsUpdate = true; }
     if (pallets) { pallets.count = loads; pallets.visible = loads > 0; if (loads) pallets.instanceMatrix.needsUpdate = true; }
     if (bulbs) {
@@ -1410,10 +1677,68 @@ export function createMachines({
     workLights.length = 0;
     if (lit) { lightPool.length = lit; lightPool.sort((a, b) => a.d - b.d); for (let i = 0; i < Math.min(4, lit); i++) workLights.push(lightPool[i]); }
     stepDust(dt, dusty);
-    // Shadows follow what moves: a few times a second for machines seen close (or V3 live poses), now and then for the rest.
-    if (rig && ((nearMoving || v3Moving) && frame - lastCast >= 4)) { rig.invalidate(); lastCast = frame; }
-    else if (rig && farMoving && frame - lastCast >= 90) { rig.invalidate(true); lastCast = frame; }
-    Object.assign(stats, { state: link.state, known, near, far, moving, bites: ground.pending.length, regions: ground.regions.length, ...asked, ...groundAsked });
+    // Posed copies (these machines', and any other attached here) that moved enough to show in a shadow.
+    castPosed(v3Applied.movedIds);
+    Object.assign(stats, { state: link.state, known, near, far, moving, adf1Near, adf1Mid, adf1Far, bites: ground.pending.length, regions: ground.regions.length, ...asked, ...groundAsked });
+  }
+
+  function castPosed(ids) {
+    if (!rig || !ids.size) return;
+    for (const id of ids) {
+      const m = byId.get(id);
+      const rp = v3Poses.getRootPos(id, m?.adf1?.template?.rootLinkId ?? null);
+      if (!rp) continue;
+      if (m) {
+        castAt(m, MOTION, rp[0], rp[1], rp[2], m.set ? m.set.radius + 1 : v3Poses.getRadius(id));
+      } else {
+        const r = v3Poses.getRadius(id);
+        const prev = posedCast.get(id);
+        if (prev && Math.hypot(rp[0] - prev[0], rp[2] - prev[2]) > 0.5) {
+          invalidatePoint(prev[0], prev[1], prev[2], prev[3], MOTION);
+        }
+        invalidatePoint(rp[0], rp[1], rp[2], r, MOTION);
+        if (prev) { prev[0] = rp[0]; prev[1] = rp[1]; prev[2] = rp[2]; prev[3] = r; }
+        else posedCast.set(id, [rp[0], rp[1], rp[2], r]);
+      }
+    }
+  }
+
+  /**
+   * Where an adf/1 machine is drawn, in its tier. Posed (live or hibernated physics): the declared root link as
+   * streamed, the rigid copies at M_root * rootRestInvMatrix. Otherwise seated on the ground as the layout or its
+   * plan has it, lifted by its lowest point: the posed copy, the rigid one and the stand-in all stand at the same place.
+   */
+  function drawAdf1(m) {
+    const d = m.adf1;
+    if (m.posed) {
+      m.x = m.rootPos.x; m.y = m.rootPos.y; m.z = m.rootPos.z; m.at.copy(m.rootPos);
+      m.matrix.compose(m.rootPos, m.rootQuat, one).multiply(d.template.rootRestInvMatrix);
+    } else {
+      seat(m, m.tier === 'near');
+      const lift = Number.isFinite(m.set.box?.min?.y) ? -m.set.box.min.y : 0;
+      m.matrix.compose(w.set(m.at.x, m.at.y + lift, m.at.z), m.turn, one);
+    }
+    if (m.tier === 'near') {
+      // (Posed, the links are placed in the world and the group stays put: createV3PosePlayer.)
+      if (!m.posed && m.rig) { const g = m.rig.obj.group; m.matrix.decompose(g.position, g.quaternion, g.scale); }
+      if (m.drawn) writeStandIn(m, false);
+      if (m.moving && !m.posed) castAt(m, MOTION);
+    } else if (m.tier === 'mid') {
+      if (m.drawn) writeStandIn(m, false);
+      const mesh = midOf(d);
+      if (mesh) mesh.setMatrixAt(d.midN++, m.matrix);
+    } else if (m.tier === 'far') {
+      // (Written again only when it has moved or turned—yaw, pitch, or roll—enough to see: the stand-ins are one buffer for every machine.)
+      const e = m.matrix.elements, a = m.standAt;
+      if (!m.drawn
+        || Math.hypot(e[12] - a[0], e[13] - a[1], e[14] - a[2]) > ADF1_STAND_MOVE
+        || Math.abs(e[0] - a[3]) + Math.abs(e[2] - a[4]) + Math.abs(e[4] - a[5]) + Math.abs(e[5] - a[6]) + Math.abs(e[6] - a[7]) > 0.05) {
+        const first = !m.drawn;
+        writeStandIn(m, true);
+        a[0] = e[12]; a[1] = e[13]; a[2] = e[14]; a[3] = e[0]; a[4] = e[2]; a[5] = e[4]; a[6] = e[5]; a[7] = e[6];
+        if (!first) castAt(m, LAZY);
+      }
+    }
   }
 
   function puff(m, at, n, dt) {
@@ -1446,14 +1771,19 @@ export function createMachines({
     group, stats, list, v3Poses,
     get ready() { return ready; }, built: build,
     /** Attach an articulated `adf/1` object (`{ group, links }` from `buildDesignObject`) to `/ws/v3/poses/:site`. */
-    attachV3Machine(id, obj, linkOrder = null) {
+    attachV3Machine(id, obj, linkOrder = null, rootLinkId = null) {
       if (obj?.group && !obj.group.parent) group.add(obj.group);
-      v3Poses.attach(id, obj, linkOrder ?? obj?.linkOrder ?? null);
+      v3Poses.attach(id, obj, linkOrder ?? obj?.linkOrder ?? null, rootLinkId ?? obj?.rootLinkId ?? null);
       if (running) v3Poses.start();
     },
     /** Detach a V3 pose-streamed machine. */
-    detachV3Machine(id, obj = null) {
-      v3Poses.detach(id);
+    detachV3Machine(id, obj = null, opts = {}) {
+      const prev = posedCast.get(id);
+      if (prev) {
+        invalidatePoint(prev[0], prev[1], prev[2], prev[3], MOTION);
+        posedCast.delete(id);
+      }
+      v3Poses.detach(id, opts);
       if (obj?.group?.parent === group) group.remove(obj.group);
     },
     /** The site is on show: follow its machines. */
@@ -1511,13 +1841,22 @@ export function createMachines({
       if (disposed) return;
       disposed = true; running = false;
       v3Poses.dispose();
+      posedCast.clear();
       link.reading++; closeStream();
       ground.token++;
       dropPaint();
-      for (const m of list) {
-        if (m.adf1Lit) { m.adf1Lit.ink?.dispose(); m.adf1Lit.undo(true); m.adf1Lit = null; }
-        if (m.adf1Obj) { m.adf1Obj.group.removeFromParent(); disposeDesignObject(m.adf1Obj.group); m.adf1Obj = null; }
+      for (const d of adf1Designs.values()) {
+        for (const r of d.rigs) {
+          if (r.lit) { r.lit.ink?.dispose(); r.lit.undo(true); r.lit = null; }
+          r.obj.group.removeFromParent(); disposeDesignObject(r.obj.group);
+        }
+        d.rigs.length = 0; d.pool.length = 0;
+        d.hulls?.dispose(); d.hulls = null;
+        d.midMesh?.dispose(); d.midMesh = null;
+        releaseAdf1Template(d.template);
       }
+      adf1Designs.clear();
+      for (const m of list) { m.rig = null; m.adf1 = null; }
       for (const drop of drops) drop();
       drops.length = 0;
       for (const d of designs.values()) for (const mesh of [d.body, d.wheel, d.tool]) mesh?.dispose();

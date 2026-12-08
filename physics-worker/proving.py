@@ -37,13 +37,14 @@ from bubble import (
     _tilt_cos_from_zup_quat,
     _yaw_from_zup_quat,
 )
-from protocol import MARS_GRAVITY_MS2, zup_quat_to_adf, zup_vec_to_adf
+from excavation import drill_world_frame_zup, ground_height_at_tip, scoop_tip_world_zup
+from protocol import DIG_BREACH_DEFAULTS, MARS_GRAVITY_MS2, zup_quat_to_adf, zup_vec_to_adf
 
 COURSE_VERSION = "pg-v35-1"
 COURSE_SIZE_M = 64.0
 COURSE_GRID = 257  # 0.25 m lattice over 64 m
 G0 = 9.80665  # peak accelerations are reported in standard g
-SOIL_DENSITY_KG_M3 = 1500.0  # the bubble books bites at this bulk density (bubble._check_voxel_excavation)
+SOIL_DENSITY_KG_M3 = 1500.0  # the bubble books bites at this bulk density (excavation.SOIL_DENSITY_KG_M3)
 
 # The Stage 3 course zones (ADF Y-up site metres: [x, z]; heading 0 faces +X, 180 faces -X, -90 faces +Z).
 DEFAULT_ZONES: dict[str, Any] = {
@@ -58,6 +59,7 @@ DEFAULT_ZONES: dict[str, Any] = {
         "regolith_bank": {"spawn": [-4.0, 13.0], "target": [-4.0, 16.2], "face_z": 16.5, "heading_deg": -90.0},
         "ice_bank": {"spawn": [8.0, 13.0], "target": [8.0, 16.2], "face_z": 16.5, "heading_deg": -90.0},
     },
+    "drill_bore": {"spawn": [-2.0, -4.0], "heading_deg": 0.0},
 }
 
 # Stage lengths (simulated seconds). Each stage starts with a short brake-held pre-roll so the
@@ -77,6 +79,8 @@ DIG_APPROACH_MAX_S = 3.5
 DIG_ENGAGE_S = 1.6
 DIG_CURL_S = 1.0
 DIG_RAISE_S = 0.5
+DRILL_ENGAGE_S = 1.0
+DRILL_BORE_S = 2.0
 
 # Pass limits.
 SETTLE_MAX_TILT_DEG = 25.0
@@ -91,8 +95,11 @@ TURN_MAX_RADIUS_M = 25.0
 TURN_MIN_DEG = 45.0
 APRON_MIN_AVG_SPEED_MPS = 0.3
 DIG_MAX_TILT_DEG = 30.0
-DIG_PENETRATION_M = 0.25  # how far past the face the scoop tip is aimed
-SCOOP_TIP_LOCAL = np.array([0.36, 0.0, -0.12], dtype=np.float64)  # same tip the bubble digs with
+DIG_MIN_BREACH_M = float(DIG_BREACH_DEFAULTS["min_breach_m"])
+DRILL_MAX_TILT_DEG = 30.0
+DRILL_MIN_RPM = float(DIG_BREACH_DEFAULTS["min_drill_rpm"])
+DIG_PENETRATION_M = 0.30  # how far past the face the scoop tip is aimed
+SCOOP_TIP_LOCAL = np.array([0.36, 0.0, -0.12], dtype=np.float64)  # fallback when design lacks scoop_edge
 
 
 # ----------------------------------------------------------------------------------------------
@@ -271,6 +278,19 @@ def _is_digger(design: dict[str, Any], m: MachineRuntimeState) -> bool:
     return any(a.role in ("arm_boom", "arm_scoop") for a in m.spec.actuators)
 
 
+def _has_drill(design: dict[str, Any], m: MachineRuntimeState) -> bool:
+    if m.spec.drills:
+        return True
+    comps = design.get("components") or []
+    return any(isinstance(c, dict) and c.get("type") == "drill" for c in comps)
+
+
+def _scoop_tip_local(m: MachineRuntimeState) -> np.ndarray:
+    if m.spec.scoop is not None:
+        return np.asarray(m.spec.scoop.tip_local_zup, dtype=np.float64)
+    return SCOOP_TIP_LOCAL
+
+
 class _Rig:
     """Per-run state: the bubble, the machine, joint bookkeeping and the replay trace."""
 
@@ -285,12 +305,14 @@ class _Rig:
         self.n_wheels = len(m.wheel_body_ids)
         self.wheel_slots = {s for s, *_ in m.wheel_drives}
         self.steer_slots = {s for s, *_ in m.steer_joints}
+        self.drill_slots = {i for i, a in enumerate(m.spec.actuators) if a.role == "drill"}
         self.arm_slots = [i for i, a in enumerate(m.spec.actuators)
-                          if a.mode == "position" and i not in self.steer_slots and i not in self.wheel_slots]
+                          if a.mode == "position" and i not in self.steer_slots and i not in self.wheel_slots and i not in self.drill_slots]
         self.susp = self.b.suspension_joints(m)
         self.root_geoms = [g for g in range(self.model.ngeom) if int(self.model.geom_bodyid[g]) == m.root_body_id]
         self.mass_kg = float(sum(self.model.body_mass[b] for b in m.link_body_ids))
         self.digger = _is_digger(design, m)
+        self.driller = _has_drill(design, m)
         # Commanded hold pose of every non-drive position actuator.
         self.stow = [0.0] * len(m.spec.actuators)
         for i in self.arm_slots:
@@ -300,6 +322,7 @@ class _Rig:
         # Controller state
         self.mode = "hold"
         self.arm_targets = list(self.stow)
+        self.drill_targets: dict[int, float] = {}
         self.dig_flag = False
         self.speed_scale = 1.0
         self.pivot_side = 1.0
@@ -338,11 +361,13 @@ class _Rig:
                     continue
                 if self.mode != "drive" or m.failure_reason is not None:
                     targets[i] = 0.0
+            elif i in self.drill_slots:
+                targets[i] = float(self.drill_targets.get(i, 0.0))
             elif act.mode == "position":
                 targets[i] = self.arm_targets[i]
             else:
                 targets[i] = 0.0
-        return targets, bool(self.dig_flag and self.mode == "dig")
+        return targets, bool(self.dig_flag and self.mode in ("dig", "drill"))
 
     def _pivot_targets(self) -> list[float]:
         """Skid-steer turn at full authority: the outside wheels at cruise speed forwards, the inside
@@ -377,6 +402,7 @@ class _Rig:
         if model.na:
             data.act[:] = 0.0
         data.ctrl[:] = 0.0
+        data.xfrc_applied[:] = 0.0
         data.qacc_warmstart[:] = 0.0
         mujoco.mj_forward(model, data)
         m.waypoint_adf = None
@@ -387,8 +413,10 @@ class _Rig:
         m.tilt_since_ms = -1.0
         m.last_power_w = 0.0
         m.status = "ok"
+        m.excavation.reset()
         self.mode = "hold"
         self.arm_targets = list(self.stow)
+        self.drill_targets.clear()
         self.dig_flag = False
         self.speed_scale = 1.0
         b._update_contact_flags()
@@ -558,6 +586,7 @@ def _arm_pose_table(rig: _Rig) -> list[dict[str, Any]]:
     first_arm_bodies = [int(model.jnt_bodyid[model.actuator_trnid[m.spec.actuators[i].index, 0]]) for i in slots]
     arm_bodies = [b for b in m.link_body_ids if b != root and any(rig.b._is_ancestor(a, b) for a in first_arm_bodies)]
     arm_geoms = [g for g in range(model.ngeom) if int(model.geom_bodyid[g]) in arm_bodies]
+    tip_local = _scoop_tip_local(m)
     out = []
     for combo in itertools.product(*axes):
         targets = list(rig.stow)
@@ -567,7 +596,7 @@ def _arm_pose_table(rig: _Rig) -> list[dict[str, Any]]:
         R0 = scratch.xmat[root].reshape(3, 3)
         p0 = scratch.xpos[root]
         Rs = scratch.xmat[m.scoop_body_id].reshape(3, 3)
-        tip = R0.T @ (scratch.xpos[m.scoop_body_id] + Rs @ SCOOP_TIP_LOCAL - p0)
+        tip = R0.T @ (scratch.xpos[m.scoop_body_id] + Rs @ tip_local - p0)
         low = math.inf
         for g in arm_geoms:
             Rg = scratch.geom_xmat[g].reshape(3, 3)
@@ -601,15 +630,18 @@ def _body_front_extent(rig: _Rig) -> float:
 
 
 def _choose_stow(rig: _Rig, table: list[dict[str, Any]], ride_h: float) -> None:
-    """Travel pose: the arm tucked in (least forward reach) and held well off the ground; failing
-    that, the pose that holds the arm highest."""
+    """Travel pose: the arm tucked in (least forward reach) and held well off the ground
+    (clearing 30 cm boulders over cross-axle moguls); failing that, the pose that holds the arm highest."""
     best = None
-    for e in table:
-        if not e["holds"] or e["low"] < -ride_h + 0.35:
-            continue
-        score = float(e["tip"][0])
-        if best is None or score < best[0]:
-            best = (score, e["targets"])
+    for margin in (0.60, 0.45, 0.35):
+        for e in table:
+            if not e["holds"] or e["low"] < -ride_h + margin:
+                continue
+            score = float(e["tip"][0])
+            if best is None or score < best[0]:
+                best = (score, e["targets"])
+        if best is not None:
+            break
     if best is None and table:
         best = (0.0, max(table, key=lambda e: e["low"])["targets"])
     if best is not None:
@@ -942,9 +974,18 @@ def _check_slopes(rig: _Rig, zones: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bank_surface_z(b: ProvingBubble, x: float, z_adf: float, ground: float) -> float:
+    y_zup = -z_adf
+    if b.terrain.sdf_owned_zup(x, y_zup):
+        g = b._ray_ground(x, y_zup, ground + 4.0, 4.5)
+        if g is not None:
+            return float(g)
+    return float(b.terrain.sample_surface_zup(x, y_zup))
+
+
 def _dig_one(rig: _Rig, zone: dict[str, Any], label: str, table: list[dict[str, Any]],
              front: float, ride_h: float) -> dict[str, Any]:
-    """Approach a bank face, push the scoop into it, curl, lift. Bites are the bubble's own."""
+    """Approach a bank face, physically breach the scoop into it (<= -0.03 m), curl, lift."""
     b, m = rig.b, rig.m
     terr = b.terrain
     face = float(zone["face_z"])
@@ -952,21 +993,32 @@ def _dig_one(rig: _Rig, zone: dict[str, Any], label: str, table: list[dict[str, 
     sz = float(zone["spawn"][1])
     toward = 1.0 if face >= sz else -1.0
     ground = terr.sample_surface_zup(x, -sz)
-    top = max(terr.sample_surface_zup(x, -(face + toward * d)) for d in (0.4, 0.8, 1.2))
+    top = max(_bank_surface_z(b, x, face + toward * d, ground) for d in (0.4, 0.8, 1.2))
     bank_h = top - ground
-    # Aim just under the crest: the bubble finds the ground under the tip by looking down from
-    # 0.2 m above it, so a tip buried deeper than that inside an SDF bank would not register.
-    tip_h = max(0.08, bank_h - 0.12)
+    # Aim just under the bank crest so the tip physically breaches inside the bank face
+    # while staying within the SDF downward raycast capture window (+0.5 m).
+    tip_h = max(0.08, bank_h - 0.14)
     tip_rel_z = tip_h - ride_h
-    at_height = [e for e in table if abs(e["tip"][2] - tip_rel_z) <= 0.12 and abs(e["tip"][1]) <= 0.6]
+    at_height = [e for e in table if abs(e["tip"][2] - tip_rel_z) <= 0.14 and abs(e["tip"][1]) <= 0.6]
     cands = [(e["targets"], e["tip"]) for e in at_height if e["holds"]]
     # No pose the servos hold against gravity lifts the scoop that high (they sag instead).
-    sag_only = not cands and not any(e["holds"] and e["tip"][2] >= tip_rel_z - 0.12 for e in table)
+    sag_only = not cands and not any(e["holds"] and e["tip"][2] >= tip_rel_z - 0.14 for e in table)
     best = max(cands, key=lambda c: c[1][0]) if cands else None
     reach = float(best[1][0]) if best else 0.0
     reach_ok = best is not None and reach >= front + 0.2
-    res = {"bite_m3": 0.0, "max_tilt_deg": 0.0, "tipped": False, "reach_ok": bool(reach_ok), "reach_m": reach, "sag_only": sag_only,
-           "bank_h_m": bank_h, "finite": True}
+    res = {
+        "bite_m3": 0.0,
+        "carved_m3": 0.0,
+        "min_clearance_m": 1.0,
+        "breached": False,
+        "max_tilt_deg": 0.0,
+        "tipped": False,
+        "reach_ok": bool(reach_ok),
+        "reach_m": reach,
+        "sag_only": sag_only,
+        "bank_h_m": bank_h,
+        "finite": True,
+    }
     rig.place(zone["spawn"], zone["heading_deg"])
     rig.begin_stage(f"dig_bank.{label}")
     _pre_roll(rig)
@@ -987,6 +1039,8 @@ def _dig_one(rig: _Rig, zone: dict[str, Any], label: str, table: list[dict[str, 
                 break
     rig.mode = "dig"
     kg0 = m.payload_soil_kg
+    carved0 = m.excavation.carved_volume_m3
+    min_clearance = 1.0
     max_tilt, tipped = 0.0, False
     pose = list(best[0])
     curl = list(pose)
@@ -1005,11 +1059,22 @@ def _dig_one(rig: _Rig, zone: dict[str, Any], label: str, table: list[dict[str, 
             if not rig.finite():
                 res["finite"] = False
                 break
+            if dig and m.spec.scoop is not None:
+                min_clearance = min(min_clearance, float(m.excavation.scoop_clearance_m))
             max_tilt = max(max_tilt, rig.tilt_deg())
             tipped = tipped or rig.tipped_now()
     rig.dig_flag = False
     rig.mode = "hold"
-    res.update({"bite_m3": (m.payload_soil_kg - kg0) / SOIL_DENSITY_KG_M3, "max_tilt_deg": max_tilt, "tipped": tipped})
+    carved_m3 = max(0.0, m.excavation.carved_volume_m3 - carved0)
+    bite_m3 = max(0.0, (m.payload_soil_kg - kg0) / SOIL_DENSITY_KG_M3)
+    res.update({
+        "bite_m3": bite_m3,
+        "carved_m3": carved_m3,
+        "min_clearance_m": min_clearance,
+        "breached": bool(min_clearance <= -DIG_MIN_BREACH_M),
+        "max_tilt_deg": max_tilt,
+        "tipped": tipped,
+    })
     return res
 
 
@@ -1023,6 +1088,7 @@ def _check_dig(rig: _Rig, zones: dict[str, Any], ride_h: float, table: list[dict
     max_tilt = max(reg["max_tilt_deg"], ice["max_tilt_deg"])
     tipped = bool(reg["tipped"] or ice["tipped"])
     reach_ok = bool(reg["reach_ok"] and ice["reach_ok"])
+    breached = bool(reg["breached"] and ice["breached"])
     failures = []
     if not table:
         failures.append("dig_bank: digging hardware but no position-controlled arm joint to move the scoop")
@@ -1030,10 +1096,14 @@ def _check_dig(rig: _Rig, zones: dict[str, Any], ride_h: float, table: list[dict
         failures.append("dig_bank: the arm servos cannot hold the scoop up at the bank crest against gravity (they sag at full effort or past a joint stop)")
     elif not reach_ok:
         failures.append(f"dig_bank: scoop cannot reach the bank face past the chassis (reach {min(reg['reach_m'], ice['reach_m']):.2f} m, front {front:.2f} m)")
-    if reach_ok and reg["bite_m3"] <= 0.0:
-        failures.append("dig_bank: no bite taken from the regolith bank")
-    if reach_ok and ice["bite_m3"] <= 0.0:
-        failures.append("dig_bank: no bite taken from the ice bank")
+    if reach_ok and not reg["breached"]:
+        failures.append(f"dig_bank: scoop did not breach regolith bank (min clearance {reg['min_clearance_m']:.3f} m > -{DIG_MIN_BREACH_M:.2f} m)")
+    if reach_ok and not ice["breached"]:
+        failures.append(f"dig_bank: scoop did not breach ice bank (min clearance {ice['min_clearance_m']:.3f} m > -{DIG_MIN_BREACH_M:.2f} m)")
+    if reach_ok and (reg["bite_m3"] <= 0.0 or reg["carved_m3"] <= 0.0):
+        failures.append("dig_bank: no honest carved bite taken from the regolith bank")
+    if reach_ok and (ice["bite_m3"] <= 0.0 or ice["carved_m3"] <= 0.0):
+        failures.append("dig_bank: no honest carved bite taken from the ice bank")
     if tipped or max_tilt >= DIG_MAX_TILT_DEG:
         failures.append(f"dig_bank: unstable while digging, tilt {max_tilt:.1f} deg")
     if not (reg["finite"] and ice["finite"]):
@@ -1043,10 +1113,216 @@ def _check_dig(rig: _Rig, zones: dict[str, Any], ride_h: float, table: list[dict
         "passed": not failures,
         "regolith_bite_m3": _r(reg["bite_m3"], 4),
         "ice_bite_m3": _r(ice["bite_m3"], 4),
+        "regolith_min_clearance_m": _r(reg["min_clearance_m"], 4),
+        "ice_min_clearance_m": _r(ice["min_clearance_m"], 4),
+        "breached": breached,
         "max_tilt_deg": _r(max_tilt, 2),
         "tipped": tipped,
         "reach_ok": reach_ok,
         "reach_m": _r(min(reg["reach_m"], ice["reach_m"])),
+        "failures": failures,
+    }
+
+
+def _find_drill_plunge_pose(rig: _Rig, ride_h: float) -> list[float]:
+    """Find ancestor arm/mast position actuator targets that plunge a drill tip deepest below ground.
+
+    Filters candidate actuators strictly to kinematic ancestors of each drill link, searches across
+    all drills on the vehicle, and enforces a hard evaluation budget so multi-arm rigs cannot stall.
+    """
+    m, model = rig.m, rig.model
+    if not rig.arm_slots or not m.spec.drills:
+        return list(rig.stow)
+    all_dofs = _arm_dofs(rig)
+    if not all_dofs:
+        return list(rig.stow)
+    scratch = mujoco.MjData(model)
+    root = m.root_body_id
+    MAX_EVALS_PER_DRILL = 64
+
+    best_score: tuple[int, float] = (2, math.inf)
+    best_targets = list(rig.stow)
+
+    def _eval_drill(drill: Any, drill_dofs: list[tuple[int, int, int, float, float, tuple[float, float]]], targets: list[float]) -> tuple[int, float]:
+        scratch.qpos[:] = model.qpos0
+        _q, _holds = _arm_equilibrium(rig, scratch, targets, drill_dofs)
+        R0 = scratch.xmat[root].reshape(3, 3)
+        p0 = scratch.xpos[root]
+        Rd = scratch.xmat[drill.body_id].reshape(3, 3)
+        tip_local = np.asarray(drill.tip_local_zup, dtype=np.float64)
+        axis_local = np.asarray(drill.axis_local_zup, dtype=np.float64)
+        tip_rel = R0.T @ (scratch.xpos[drill.body_id] + Rd @ tip_local - p0)
+        axis_rel = R0.T @ (Rd @ axis_local)
+        anorm = float(np.linalg.norm(axis_rel))
+        down_z = float(axis_rel[2] / anorm) if anorm > 1e-9 else 0.0
+        tip_h = float(tip_rel[2]) + ride_h
+        return (0 if down_z <= -0.5 else 1, tip_h)
+
+    for drill in m.spec.drills:
+        if drill.body_id < 0:
+            continue
+        drill_dofs = [
+            d for d in all_dofs
+            if rig.b._is_ancestor(
+                int(model.jnt_bodyid[model.actuator_trnid[m.spec.actuators[d[0]].index, 0]]),
+                drill.body_id,
+            )
+        ]
+        if not drill_dofs:
+            continue
+
+        slots = [d[0] for d in drill_dofs]
+        if len(drill_dofs) <= 3:
+            per = max(2, min(7, int(MAX_EVALS_PER_DRILL ** (1.0 / len(drill_dofs)))))
+            axes = [np.linspace(lim[0], lim[1], per) for *_, lim in drill_dofs]
+            evals = 0
+            for combo in itertools.product(*axes):
+                if evals >= MAX_EVALS_PER_DRILL:
+                    break
+                targets = list(rig.stow)
+                for slot, v in zip(slots, combo):
+                    targets[slot] = float(v)
+                sc = _eval_drill(drill, drill_dofs, targets)
+                evals += 1
+                if sc < best_score:
+                    best_score = sc
+                    best_targets = targets
+        else:
+            # Coordinate sweep with a hard budget when a drill has >3 ancestor arm actuators
+            cur_targets = list(rig.stow)
+            cur_score = _eval_drill(drill, drill_dofs, cur_targets)
+            evals = 1
+            if cur_score < best_score:
+                best_score = cur_score
+                best_targets = list(cur_targets)
+            samples = 5
+            for _pass in range(2):
+                for d in drill_dofs:
+                    slot, lim = d[0], d[5]
+                    best_v = cur_targets[slot]
+                    for v in np.linspace(lim[0], lim[1], samples):
+                        if evals >= MAX_EVALS_PER_DRILL:
+                            break
+                        cand = list(cur_targets)
+                        cand[slot] = float(v)
+                        sc = _eval_drill(drill, drill_dofs, cand)
+                        evals += 1
+                        if sc < cur_score:
+                            cur_score = sc
+                            best_v = float(v)
+                            if sc < best_score:
+                                best_score = sc
+                                best_targets = cand
+                    cur_targets[slot] = best_v
+                    if evals >= MAX_EVALS_PER_DRILL:
+                        break
+                if evals >= MAX_EVALS_PER_DRILL:
+                    break
+    return best_targets
+
+
+def _check_drill_bore(rig: _Rig, zone: dict[str, Any], ride_h: float) -> dict[str, Any]:
+    """Verify cylindrical drill bore: actuated spin >= 15 rpm, breach <= -0.03 m, honest carving, H2 draw."""
+    m = rig.m
+    if not m.spec.drills:
+        return {
+            "applicable": False,
+            "passed": False,
+            "max_rpm": 0.0,
+            "min_clearance_m": 1.0,
+            "max_depth_m": 0.0,
+            "carved_volume_m3": 0.0,
+            "soil_kg": 0.0,
+            "elec_wh": 0.0,
+            "max_tilt_deg": 0.0,
+            "tipped": False,
+            "failures": ["drill_bore: no actuated drill component on design"],
+        }
+
+    rig.place(zone["spawn"], zone["heading_deg"])
+    rig.begin_stage("drill_bore")
+    _pre_roll(rig)
+
+    plunge_targets = _find_drill_plunge_pose(rig, ride_h)
+    rig.mode = "drill"
+    # Keep dig_flag False so a mixed scoop+drill rig cannot satisfy drill_bore with its scoop
+    rig.dig_flag = False
+    for slot in rig.drill_slots:
+        act = m.spec.actuators[slot]
+        if act.mode == "effort":
+            rig.drill_targets[slot] = 0.6 * float(act.max_effort)
+        else:
+            rig.drill_targets[slot] = 10.0  # ~95 rpm target (>> 15 rpm minimum)
+
+    drill_carved0 = m.excavation.drill_carved_volume_m3
+    drill_kg0 = m.excavation.drill_soil_kg
+    drill_work0 = m.excavation.drill_work_j
+    edits0 = len(rig.b._pending_voxel_edits)
+    elec0 = m.cum_elec_j
+    max_rpm = 0.0
+    min_clearance = 1.0
+    max_depth = 0.0
+    max_tilt = 0.0
+    tipped = False
+    finite = True
+
+    for secs, targets in ((DRILL_ENGAGE_S, plunge_targets), (DRILL_BORE_S, plunge_targets)):
+        rig.arm_targets = list(targets)
+        for _ in range(int(round(secs / 0.02))):
+            rig.tick()
+            if not rig.finite():
+                finite = False
+                break
+            max_rpm = max(max_rpm, float(m.excavation.drill_rpm))
+            max_depth = max(max_depth, float(m.excavation.drill_depth_m))
+            for drill in m.spec.drills:
+                if drill.body_id >= 0:
+                    _base, _axis, tip = drill_world_frame_zup(rig.data, drill)
+                    gz = ground_height_at_tip(rig.b, tip)
+                    if gz is not None:
+                        min_clearance = min(min_clearance, float(tip[2]) - gz)
+            max_tilt = max(max_tilt, rig.tilt_deg())
+            tipped = tipped or rig.tipped_now()
+        if not finite:
+            break
+
+    rig.drill_targets.clear()
+    rig.dig_flag = False
+    rig.arm_targets = list(rig.stow)
+    rig.mode = "hold"
+
+    carved_m3 = max(0.0, m.excavation.drill_carved_volume_m3 - drill_carved0)
+    soil_kg = max(0.0, m.excavation.drill_soil_kg - drill_kg0)
+    drill_work_j = max(0.0, m.excavation.drill_work_j - drill_work0)
+    has_cyl_edit = any(
+        isinstance(e, dict) and isinstance(e.get("spec"), dict) and e["spec"].get("shape") == "cylinder"
+        for e in rig.b._pending_voxel_edits[edits0:]
+    )
+    elec_j = max(0.0, m.cum_elec_j - elec0)
+    failures = []
+    if not finite:
+        failures.append("drill_bore: simulation blew up (non-finite state)")
+    if max_rpm < DRILL_MIN_RPM:
+        failures.append(f"drill_bore: drill spin {max_rpm:.1f} rpm < {DRILL_MIN_RPM:.0f} rpm minimum")
+    if min_clearance > -DIG_MIN_BREACH_M:
+        failures.append(f"drill_bore: drill bit did not breach ground (min clearance {min_clearance:.3f} m > -{DIG_MIN_BREACH_M:.2f} m)")
+    if carved_m3 <= 0.0 or soil_kg <= 0.0 or not has_cyl_edit:
+        failures.append("drill_bore: no cylindrical borehole volume carved")
+    if elec_j <= 0.0 or drill_work_j <= 0.0:
+        failures.append("drill_bore: no measurable H2 electrical energy draw on drill actuator")
+    if tipped or max_tilt >= DRILL_MAX_TILT_DEG:
+        failures.append(f"drill_bore: unstable while drilling, tilt {max_tilt:.1f} deg")
+    return {
+        "applicable": True,
+        "passed": not failures,
+        "max_rpm": _r(max_rpm, 1),
+        "min_clearance_m": _r(min_clearance, 4),
+        "max_depth_m": _r(max_depth, 4),
+        "carved_volume_m3": _r(carved_m3, 4),
+        "soil_kg": _r(soil_kg, 3),
+        "elec_wh": _r(elec_j / 3600.0, 4),
+        "max_tilt_deg": _r(max_tilt, 2),
+        "tipped": bool(tipped),
         "failures": failures,
     }
 
@@ -1067,8 +1343,9 @@ def run_proving(
     center: Sequence[float] = (0.0, 0.0),
     bubble_id: str = "proving",
     battery_mj: float | None = None,
+    stages: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the four proving checks on one design and return the JSON result."""
+    """Run the proving checks on one design and return the JSON result."""
     t_start = time.perf_counter()
     if not isinstance(design, dict):
         raise ValueError("design must be an object")
@@ -1106,7 +1383,15 @@ def run_proving(
     slopes = _check_slopes(rig, zones)
     dig = _check_dig(rig, zones, ride_h, table)
 
-    checks = {"settle": settle, "boulders_moguls": boulders, "slopes_handling": slopes, "dig_bank": dig}
+    checks: dict[str, Any] = {
+        "settle": settle,
+        "boulders_moguls": boulders,
+        "slopes_handling": slopes,
+        "dig_bank": dig,
+    }
+    want_drill = rig.driller or (stages is not None and "drill_bore" in stages)
+    if want_drill:
+        checks["drill_bore"] = _check_drill_bore(rig, _zone(zones, "drill_bore"), ride_h)
     failures = [f for c in checks.values() for f in c.get("failures", [])]
     passed = all(bool(c.get("passed")) for c in checks.values())
     m = rig.m
@@ -1137,6 +1422,8 @@ def run_proving(
         "dt_s": bubble.dt_s,
         "terrain": "site_patch" if terrain_cfg else "fallback",
     }
+    if want_drill:
+        summary["driller"] = bool(rig.driller)
     return {
         "passed": bool(passed),
         "course_version": str(course_version),
@@ -1156,6 +1443,7 @@ def run_proving_request(msg: dict[str, Any]) -> dict[str, Any]:
     lp = msg.get("link_physics", msg.get("links_physics"))
     center = msg.get("center")
     zones = msg.get("zones")
+    stages = msg.get("stages")
     return run_proving(
         design,
         terrain_cfg=msg.get("terrain") or None,
@@ -1166,6 +1454,7 @@ def run_proving_request(msg: dict[str, Any]) -> dict[str, Any]:
         replay_hz=float(msg.get("replay_hz") or 10),
         center=center if isinstance(center, (list, tuple)) and len(center) >= 2 else (0.0, 0.0),
         bubble_id=f"proving-{msg.get('req_id', 'run')}",
+        stages=stages if isinstance(stages, (list, tuple)) else None,
     )
 
 

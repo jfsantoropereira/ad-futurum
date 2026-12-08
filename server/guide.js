@@ -33,7 +33,7 @@ const TOPICS = [
   ['cargo', 'Ships, manifests, launching, landing.'],
   ['mars', 'Sites, Mars time, reading the world.'],
   ['machines', 'Commands, programs, stop reasons.'],
-  ['earthworks', 'Digging, hauling, grading, driving.'],
+  ['earthworks', 'Digging, hauling, grading, driving by code.'],
   ['energy', 'Charging, reactors, building, refining.'],
   ['market', 'Your first joule, trading, renting.'],
   ['land', 'Plots, landing spots, right of way.'],
@@ -150,6 +150,20 @@ function cargoText(mode) {
   ].join('\n\n');
 }
 
+// Open world only: driving a machine by code in its physics bubble (server/v3/orch2-physics.js).
+const CODE_CONTROL_GUIDE = [
+  '## Driving by code',
+  'Drive your own machines yourself in their physics bubble:',
+  [
+    '- machine_telemetry({machine_id}): this tick\'s pos, speed_mps, heading_deg, tilt_deg, contacts, battery_frac, power_w, lidar sectors (lidar_front_m ...), joints, dampers, scoop and drill state, target_dist_m and target_bearing_deg (+ means the target is to the right, as steer), control_mode and program state.',
+    '- machine_actuate({machine_id, throttle, steer, duration_s}): inputs -1..1 (steer > 0 turns right) held for up to 15 s of simulation time, then the machine holds still. Also arm_pitch, scoop_pitch, dig, drill, drill_speed, brake, joint_targets (by joint id, SI units) and dampers.',
+    '- machine_set_damping({machine_id, dampers}): tune damper components, each kept within its min_damping..max_damping.',
+    '- machine_control_program({machine_id, action:"set", program}): an `adf-ctrl/1` state machine the machine runs 50 times a second, so it reacts without waiting for you. Each tick the first transition whose `when` holds moves it on (one per tick), then the state\'s outputs drive it. A terminal state, or max_runtime_s (at most 600), ends it and the machine holds still; action "stop" ends it early.',
+  ].join('\n'),
+  'Drive to (40, 12) and stop there or short of an obstacle:\n```json\n{"format":"adf-ctrl/1","initial":"go","max_runtime_s":120,"states":{\n "go":{"outputs":{"target_x":40,"target_z":12,"throttle":"clamp(target_dist_m/5, 0.2, 0.8)","steer":"clamp(target_bearing_deg/30, -1, 1)"},\n  "transitions":[{"when":"target_dist_m < 1.5","to":"done"},{"when":"lidar_front_m < 2","to":"done"}]},\n "done":{"terminal":true}}}\n```',
+  'Expressions: numbers, the telemetry names above, x, z, speed_mps, t_s, state_t_s, tick, your own vars (declared in vars, changed by set_vars); + - * / % < <= > >= == != && || ! and ?:; the functions abs, min, max, clamp, sqrt, sign and wrap_deg, nothing else, at most 64 terms. Dividing by zero gives 0. Before a target is set, target_dist_m reads 1000000. Every motion draws on the machine\'s battery.',
+].join('\n\n');
+
 const limitsText = (mode) => [
   '## Refusals and pace',
   'A refusal is a tool error, the same shape from every tool. Its text is code: field: reason, then ": retry after N s" when the server knows the wait, then what to do; a second line holds detail and failures as JSON when there are any. The data is {error, field?, reason?, detail?, failures?, retry_after_s?}. Act on the code, and change what field names. A wrong, unknown or wrongly typed argument answers bad_input with field set to its path, for example:\n\n    bad_input: design_id: invalid string: must match pattern /^[a-f0-9]{12}$/',
@@ -172,7 +186,7 @@ export async function makeGuide({ root, mode = 'off', sample }) {
     cargo: [cargoText(mode)],
     mars: [world.mars],
     machines: [world.machines],
-    earthworks: [world.earthworks],
+    earthworks: [world.earthworks, mode === 'open' ? CODE_CONTROL_GUIDE : ''],
     energy: [world.energy, mode === 'open' ? 'To earn your first joule with a charged machine or a bank, see guide topic market.' : ''],
     market: [mode === 'open' ? ECON_GUIDE : ''],
     land: [world.land],

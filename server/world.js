@@ -4883,20 +4883,27 @@ export async function makeWorld(store, providers, {
       }
       const rect = [box[0], box[2], box[3], box[5]], owner = actor.owner.id;
       if (!site.land.mayWork(owner, rect) || owner !== founder && site.land.closedIn(owner, rect).length) refuse(403, 'forbidden');
-      out.push({ site, op: edit.op, spec, rect, owner });
+      out.push({ site, op: edit.op, spec, rect, owner, actorId: actor.id });
     }
     return out;
   }
 
   // Inside a transaction: snapshot every chunk the edits can reach (undone on
   // rollback), apply them, then save and publish the changed chunks per site as
-  // editVoxels does.
-  function v3ApplyVoxels(prepared, time) {
+  // editVoxels does. Also records removed world volume per digging actor so
+  // v3Settle never credits soil without a matching world excavation.
+  const V3_SOIL_DENSITY_KG_M3 = 1500;
+  function v3ApplyVoxels(prepared, time, excavationOut = null) {
     if (!prepared.length) return [];
     for (const { site, rect } of prepared) guardVoxels(site, rect);
     const bySite = new Map();
-    for (const { site, op, spec, owner } of prepared) {
+    for (const { site, op, spec, owner, actorId } of prepared) {
       const result = op === 'dig' ? site.voxels.digRegion(spec, { mayChange: mayChangeFor(site, owner) }) : site.voxels.placeRegion(spec);
+      if (op === 'dig' && excavationOut && actorId) {
+        excavationOut.digActors.add(actorId);
+        const vol = Number.isFinite(result.volume_m3) && result.volume_m3 > 0 ? result.volume_m3 : 0;
+        excavationOut.removedVol.set(actorId, (excavationOut.removedVol.get(actorId) ?? 0) + vol);
+      }
       const count = op === 'dig' ? result.removedCount : result.placedCount;
       if (count > VOXEL_LIMITS.voxels) badInput('voxelEdits', `changes ${count} voxels; at most ${VOXEL_LIMITS.voxels} a call`, { max: VOXEL_LIMITS.voxels });
       if (result.touchedChunks.length > VOXEL_LIMITS.max_chunks_edit) {
@@ -4921,10 +4928,11 @@ export async function makeWorld(store, providers, {
 
   // Inside a transaction: close the thing's plan at the draw's time, take the
   // energy from its battery, meter it, and write the new pose and payload.
-  function v3Settle(draw) {
+  function v3Settle(draw, excavation = null) {
     const original = lookup(draw.thingId), site = siteFor(original.site);
     if (original.site !== draw.siteId) refuse(409, 'wrong_site');
-    const { kind, mJ, ms, t, t0, pos, heading, payload } = draw;
+    const { kind, mJ, ms, t, t0, pos, heading } = draw;
+    let { payload } = draw;
     const cutoff = Math.min(t, cutoffOf(original));
     settleNow(site, original, cutoff);
     const settled = finish(site, original, cutoff);
@@ -4937,6 +4945,15 @@ export async function makeWorld(store, providers, {
       const r = radiusOf(original, model(original.design_id));
       if (!site.land.mayEnter(original.owner.id, nextPos[0], nextPos[1], r) || blockedRoute(site, original, r, nextPos, nextPos, false)) {
         refuse(409, 'blocked');
+      }
+    }
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)
+      && Number.isFinite(payload.soil_kg) && (excavation?.strict || excavation?.digActors?.has(draw.thingId))) {
+      const prevKg = Number.isFinite(end.v3_payload?.soil_kg) ? end.v3_payload.soil_kg : 0;
+      if (payload.soil_kg > prevKg) {
+        const removedVol = excavation.removedVol.get(draw.thingId) ?? 0;
+        const maxKg = Math.round((prevKg + Math.floor(removedVol * V3_SOIL_DENSITY_KG_M3 * 1e4) / 1e4) * 1e4) / 1e4;
+        if (payload.soil_kg > maxKg) payload = { ...payload, soil_kg: maxKg };
       }
     }
     const nextState = {
@@ -5250,7 +5267,10 @@ export async function makeWorld(store, providers, {
        * otherwise the program stops with that reason, the machine where the physics left it.
        */
       failPhysicsStep(machineId, reason, detail = {}, { key } = {}) {
-        if (!PHYSICAL_FAILURES.includes(reason)) badInput('reason', `expected one of ${PHYSICAL_FAILURES.join(', ')}`);
+        // `blocked`, `no_entry`, `no_rights`: the bubble kept trying and the world kept refusing
+        // the machine's pose (or its dig) there; these are ordinary stop reasons.
+        const reasons = [...PHYSICAL_FAILURES, 'blocked', 'no_entry', 'no_rights'];
+        if (!reasons.includes(reason)) badInput('reason', `expected one of ${reasons.join(', ')}`);
         const t = now(), original = physicsSubject(machineId, key, t);
         const { kind, legs } = original.physics;
         const why = { ...(isMap(detail) ? detail : {}), step: kind, target: last(legs).pos };
@@ -5301,8 +5321,9 @@ export async function makeWorld(store, providers, {
         const draw = v3Draw(input, now());
         const prepared = v3Voxels(voxelEdits, () => lookup(draw.thingId));
         const changed = transact(() => {
-          const voxels = v3ApplyVoxels(prepared, draw.t);
-          const settled = v3Settle(draw);
+          const excavation = { digActors: new Set(), removedVol: new Map() };
+          const voxels = v3ApplyVoxels(prepared, draw.t, excavation);
+          const settled = v3Settle(draw, excavation);
           return { thing: settled.thing, spent_mJ: settled.spent_mJ, battery_mJ: settled.battery_mJ, voxels };
         });
         schedule();
@@ -5332,8 +5353,9 @@ export async function makeWorld(store, providers, {
         const voxelTime = draws.reduce((t, draw) => Math.max(t, draw.t), -Infinity);
         const committed = transact(() => {
           // The ground first: a machine refused after it puts every chunk back too.
-          const voxels = v3ApplyVoxels(prepared, Number.isFinite(voxelTime) ? voxelTime : currentNow);
-          const results = draws.map((draw) => v3Settle(draw));
+          const excavation = { digActors: new Set(), removedVol: new Map(), strict: true };
+          const voxels = v3ApplyVoxels(prepared, Number.isFinite(voxelTime) ? voxelTime : currentNow, excavation);
+          const results = draws.map((draw) => v3Settle(draw, excavation));
           return { results, voxels };
         });
         schedule();

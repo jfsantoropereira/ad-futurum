@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import sys
 import time
@@ -12,6 +13,26 @@ from typing import Any, Sequence
 import mujoco
 import numpy as np
 
+from control_program import ControlProgram, ControlProgramError, sanitize_actuate_command
+from dampers import (
+    hash_dampers,
+    init_machine_dampers,
+    restore_dampers,
+    set_machine_dampers,
+    snapshot_dampers,
+)
+from excavation import (
+    ExcavationState,
+    apply_soil_resistance,
+    carve_box_honest,
+    carve_cylinder_honest,
+    ground_height_at_tip,
+    scoop_tip_world_zup,
+    step_machine_excavation,
+    step_scoop_excavation,
+    validate_box_spec,
+    validate_cylinder_spec,
+)
 from lidar import FastLidar
 from mjcf_builder import (
     ActuatorSpec,
@@ -23,9 +44,12 @@ from mjcf_builder import (
     build_terrain_patch,
 )
 from protocol import (
+    ACTUATE_LIMITS,
     CONTROL_MODES,
+    DAMPER_LIMITS,
     DEFAULT_MOTOR_EFFICIENCY,
     PHYSICS_DEFAULTS,
+    REPLAY_ENVELOPE_VERSION,
     ControlFrame,
     actuator_effort_limit,
     decode_control_frame,
@@ -50,6 +74,8 @@ TIP_COS = 0.35                 # body up axis this close to horizontal (about 70
 TIP_SUSTAIN_MS = 500.0         # ... for this long: a bounce is not a tip
 STEER_NAME_HINTS = ("steer", "knuckle", "ackermann")
 STICK_NAME_HINTS = ("stick", "dipper")
+# What `target_dist_m` reads in an adf-ctrl/1 program while the machine has no target.
+NO_TARGET_DIST_M = 1.0e6
 FAILURE_STATUS = {"stalled": "stuck", "high_centered": "stuck", "tipped": "tipped", "browned_out": "browned_out"}
 
 # Manual-drive keys accepted from JSON control (same allowlist as Node's sanitizeControlJson).
@@ -94,6 +120,7 @@ class MachineRuntimeState:
     ckpt_start_waste_heat_j: float = 0.0
     status: str = "ok"
     payload_soil_kg: float = 0.0
+    soil_adjust_kg: float = 0.0
     # Cached MuJoCo IDs
     root_body_id: int = -1
     root_qpos_adr: int = -1
@@ -116,9 +143,11 @@ class MachineRuntimeState:
     lidar_ranges: np.ndarray = field(default_factory=lambda: np.full(32, 30.0, dtype=np.float32))
     lidar_last_sim_ms: float = -1e9
     last_power_w: float = 0.0
-    last_dig_sim_ms: float = -1e9
     contact_flags: int = 0
     obs_seq: int = 0
+    # Track C/D modular state
+    dampers: dict[str, float] = field(default_factory=dict)
+    excavation: ExcavationState = field(default_factory=ExcavationState)
     # Goal telemetry for the current waypoint (a program step's leg)
     goal_reached: bool = False
     failure_reason: str | None = None
@@ -137,6 +166,22 @@ class MachineRuntimeState:
     steer_ref_x: float = 0.0
     steer_base_m: float = 1.0
     steer_max_rad: float = 0.6
+    # Code control (Track E): timed `actuate` command, `adf-ctrl/1` program and its last outputs.
+    # Damper metadata (`damper_meta`) is derived from `spec.dampers` (Track C).
+    battery_capacity_mj: float = 0.0
+    damper_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    drill_joints: list[str] = field(default_factory=list)
+    actuate: dict[str, Any] | None = None
+    program: ControlProgram | None = None
+    program_cmd: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def last_dig_sim_ms(self) -> float:
+        return self.excavation.last_dig_sim_ms
+
+    @last_dig_sim_ms.setter
+    def last_dig_sim_ms(self, value: float) -> None:
+        self.excavation.last_dig_sim_ms = float(value)
 
 
 def build_terrain_patch_from_cfg(tcfg: dict[str, Any], center_adf: Sequence[float]) -> TerrainPatch:
@@ -184,6 +229,29 @@ def _tilt_cos_from_zup_quat(q: Sequence[float]) -> float:
     return 1.0 - 2.0 * (x * x + y * y)
 
 
+def _plain(x: Any) -> Any:
+    """A JSON-safe deep copy (dicts, lists, numbers, bools, strings)."""
+    if isinstance(x, dict):
+        return {str(k): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    return x
+
+
+def _canon(x: Any) -> Any:
+    """Numbers as floats, so a snapshot that went through JSON (where 1.0 may come back as 1)
+    hashes the same."""
+    if isinstance(x, bool) or x is None or isinstance(x, str):
+        return x
+    if isinstance(x, (int, float)):
+        return float(x) + 0.0  # -0.0 comes back from JSON as 0
+    if isinstance(x, dict):
+        return {str(k): _canon(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_canon(v) for v in x]
+    return str(x)
+
+
 class PhysicsBubble:
     """Persistent, arch-pinned MuJoCo 4.1 physics bubble."""
 
@@ -201,6 +269,7 @@ class PhysicsBubble:
         dt_s: float = PHYSICS_DEFAULTS["dt_s"],
         integrator: str = PHYSICS_DEFAULTS["integrator"],
         motor_efficiency: float = DEFAULT_MOTOR_EFFICIENCY,
+        parked: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         self.bubble_id = str(bubble_id)
         self.site = str(site)
@@ -218,6 +287,7 @@ class PhysicsBubble:
             self.terrain,
             dt_s=self.dt_s,
             integrator=self.integrator,
+            parked=parked,
         )
         self.model = self.bundle.model
         self.data = self.bundle.data
@@ -229,6 +299,8 @@ class PhysicsBubble:
         self._init_machines_cfg = [dict(c) for c in machines_cfg]
         self._init_center_adf = (float(center_adf[0]), float(center_adf[1]))
         self._init_terrain_cfg = dict(tcfg)
+        self._init_parked = [dict(p) for p in (parked or []) if isinstance(p, dict)]
+        self.parked_ids = list(self.bundle.parked_ids)
 
         # World-time & tick tracking
         self.t_world_ms = int(t_start_ms)
@@ -278,35 +350,54 @@ class PhysicsBubble:
                 m.actuator_qpos_adrs.append(int(self.model.jnt_qposadr[jid]))
                 m.actuator_gears.append(float(self.model.actuator_gear[act.index, 0]))
 
+            m.dampers = init_machine_dampers(spec)
+            raw_committed = cfg.get("committed_soil_kg", 0.0)
+            if isinstance(raw_committed, (int, float)) and not isinstance(raw_committed, bool) and math.isfinite(float(raw_committed)):
+                m.excavation.committed_soil_kg = max(0.0, float(raw_committed))
             self.machines.append(m)
             self.machines_by_id[spec.machine_id] = m
 
         self._derive_drive_geometry()
+        for m, cfg in zip(self.machines, machines_cfg):
+            self._init_machine_control(m, cfg)
+
+        # Perform initial lidar sweep at t=0 BEFORE capturing Window-0 snapshot/hash
+        # so replay starts with identical lidar ranges and scan cadence.
+        self._refresh_lidar(force=True)
 
         self._pending_voxel_edits: list[dict[str, Any]] = []
         self._window_control_log: list[dict[str, Any]] = []
         self.ckpt_initial_state_hash: str = self.compute_state_hash()
         self._ckpt_initial_snapshot: dict[str, Any] = self.capture_snapshot()
 
-        # Perform initial lidar sweep at t=0
-        self._refresh_lidar(force=True)
+    @property
+    def control_log(self) -> list[dict[str, Any]]:
+        """Alias for current checkpoint window control log."""
+        return self._window_control_log
 
     # ------------------------------------------------------------------
     # State hashing & snapshots (Arch-pinned deterministic replay)
     # ------------------------------------------------------------------
 
     def compute_state_hash(self) -> str:
-        """SHA-256 over qpos, qvel, act, cum_elec_J, cum_waste_heat_J, battery_mJ."""
+        """SHA-256 over qpos, qvel, act, energy accumulators, soil payload, dampers, and excavation state."""
         h = hashlib.sha256()
         h.update(np.ascontiguousarray(self.data.qpos, dtype="<f8").tobytes())
         h.update(np.ascontiguousarray(self.data.qvel, dtype="<f8").tobytes())
         h.update(np.ascontiguousarray(self.data.act, dtype="<f8").tobytes())
-        accum = np.empty((len(self.machines), 3), dtype="<f8")
+        accum = np.empty((len(self.machines), 4), dtype="<f8")
         for i, m in enumerate(self.machines):
             accum[i, 0] = m.cum_elec_j
             accum[i, 1] = m.cum_waste_heat_j
             accum[i, 2] = m.battery_mj
+            accum[i, 3] = m.payload_soil_kg
         h.update(accum.tobytes())
+        for m in self.machines:
+            hash_dampers(h, m.dampers)
+            m.excavation.hash_into(h)
+        control = self._control_state_bytes()
+        if control:
+            h.update(control)
         return f"sha256:{h.hexdigest()}"
 
     def capture_snapshot(self) -> dict[str, Any]:
@@ -336,6 +427,7 @@ class PhysicsBubble:
                     "cum_elec_J": float(m.cum_elec_j),
                     "cum_waste_heat_J": float(m.cum_waste_heat_j),
                     "payload_soil_kg": float(m.payload_soil_kg),
+                    "soil_adjust_kg": float(m.soil_adjust_kg),
                     "status": m.status,
                     "waypoint_adf": list(m.waypoint_adf) if m.waypoint_adf is not None else None,
                     "stock_dig": bool(m.stock_dig),
@@ -349,10 +441,16 @@ class PhysicsBubble:
                     "failure_detail": dict(m.failure_detail),
                     "progress_anchor": list(m.progress_anchor) if m.progress_anchor is not None else None,
                     "tilt_since_ms": float(m.tilt_since_ms),
+                    "dampers": snapshot_dampers(m.dampers),
+                    "excavation": m.excavation.to_dict(),
+                    **self._control_snapshot(m),
+                    "sensors": self._sensor_snapshot(m),
                 }
                 for m in self.machines
             ],
         }
+
+    get_snapshot = capture_snapshot
 
     def restore_snapshot(self, snap: dict[str, Any]) -> None:
         """Restore exact deterministic state from a captured snapshot."""
@@ -360,6 +458,7 @@ class PhysicsBubble:
         self.data.qvel[:] = np.asarray(snap["qvel"], dtype=np.float64)
         if len(snap.get("act", [])) == len(self.data.act):
             self.data.act[:] = np.asarray(snap["act"], dtype=np.float64)
+        self.data.xfrc_applied[:] = 0.0
         self.data.time = float(snap.get("time", 0.0))
         self.sim_time_ms = float(snap.get("sim_time_ms", 0.0))
         self.t_world_ms = int(snap.get("t_world_ms", self.t_world_ms))
@@ -379,6 +478,7 @@ class PhysicsBubble:
             m.ckpt_start_elec_j = m.cum_elec_j
             m.ckpt_start_waste_heat_j = m.cum_waste_heat_j
             m.payload_soil_kg = float(ms.get("payload_soil_kg", 0.0))
+            m.soil_adjust_kg = float(ms.get("soil_adjust_kg", 0.0))
             m.status = ms.get("status", "ok")
             m.waypoint_adf = list(ms["waypoint_adf"]) if ms.get("waypoint_adf") is not None else None
             m.stock_dig = bool(ms.get("stock_dig", False))
@@ -395,6 +495,10 @@ class PhysicsBubble:
             pa = ms.get("progress_anchor")
             m.progress_anchor = [float(v) for v in pa] if isinstance(pa, (list, tuple)) and len(pa) == 4 else None
             m.tilt_since_ms = float(ms.get("tilt_since_ms", -1.0))
+            restore_dampers(self.model, m.spec, m.dampers, ms.get("dampers"))
+            m.excavation.from_dict(ms.get("excavation"))
+            self._restore_control(m, ms)
+            self._restore_sensors(m, ms.get("sensors"), has_excavation=("excavation" in ms))
         mujoco.mj_forward(self.model, self.data)
         if len(snap.get("qacc_warmstart", [])) == len(self.data.qacc_warmstart):
             self.data.qacc_warmstart[:] = np.asarray(snap["qacc_warmstart"], dtype=np.float64)
@@ -462,6 +566,9 @@ class PhysicsBubble:
         m = self.machines_by_id.get(machine_id)
         if m is None:
             raise KeyError(f"Unknown machine {machine_id!r} in bubble {self.bubble_id}")
+        if mode == "program" and not (m.program is not None and m.program.active):
+            raise ValueError("no active control program: upload one with machine_control_program")
+        self._control_mode_changed(m, mode)
         m.control_mode = mode
         if mode == "external_ws":
             # Require a fresh packet within deadman window before moving
@@ -501,6 +608,9 @@ class PhysicsBubble:
             clean.setdefault("scoop_pitch", clean["scoop_curl"])
             del clean["scoop_curl"]
         m.manual_cmd = clean
+        # A live driver's command takes over from a timed actuation.
+        if m.actuate is not None and m.actuate.get("active"):
+            m.actuate["active"] = False
         if _record:
             self._window_control_log.append(
                 {"tick": self.tick, "op": "manual", "machine_id": machine_id, "cmd": dict(m.manual_cmd)}
@@ -554,36 +664,97 @@ class PhysicsBubble:
             m.battery_mj = max(0.0, float(msg["battery_mJ"]))
             if m.battery_mj > 0.0 and m.status == "browned_out":
                 m.status = "ok"
+        if "soil_adjust_target_kg" in msg and msg["soil_adjust_target_kg"] is not None:
+            target = float(msg["soil_adjust_target_kg"])
+            if math.isfinite(target) and target < float(m.soil_adjust_kg) - 1e-9:
+                delta = round(target - float(m.soil_adjust_kg), 4)
+                m.payload_soil_kg = round(max(0.0, float(m.payload_soil_kg) + delta), 4)
+                m.soil_adjust_kg = round(target, 4)
+        elif "payload_soil_delta_kg" in msg and msg["payload_soil_delta_kg"] is not None:
+            delta = float(msg["payload_soil_delta_kg"])
+            if math.isfinite(delta):
+                m.payload_soil_kg = round(max(0.0, float(m.payload_soil_kg) + delta), 4)
+                m.soil_adjust_kg = round(float(m.soil_adjust_kg) + delta, 4)
         if "control_mode" in msg and msg["control_mode"] in CONTROL_MODES:
-            m.control_mode = msg["control_mode"]
+            if msg["control_mode"] != "program" or (m.program is not None and m.program.active):
+                self._control_mode_changed(m, msg["control_mode"])
+                m.control_mode = msg["control_mode"]
+        if _record:
+            ev: dict[str, Any] = {
+                "tick": self.tick,
+                "op": "machine_update",
+                "machine_id": mid,
+                "battery_mJ": m.battery_mj,
+                "control_mode": m.control_mode,
+            }
+            if "soil_adjust_target_kg" in msg and msg["soil_adjust_target_kg"] is not None:
+                target = float(msg["soil_adjust_target_kg"])
+                if math.isfinite(target):
+                    ev["soil_adjust_target_kg"] = target
+            elif "payload_soil_delta_kg" in msg and msg["payload_soil_delta_kg"] is not None:
+                delta = float(msg["payload_soil_delta_kg"])
+                if math.isfinite(delta):
+                    ev["payload_soil_delta_kg"] = delta
+            self._window_control_log.append(ev)
+
+    def set_damping(
+        self,
+        machine_id: str,
+        dampers: dict[str, float],
+        *,
+        _record: bool = True,
+    ) -> dict[str, float]:
+        """The single canonical write path for runtime damper tuning on `model.dof_damping` / `model.tendon_damping`."""
+        m = self.machines_by_id.get(machine_id)
+        if m is None:
+            raise KeyError(f"Unknown machine {machine_id!r} in bubble {self.bubble_id}")
+        if not isinstance(dampers, dict) or not dampers:
+            raise ValueError("dampers: non-empty object mapping damper_id -> damping required")
+        if len(dampers) > ACTUATE_LIMITS["max_dampers_per_call"]:
+            raise ValueError(f"dampers: max {ACTUATE_LIMITS['max_dampers_per_call']} entries")
+        clean: dict[str, float] = {}
+        for did, v in dampers.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                raise ValueError(f"dampers.{did}: finite number >= 0 required")
+            clean[str(did)] = float(v)
+        applied = set_machine_dampers(self.model, m.spec, m.dampers, clean)
         if _record:
             self._window_control_log.append(
                 {
                     "tick": self.tick,
-                    "op": "machine_update",
-                    "machine_id": mid,
-                    "battery_mJ": m.battery_mj,
-                    "control_mode": m.control_mode,
+                    "op": "set_damping",
+                    "machine_id": machine_id,
+                    "dampers": dict(applied),
                 }
             )
+        return dict(applied)
 
     def apply_voxel_edit(self, edit: dict[str, Any], *, _record: bool = True) -> bool:
-        """Apply incoming server->worker `bubble_voxel_edit` to live terrain heightfield."""
+        """Apply incoming server->worker `bubble_voxel_edit` to live terrain heightfield & SDF dug tracker."""
         op = edit.get("op")
-        spec = edit.get("spec") or {}
-        if "min" not in spec or "max" not in spec:
+        spec = edit.get("spec")
+        if not isinstance(spec, dict):
             return False
         changed = False
-        dug = False
-        if op == "dig":
-            changed = self.terrain.carve_box_adf(spec["min"], spec["max"])
-            dug = self._record_sdf_dig(spec["min"], spec["max"])
-        elif op == "place":
-            changed = self.terrain.place_box_adf(spec["min"], spec["max"])
-        if changed:
-            self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
-        if changed or dug:
-            self.terrain_patch_hash = self.terrain.compute_hash()
+        if spec.get("shape") == "cylinder" and op == "dig":
+            cyl = validate_cylinder_spec(spec)
+            if cyl is None:
+                return False
+            _, changed, _ = carve_cylinder_honest(self, *cyl)
+        else:
+            box = validate_box_spec(spec)
+            if box is None:
+                return False
+            bmin, bmax = box
+            if op == "dig":
+                _, changed, _ = carve_box_honest(self, bmin, bmax)
+            elif op == "place":
+                changed = self.terrain.place_box_adf(bmin, bmax)
+                if changed:
+                    self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
+                    self.terrain_patch_hash = self.terrain.compute_hash()
+            else:
+                return False
         if _record:
             self._window_control_log.append({"tick": self.tick, "op": "voxel_edit", "edit": edit})
         return changed
@@ -624,6 +795,8 @@ class PhysicsBubble:
             wheel_bodies: list[int] = []
             candidates_steer: list[tuple[int, int, float, float, str]] = []
             for idx, act in enumerate(m.spec.actuators):
+                if act.role == "drill":
+                    continue
                 jid = int(self.model.actuator_trnid[act.index, 0])
                 if int(self.model.jnt_type[jid]) != hinge:
                     continue
@@ -781,10 +954,15 @@ class PhysicsBubble:
             elif act.role == "wheel_r":
                 targets[idx] = w_right
             elif act.role == "arm_boom":
-                # Lower boom into regolith when digging, carry stowed otherwise
-                targets[idx] = 0.72 if dig_active else -0.35
+                # Lower boom so scoop cutting edge cleanly breaches >= 3 cm below surface while boom clears ground
+                targets[idx] = 0.58 if dig_active else -0.35
             elif act.role == "arm_scoop":
-                targets[idx] = 0.35 if dig_active else -0.45
+                targets[idx] = 0.25 if dig_active else -0.45
+            elif act.role == "drill":
+                if dig_active:
+                    targets[idx] = 6.0 if act.mode == "velocity" else (0.5 * act.max_effort if act.mode == "effort" else 0.0)
+                else:
+                    targets[idx] = 0.0
             elif act.mode == "position" and any(h in name for h in STICK_NAME_HINTS):
                 targets[idx] = 0.45 if dig_active else 0.0
         return targets, dig_active
@@ -859,13 +1037,14 @@ class PhysicsBubble:
         m.failure_detail = detail
         m.progress_anchor = None
 
-    def _compute_manual_drive_targets(self, m: MachineRuntimeState) -> tuple[list[float], bool]:
-        throttle = max(-1.0, min(1.0, float(m.manual_cmd.get("throttle", 0.0))))
-        steer = max(-1.0, min(1.0, float(m.manual_cmd.get("steer", 0.0))))
-        arm_pitch = float(m.manual_cmd.get("arm_pitch", -0.30))
-        scoop_pitch = float(m.manual_cmd.get("scoop_pitch", m.manual_cmd.get("scoop_curl", -0.30)))
-        dig_active = bool(m.manual_cmd.get("dig", 0.0) > 0.5)
-        braking = bool(m.manual_cmd.get("brake", 0.0) > 0.5)
+    def _compute_manual_drive_targets(self, m: MachineRuntimeState, cmd: dict[str, Any] | None = None) -> tuple[list[float], bool]:
+        cmd = m.manual_cmd if cmd is None else cmd
+        throttle = max(-1.0, min(1.0, float(cmd.get("throttle", 0.0))))
+        steer = max(-1.0, min(1.0, float(cmd.get("steer", 0.0))))
+        arm_pitch = float(cmd.get("arm_pitch", -0.30))
+        scoop_pitch = float(cmd.get("scoop_pitch", cmd.get("scoop_curl", -0.30)))
+        dig_active = bool(float(cmd.get("dig", 0.0)) > 0.5)
+        braking = bool(float(cmd.get("brake", 0.0)) > 0.5)
 
         # Brake holds the wheels at zero speed; the arm keeps following its command.
         v_lin = 0.0 if braking else throttle * 2.5
@@ -907,9 +1086,11 @@ class PhysicsBubble:
             elif act.role == "wheel_r":
                 targets[idx] = w_right
             elif act.role == "arm_boom":
-                targets[idx] = 0.72 if dig_active else arm_pitch
+                targets[idx] = 0.58 if dig_active else arm_pitch
             elif act.role == "arm_scoop":
-                targets[idx] = 0.35 if dig_active else scoop_pitch
+                targets[idx] = 0.25 if dig_active else scoop_pitch
+            elif act.role == "drill":
+                targets[idx] = 10.0 if dig_active else 0.0
             elif act.mode == "position" and any(h in name for h in STICK_NAME_HINTS):
                 targets[idx] = 0.45 if dig_active else 0.5 * arm_pitch
         return targets, dig_active
@@ -942,7 +1123,13 @@ class PhysicsBubble:
 
         if m.control_mode == "manual_drive":
             m.status = "tipped" if tipped else "ok"
+            if m.actuate is not None and m.actuate.get("active"):
+                return self._compute_command_targets(m, m.actuate.get("cmd") or {})
             return self._compute_manual_drive_targets(m)
+
+        if m.control_mode == "program":
+            m.status = "tipped" if tipped else "ok"
+            return self._compute_command_targets(m, m.program_cmd)
 
         # Default: stock_firmware. A machine that has physically failed its goal holds where it is.
         m.status = "tipped" if tipped else "ok"
@@ -965,73 +1152,39 @@ class PhysicsBubble:
         return v
 
     def _check_voxel_excavation(self, m: MachineRuntimeState, dig_active: bool) -> None:
-        if not dig_active or m.scoop_body_id < 0:
-            return
-        # Rate-limit excavation bites to ~4 Hz per machine to keep checkpoint edits compact
-        if self.sim_time_ms - m.last_dig_sim_ms < 250.0:
-            return
-        scoop_pos = self.data.xpos[m.scoop_body_id]
-        scoop_rot = self.data.xmat[m.scoop_body_id].reshape(3, 3)
-        # Transform scoop cutting edge tip into world Z-up frame
-        scoop_tip_zup = scoop_pos + scoop_rot @ np.array([0.36, 0.0, -0.12], dtype=np.float64)
-        tx, ty = float(scoop_tip_zup[0]), float(scoop_tip_zup[1])
-        if self.terrain.sdf_owned_zup(tx, ty):
-            # The heightfield is pushed down here; the ground is the SDF mesh under the tip, or
-            # lower where this session has already bitten it.
-            ground_z = self._sdf_ground_at(scoop_tip_zup)
-            if ground_z is None:
-                return
-        else:
-            ground_z = self.terrain.sample_height_zup(tx, ty)
-        clearance = float(scoop_tip_zup[2]) - ground_z
-        if clearance > 0.14:
-            return
-
-        # Excavate a 0.5m x bite_depth x 0.5m regolith bite in ADF Y-up coordinates
-        scoop_adf = zup_vec_to_adf(scoop_tip_zup)
-        bite_depth = min(0.22, max(0.08, 0.16 - clearance))
-        half_w = 0.25
-        y_top = ground_z + 0.05
-        y_bot = ground_z - bite_depth
-        bmin = [round(scoop_adf[0] - half_w, 3), round(y_bot, 3), round(scoop_adf[2] - half_w, 3)]
-        bmax = [round(scoop_adf[0] + half_w, 3), round(y_top, 3), round(scoop_adf[2] + half_w, 3)]
-
-        # machine_id names the actor whose land rights the server checks the bite against.
-        edit = {"op": "dig", "spec": {"shape": "box", "min": bmin, "max": bmax}, "machine_id": m.spec.machine_id}
-        carved = self.terrain.carve_box_adf(bmin, bmax)
-        if carved:
-            self.model.hfield_data[:] = self.terrain.normalized_hfield_data()
-        if self._record_sdf_dig(bmin, bmax) or carved:
-            self.terrain_patch_hash = self.terrain.compute_hash()
-        self._pending_voxel_edits.append(edit)
-        # Mars regolith bulk density ~1500 kg/m^3 -> small scoop bite ~2.5-6 kg
-        vol_m3 = (2.0 * half_w) * (2.0 * half_w) * bite_depth * 0.12
-        m.payload_soil_kg += round(vol_m3 * 1500.0, 4)
-        m.last_dig_sim_ms = self.sim_time_ms
+        step_scoop_excavation(self, m, dig_active)
 
     _STATIC_GROUP = np.array([0, 1, 0, 0, 0, 0], dtype=np.uint8)
     _RAY_NUDGES = ((0.0, 0.0), (1.3e-3, 0.7e-3), (-0.9e-3, 1.1e-3), (0.6e-3, -1.4e-3))
 
     def _ray_ground(self, x: float, y: float, z_from: float, max_drop: float) -> float | None:
-        """Height of the first static group-1 surface (SDF piece, rock, box) below (x, y, z_from), or None.
-
-        Lattice points sit exactly on Surface Nets quad diagonals, and a ray straight down the
-        shared edge of two convex pieces can slip between them, so a miss is retried a hair
-        to the side (fixed offsets: deterministic).
-        """
+        """Height of the first static group-1 terrain surface (SDF piece / heightfield, skipping rocks) below (x, y, z_from)."""
         vec = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         gid = np.zeros(1, dtype=np.int32)
+        z_floor = z_from - max_drop
         for ox, oy in self._RAY_NUDGES:
-            pnt = np.array([x + ox, y + oy, z_from], dtype=np.float64)
-            dist = mujoco.mj_ray(self.model, self.data, pnt, vec, self._STATIC_GROUP, 1, -1, gid)
-            if 0.0 <= dist <= max_drop:
-                return float(z_from - dist)
+            cur_z = z_from
+            for _ in range(16):
+                rem = cur_z - z_floor
+                if rem <= 1e-6:
+                    break
+                pnt = np.array([x + ox, y + oy, cur_z], dtype=np.float64)
+                dist = mujoco.mj_ray(self.model, self.data, pnt, vec, self._STATIC_GROUP, 1, -1, gid)
+                if not (0.0 <= dist <= rem):
+                    break
+                hit_z = float(cur_z - dist)
+                hit_gid = int(gid[0])
+                gname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, hit_gid) or ""
+                if gname.startswith("rock_") or gname.startswith("parked_"):
+                    cur_z = hit_z - 1e-3
+                    continue
+                return hit_z
         return None
 
     def _sdf_ground_at(self, tip_zup: np.ndarray) -> float | None:
         """Ground under a point in SDF-owned columns: the mesh, lowered by bites already taken."""
         x, y = float(tip_zup[0]), float(tip_zup[1])
-        g = self._ray_ground(x, y, float(tip_zup[2]) + 0.2, 2.2)
+        g = self._ray_ground(x, y, float(tip_zup[2]) + 0.5, 2.5)
         if g is None:
             return None
         dug = self.terrain.sdf_dug_m
@@ -1111,8 +1264,12 @@ class PhysicsBubble:
                         m.contact_flags |= 2  # scoop contact
                     if b1 == m.root_body_id or b2 == m.root_body_id:
                         m.contact_flags |= 4  # chassis body contact
+                    if b1 != 0 and b2 != 0 and not (b1 in m.link_body_ids and b2 in m.link_body_ids):
+                        m.contact_flags |= 8  # another vehicle (live or a parked proxy)
         for m, bodies in zip(self.machines, touching):
             m.wheel_ground_contacts = len(bodies)
+            if m.excavation.scoop_breached or m.excavation.drill_active:
+                m.contact_flags |= 2  # tool ground-breach contact
 
     def _refresh_lidar(self, *, force: bool = False) -> None:
         lidar_period_ms = 1000.0 / PHYSICS_DEFAULTS["lidar_hz"]  # 50 ms = 20 Hz
@@ -1182,10 +1339,17 @@ class PhysicsBubble:
                     cmd = max(act.limits_si[0], min(act.limits_si[1], cmd))
                 self.data.ctrl[ai] = cmd
 
+        # 1b. Apply smooth bounded resistive soil forces & drill cutting torque (Track D)
+        apply_soil_resistance(self)
+
         # 2. Step MuJoCo 4.1 under implicitfast
         mujoco.mj_step(self.model, self.data)
         self.substep_count += 1
         self.sim_time_ms = self.substep_count * self.dt_s * 1000.0
+        if any(m.spec.scoop is not None or m.spec.drills for m in self.machines):
+            mujoco.mj_kinematics(self.model, self.data)
+            mujoco.mj_comPos(self.model, self.data)
+            mujoco.mj_comVel(self.model, self.data)
 
         # 3. Exact actuator-space energy & waste heat integration (H2, H4)
         v_next = self._read_actuator_velocities()
@@ -1234,18 +1398,480 @@ class PhysicsBubble:
                 m.status = "browned_out"
                 dig_active = False
 
-            self._check_voxel_excavation(m, dig_active)
+            step_machine_excavation(self, m, dig_active, powered=(m.battery_mj > 0.0))
 
     def step_control_tick(self) -> None:
         """Advance one 50 Hz control tick (5 x 250 Hz MuJoCo substeps = 20 ms)."""
+        self._control_tick_start()
         for _ in range(self.substeps_per_tick):
             self.step_substep()
         self.tick += 1
         self.t_world_ms += int(round(self.substeps_per_tick * self.dt_s * 1000.0))
+        if not any(m.spec.scoop is not None or m.spec.drills for m in self.machines):
+            mujoco.mj_kinematics(self.model, self.data)
+            mujoco.mj_comPos(self.model, self.data)
+            mujoco.mj_comVel(self.model, self.data)
         self._update_contact_flags()
         for m in self.machines:
             self._update_goal_progress(m)
         self._refresh_lidar(force=False)
+
+    # ------------------------------------------------------------------
+    # Code control (Track E): telemetry, timed actuation, dampers, adf-ctrl/1 programs.
+    # Parsing and evaluation live in control_program.py; these are the bubble's hooks.
+    # ------------------------------------------------------------------
+
+    DRILL_MAX_RAD_S = 4.0 * math.pi  # 120 rpm at drill_speed 1
+
+    def _machine(self, machine_id: str) -> MachineRuntimeState:
+        m = self.machines_by_id.get(machine_id)
+        if m is None:
+            raise KeyError(f"Unknown machine {machine_id!r} in bubble {self.bubble_id}")
+        return m
+
+    def _init_machine_control(self, m: MachineRuntimeState, cfg: dict[str, Any]) -> None:
+        """Battery capacity, damper metadata, and the control state a handoff carries (`cfg.control`)."""
+        cap = cfg.get("battery_capacity_mJ")
+        m.battery_capacity_mj = float(cap) if isinstance(cap, (int, float)) and math.isfinite(float(cap)) and cap > 0 else m.battery_mj
+        p = m.spec.prefix
+        meta: dict[str, dict[str, Any]] = {}
+        for d in getattr(m.spec, "dampers", ()):
+            meta[d.damper_id] = {
+                "dofs": [d.dof_adr] if d.mode == "joint" and d.dof_adr >= 0 else [],
+                "tendons": [d.tendon_id] if d.mode == "tendon" and d.tendon_id >= 0 else [],
+                "default": float(d.default_damping),
+                "min": float(d.min_damping),
+                "max": float(d.max_damping),
+            }
+        m.damper_meta = meta
+        drills: list[str] = []
+        for ds in getattr(m.spec, "drills", ()):
+            jid = ds.joint_name[len(p):] if ds.joint_name.startswith(p) else ds.joint_name
+            if jid not in drills:
+                drills.append(jid)
+        if not drills:
+            design = cfg.get("design") if isinstance(cfg.get("design"), dict) else {}
+            for comp in design.get("components") or ():
+                if isinstance(comp, dict) and comp.get("type") == "drill" and isinstance(comp.get("joint"), str):
+                    if comp["joint"] not in drills:
+                        drills.append(comp["joint"])
+        m.drill_joints = drills
+        ctl = cfg.get("control")
+        if not isinstance(ctl, dict):
+            if m.control_mode == "program":
+                m.control_mode = "brake_hold"
+            return
+        if isinstance(ctl.get("dampers"), dict):
+            known = {k: v for k, v in ctl["dampers"].items() if k in meta and isinstance(v, (int, float))}
+            if known:
+                self.set_damping(m.spec.machine_id, known, _record=False)
+        prog = ctl.get("program")
+        if isinstance(prog, dict):
+            try:
+                restored = ControlProgram.from_snapshot(prog)
+            except (ControlProgramError, TypeError, ValueError):
+                restored = None
+            if restored is not None:
+                m.program = restored
+                if restored.active:
+                    m.control_mode = "program"
+        act = ctl.get("actuate")
+        if isinstance(act, dict) and isinstance(act.get("cmd"), dict):
+            remaining = act.get("remaining_ms")
+            if isinstance(remaining, (int, float)) and remaining > 0:
+                m.actuate = {"active": True, "deadline_sim_ms": float(int(remaining)), "cmd": dict(act["cmd"])}
+                m.control_mode = "manual_drive"
+        if m.control_mode == "program" and not (m.program is not None and m.program.active):
+            m.control_mode = "brake_hold"
+
+    def _control_mode_changed(self, m: MachineRuntimeState, mode: str) -> None:
+        """Another mode takes over: a running program stops, a timed actuation is cancelled."""
+        if mode != "program" and m.program is not None and m.program.active:
+            m.program.stop("mode_change")
+            m.program_cmd = {}
+        if mode != "manual_drive" and m.actuate is not None and m.actuate.get("active"):
+            m.actuate["active"] = False
+
+    def _actuator_slot_by_joint(self, m: MachineRuntimeState) -> dict[str, int]:
+        p = m.spec.prefix
+        out: dict[str, int] = {}
+        for idx, act in enumerate(m.spec.actuators):
+            jid = act.joint_name[len(p):] if act.joint_name.startswith(p) else act.joint_name
+            out[jid] = idx
+        return out
+
+    def _check_refs(self, m: MachineRuntimeState, joint_ids: Sequence[str], damper_ids: Sequence[str]) -> None:
+        slots = self._actuator_slot_by_joint(m)
+        bad_j = sorted(j for j in joint_ids if j not in slots)
+        bad_d = sorted(d for d in damper_ids if d not in m.damper_meta)
+        errs = [f"joint_targets.{j}: no actuated joint with this id" for j in bad_j]
+        errs += [f"dampers.{d}: no damper component with this id" for d in bad_d]
+        if errs:
+            raise ValueError("; ".join(errs))
+
+    def _compute_command_targets(self, m: MachineRuntimeState, cmd: dict[str, Any]) -> tuple[list[float], bool]:
+        """Targets for an actuate or program command: the manual-drive mapping, then drills and
+        per-joint targets on top (each clamped to the joint's limits in step_substep)."""
+        targets, dig_active = self._compute_manual_drive_targets(m, cmd)
+        drills = m.drill_joints
+        slots = self._actuator_slot_by_joint(m) if (drills or cmd.get("joint_targets")) else {}
+        if drills:
+            on = bool(cmd.get("drill", False))
+            speed = float(cmd.get("drill_speed", 1.0)) if on else 0.0
+            for jid in drills:
+                idx = slots.get(jid)
+                if idx is None:
+                    continue
+                act = m.spec.actuators[idx]
+                if act.mode == "velocity":
+                    targets[idx] = speed * self.DRILL_MAX_RAD_S
+                elif act.mode == "effort":
+                    targets[idx] = speed * act.max_effort
+        for jid, value in (cmd.get("joint_targets") or {}).items():
+            idx = slots.get(jid)
+            if idx is not None:
+                targets[idx] = float(value)
+        return targets, dig_active
+
+    # -- timed actuation -------------------------------------------------
+
+    def set_actuate_command(self, machine_id: str, cmd: dict[str, Any], *, _record: bool = True) -> dict[str, Any]:
+        """Drive a machine directly for `duration_s` of simulation time, then hold it (brake_hold).
+
+        Dampers in the command go through set_damping (its own canonical `set_damping` log op);
+        the `actuate` op carries the rest. A command that holds only dampers moves nothing.
+        """
+        m = self._machine(machine_id)
+        clean = sanitize_actuate_command(cmd)
+        dampers = clean.pop("dampers", None)
+        duration_s = float(clean.pop("duration_s"))
+        self._check_refs(m, list((clean.get("joint_targets") or {}).keys()), list((dampers or {}).keys()))
+        applied = self.set_damping(machine_id, dampers, _record=_record) if dampers else {}
+        if not clean:
+            return {"active": bool(m.actuate and m.actuate.get("active")), "dampers": applied}
+        if m.program is not None and m.program.active:
+            m.program.stop("actuate")
+            m.program_cmd = {}
+        deadline = self.sim_time_ms + int(round(duration_s * 1000.0))
+        m.actuate = {"active": True, "deadline_sim_ms": float(deadline), "cmd": clean}
+        m.control_mode = "manual_drive"
+        if _record:
+            self._window_control_log.append(
+                {"tick": self.tick, "op": "actuate", "machine_id": machine_id, "cmd": {**clean, "duration_s": duration_s}}
+            )
+        return {"active": True, "deadline_sim_ms": float(deadline), "duration_s": duration_s, "cmd": dict(clean), "dampers": applied}
+
+    # -- adf-ctrl/1 programs ---------------------------------------------
+
+    def set_control_program(self, machine_id: str, program: dict[str, Any], *, _record: bool = True) -> dict[str, Any]:
+        """Install an `adf-ctrl/1` program and switch the machine to `program` mode."""
+        m = self._machine(machine_id)
+        prog = ControlProgram(program)
+        joints: set[str] = set()
+        dampers: set[str] = set()
+        for st in prog.source["states"].values():
+            outs = st.get("outputs") or {}
+            joints.update((outs.get("joint_targets") or {}).keys())
+            dampers.update((outs.get("dampers") or {}).keys())
+        self._check_refs(m, sorted(joints), sorted(dampers))
+        if m.actuate is not None and m.actuate.get("active"):
+            m.actuate["active"] = False
+        m.program = prog
+        m.program_cmd = {}
+        m.control_mode = "program"
+        if _record:
+            self._window_control_log.append(
+                {"tick": self.tick, "op": "program_set", "machine_id": machine_id, "program": prog.source}
+            )
+        return prog.runtime_state()
+
+    def stop_control_program(self, machine_id: str, *, _record: bool = True) -> dict[str, Any] | None:
+        """Stop the machine's program (if any) and hold it where it is."""
+        m = self._machine(machine_id)
+        if m.program is not None and m.program.active:
+            m.program.stop("stopped")
+        if m.control_mode == "program":
+            m.control_mode = "brake_hold"
+        m.program_cmd = {}
+        if _record:
+            self._window_control_log.append({"tick": self.tick, "op": "program_stop", "machine_id": machine_id})
+        return m.program.runtime_state() if m.program is not None else None
+
+    def _control_tick_start(self) -> None:
+        """Once per 50 Hz tick, before stepping: expire actuations, run one tick of each program."""
+        for m in self.machines:
+            a = m.actuate
+            if a is not None and a.get("active") and self.sim_time_ms >= float(a["deadline_sim_ms"]) - 1e-9:
+                a["active"] = False
+                if m.control_mode == "manual_drive":
+                    m.control_mode = "brake_hold"
+            if m.control_mode != "program":
+                continue
+            prog = m.program
+            out = prog.step(self._program_vars(m)) if prog is not None else None
+            if out is None:
+                m.control_mode = "brake_hold"
+                m.program_cmd = {}
+                continue
+            dm = out.pop("dampers", None)
+            if dm:
+                meta = m.damper_meta
+                changed = {k: v for k, v in dm.items() if k in meta and m.dampers.get(k) != min(meta[k]["max"], max(meta[k]["min"], v))}
+                if changed:
+                    # Program outputs replay identically, so this write is not logged.
+                    self.set_damping(m.spec.machine_id, changed, _record=False)
+            m.program_cmd = out
+
+    # -- telemetry -------------------------------------------------------
+
+    def _drill_commanded(self, m: MachineRuntimeState) -> bool:
+        """Until excavation state reports it, a drill is active while its command runs it."""
+        if not m.drill_joints:
+            return False
+        if m.control_mode == "program":
+            return bool(m.program_cmd.get("drill"))
+        a = m.actuate
+        return bool(m.control_mode == "manual_drive" and a is not None and a.get("active") and (a.get("cmd") or {}).get("drill"))
+
+    def _scoop_clearance(self, m: MachineRuntimeState) -> float | None:
+        if m.spec.scoop is not None and m.spec.scoop.body_id >= 0:
+            tip = scoop_tip_world_zup(self.data, m.spec.scoop)
+            ground = ground_height_at_tip(self, tip)
+            if ground is None:
+                return None
+            return float(tip[2]) - float(ground)
+        if m.scoop_body_id < 0:
+            return None
+        pos = self.data.xpos[m.scoop_body_id]
+        ground = ground_height_at_tip(self, pos)
+        if ground is None:
+            return None
+        return float(pos[2]) - float(ground)
+
+    def _telemetry_core(self, m: MachineRuntimeState) -> dict[str, Any]:
+        """Kinematics, contacts, energy, lidar, excavation and target, fresh from `self.data`."""
+        d = self.data
+        ra, va = m.root_qpos_adr, m.root_qvel_adr
+        pos_zup = d.qpos[ra: ra + 3]
+        quat = d.qpos[ra + 3: ra + 7]
+        vel_zup = d.qvel[va: va + 3]
+        rot = d.xmat[m.root_body_id].reshape(3, 3)
+        ang_world = rot @ np.asarray(d.qvel[va + 3: va + 6], dtype=np.float64)
+        x, y, z = (float(v) for v in zup_vec_to_adf(pos_zup))
+        vx, vy, vz = (float(v) for v in zup_vec_to_adf(vel_zup))
+        yaw = _yaw_from_zup_quat(quat)
+        tilt_cos = max(-1.0, min(1.0, _tilt_cos_from_zup_quat(quat)))
+        ranges = [float(r) for r in m.lidar_ranges]
+        n = len(ranges)
+
+        def sector(center: int) -> float:
+            if n == 0:
+                return 30.0
+            half = max(1, n // 10)
+            return min(ranges[(center + k) % n] for k in range(-half, half + 1))
+
+        exc = m.excavation
+        clearance: float | None = None
+        breached = False
+        if m.spec.scoop is not None or m.scoop_body_id >= 0:
+            # Prefer fresh geometry-derived clearance from self.data; fall back to excavation state.
+            clearance = self._scoop_clearance(m)
+            if clearance is None and math.isfinite(exc.scoop_clearance_m):
+                clearance = float(exc.scoop_clearance_m)
+            breached = bool(exc.scoop_breached) or (clearance is not None and clearance <= -0.03)
+        drill_depth_m = float(exc.drill_depth_m) if math.isfinite(exc.drill_depth_m) else 0.0
+        drill_active = bool(exc.drill_active) or self._drill_commanded(m)
+        target = None
+        if m.program is not None and m.program.target is not None:
+            target = list(m.program.target)
+        elif m.waypoint_adf is not None:
+            target = [float(m.waypoint_adf[0]), float(m.waypoint_adf[1])]
+        dist = bearing = None
+        if target is not None:
+            dx, dz = target[0] - x, target[1] - z
+            dist = math.hypot(dx, dz)
+            # Relative bearing, + to the right (the sign `steer` turns towards).
+            bearing = -math.degrees(_wrap_angle(math.atan2(-dz, dx) - yaw)) if dist > 1e-9 else 0.0
+        cap = m.battery_capacity_mj if m.battery_capacity_mj > 0 else max(m.battery_mj, 1.0)
+        return {
+            "pos": [x, y, z],
+            "vel": [vx, vy, vz],
+            "speed_mps": math.hypot(float(vel_zup[0]), float(vel_zup[1])),
+            "heading_deg": math.degrees(yaw),
+            "tilt_deg": math.degrees(math.acos(tilt_cos)),
+            "yaw_rate_deg_s": math.degrees(float(ang_world[2])),
+            "wheel_contacts": int(m.wheel_ground_contacts),
+            "chassis_contact": bool(m.chassis_ground_contact),
+            "contact_flags": int(m.contact_flags),
+            "battery_mJ": float(m.battery_mj),
+            "battery_frac": max(0.0, min(1.0, m.battery_mj / cap)),
+            "power_w": float(m.last_power_w),
+            "payload_soil_kg": round(float(m.excavation.committed_soil_kg) + float(m.payload_soil_kg), 4),
+            "lidar_min_m": min(ranges) if ranges else 30.0,
+            "lidar_front_m": sector(0),
+            "lidar_left_m": sector(n // 4),
+            "lidar_rear_m": sector(n // 2),
+            "lidar_right_m": sector(3 * n // 4),
+            "lidar_ranges_m": ranges,
+            "scoop_clearance_m": clearance,
+            "scoop_breached": bool(breached),
+            "drill_depth_m": drill_depth_m,
+            "drill_active": bool(drill_active),
+            "target_x": target[0] if target else None,
+            "target_z": target[1] if target else None,
+            "target_dist_m": dist,
+            "target_bearing_deg": bearing,
+        }
+
+    def _program_vars(self, m: MachineRuntimeState) -> dict[str, float]:
+        """The tick-start values an `adf-ctrl/1` expression reads (all finite floats)."""
+        c = self._telemetry_core(m)
+        x, y, z = c["pos"]
+        vx, vy, vz = c["vel"]
+        num = lambda v, default=0.0: float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else default  # noqa: E731
+        return {
+            "x": x, "y": y, "z": z, "vx": vx, "vy": vy, "vz": vz,
+            "speed_mps": c["speed_mps"], "heading_deg": c["heading_deg"], "tilt_deg": c["tilt_deg"],
+            "yaw_rate_deg_s": c["yaw_rate_deg_s"],
+            "wheel_contacts": float(c["wheel_contacts"]), "chassis_contact": 1.0 if c["chassis_contact"] else 0.0,
+            "contact_flags": float(c["contact_flags"]),
+            "battery_frac": c["battery_frac"], "power_w": c["power_w"], "payload_soil_kg": c["payload_soil_kg"],
+            "lidar_min_m": c["lidar_min_m"], "lidar_front_m": c["lidar_front_m"], "lidar_left_m": c["lidar_left_m"],
+            "lidar_right_m": c["lidar_right_m"], "lidar_rear_m": c["lidar_rear_m"],
+            # No scoop: a clearance no rule will mistake for touching the ground.
+            "scoop_clearance_m": num(c["scoop_clearance_m"], 99.0),
+            "scoop_breached": 1.0 if c["scoop_breached"] else 0.0,
+            "drill_depth_m": c["drill_depth_m"], "drill_active": 1.0 if c["drill_active"] else 0.0,
+            # No target: the machine's own position, a distance no arrival rule mistakes for
+            # being there (NO_TARGET_DIST_M), bearing 0.
+            "target_x": num(c["target_x"], x), "target_z": num(c["target_z"], z),
+            "target_dist_m": num(c["target_dist_m"], NO_TARGET_DIST_M), "target_bearing_deg": num(c["target_bearing_deg"]),
+        }
+
+    def get_machine_telemetry(self, machine_id: str) -> dict[str, Any]:
+        """Full live telemetry of one machine, computed now from `self.data` (never a cached pose)."""
+        m = self._machine(machine_id)
+        d = self.data
+        c = self._telemetry_core(m)
+        p = m.spec.prefix
+        joints: dict[str, dict[str, float]] = {}
+        actuators: list[dict[str, Any]] = []
+        for idx, act in enumerate(m.spec.actuators):
+            jid = act.joint_name[len(p):] if act.joint_name.startswith(p) else act.joint_name
+            q = float(d.qpos[m.actuator_qpos_adrs[idx]])
+            qd = float(d.qvel[m.actuator_dof_adrs[idx]])
+            joints[jid] = {"q": q, "qd": qd}
+            force = float(d.actuator_force[act.index])
+            vel = m.actuator_gears[idx] * qd
+            actuators.append({
+                "slot": idx, "joint_id": jid, "mode": act.mode, "role": act.role,
+                "ctrl": float(d.ctrl[act.index]), "effort": force, "velocity": vel,
+                "power_w": abs(force * vel), "max_effort": float(act.max_effort), "power_limit_w": float(act.power_w),
+            })
+        a = m.actuate
+        active = bool(a is not None and a.get("active"))
+        remaining = max(0.0, (float(a["deadline_sim_ms"]) - self.sim_time_ms) / 1000.0) if active else 0.0
+        prog = m.program
+        return {
+            "machine_id": machine_id,
+            "bubble_id": self.bubble_id,
+            "sim_time_ms": float(self.sim_time_ms),
+            "t_world_ms": int(self.t_world_ms),
+            "tick": int(self.tick),
+            "control_mode": m.control_mode,
+            "status": m.status,
+            **c,
+            "joints": joints,
+            "actuators": actuators,
+            "dampers": snapshot_dampers(m.dampers),
+            "actuate": {"active": active, "remaining_s": remaining, **({"cmd": dict(a["cmd"])} if active else {})},
+            "program": {
+                "active": bool(prog.active), "state": prog.state, "tick": int(prog.tick), "t_s": prog.t_s,
+                "state_t_s": prog.state_t_s, "vars": dict(prog.vars), "terminal": bool(prog.terminal),
+                "stopped_reason": prog.stopped_reason, "outputs": _plain(m.program_cmd) if prog.active else {},
+            } if prog is not None else {"active": False, "state": None, "tick": 0, "vars": {}, "terminal": False, "stopped_reason": None},
+            "goal": {"waypoint": list(m.waypoint_adf) if m.waypoint_adf is not None else None,
+                     "goal_reached": bool(m.goal_reached), "failure_reason": m.failure_reason},
+        }
+
+    # -- snapshot, hash, receipts ----------------------------------------
+
+    def _control_snapshot(self, m: MachineRuntimeState) -> dict[str, Any]:
+        return {
+            "actuate": _plain(m.actuate) if m.actuate is not None else None,
+            "program": m.program.to_snapshot() if m.program is not None else None,
+            "program_cmd": _plain(m.program_cmd),
+        }
+
+    def _sensor_snapshot(self, m: MachineRuntimeState) -> dict[str, Any]:
+        """Readings cached between ticks that the next tick consumes (programs read contacts and
+        lidar; digging is rate-limited by the last bite): a replay must start from the same ones."""
+        return {
+            "contact_flags": int(m.contact_flags),
+            "wheel_ground_contacts": int(m.wheel_ground_contacts),
+            "chassis_ground_contact": bool(m.chassis_ground_contact),
+            "lidar_ranges": [float(r) for r in m.lidar_ranges],
+            "lidar_last_sim_ms": float(m.lidar_last_sim_ms),
+            "last_dig_sim_ms": float(m.last_dig_sim_ms),
+        }
+
+    def _restore_sensors(self, m: MachineRuntimeState, sn: Any, *, has_excavation: bool = False) -> None:
+        if not isinstance(sn, dict):
+            return
+        m.contact_flags = int(sn.get("contact_flags", m.contact_flags))
+        m.wheel_ground_contacts = int(sn.get("wheel_ground_contacts", m.wheel_ground_contacts))
+        m.chassis_ground_contact = bool(sn.get("chassis_ground_contact", m.chassis_ground_contact))
+        lr = sn.get("lidar_ranges")
+        if isinstance(lr, list) and len(lr) == len(m.lidar_ranges):
+            m.lidar_ranges = np.asarray(lr, dtype=m.lidar_ranges.dtype)
+        m.lidar_last_sim_ms = float(sn.get("lidar_last_sim_ms", m.lidar_last_sim_ms))
+        if not has_excavation and "last_dig_sim_ms" in sn:
+            m.last_dig_sim_ms = float(sn["last_dig_sim_ms"])
+
+    def _restore_control(self, m: MachineRuntimeState, ms: dict[str, Any]) -> None:
+        a = ms.get("actuate")
+        m.actuate = None
+        if isinstance(a, dict) and isinstance(a.get("cmd"), dict):
+            m.actuate = {"active": bool(a.get("active")), "deadline_sim_ms": float(a.get("deadline_sim_ms", 0.0)), "cmd": _plain(a["cmd"])}
+        p = ms.get("program")
+        m.program = None
+        if isinstance(p, dict):
+            try:
+                m.program = ControlProgram.from_snapshot(p)
+            except (ControlProgramError, TypeError, ValueError):
+                m.program = None
+        m.program_cmd = _plain(ms.get("program_cmd") or {})
+        if m.control_mode == "program" and not (m.program is not None and m.program.active):
+            m.control_mode = "brake_hold"
+
+    def _control_state_bytes(self) -> bytes:
+        """Canonical bytes of every machine's code-control state, or b'' when none has any."""
+        rows = []
+        for m in self.machines:
+            snap = self._control_snapshot(m)
+            if snap["actuate"] is None and snap["program"] is None and not snap["program_cmd"]:
+                continue
+            rows.append([m.spec.machine_id, _canon(snap)])
+        if not rows:
+            return b""
+        return json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def _control_receipt_ext(self, m: MachineRuntimeState) -> dict[str, Any]:
+        """What a checkpoint receipt tells the server about code control (it re-arms a handoff)."""
+        out: dict[str, Any] = {}
+        if m.dampers:
+            out["dampers"] = {k: float(v) for k, v in m.dampers.items()}
+        a = m.actuate
+        if a is not None:
+            active = bool(a.get("active"))
+            out["actuate"] = {
+                "active": active,
+                "remaining_ms": max(0, int(round(float(a["deadline_sim_ms"]) - self.sim_time_ms))) if active else 0,
+                **({"cmd": _plain(a["cmd"])} if active else {}),
+            }
+        if m.program is not None:
+            out["program"] = m.program.runtime_state()
+        return out
 
     # ------------------------------------------------------------------
     # Outputs: 20 Hz Poses, 50 Hz Binary Observations, 1 Hz Checkpoints
@@ -1305,16 +1931,24 @@ class PhysicsBubble:
         for slot, *_rest in m.wheel_drives:
             act = m.spec.actuators[slot]
             torque += abs(float(d.actuator_force[act.index]) * float(act.gear or 1.0))
-        return {
+        out: dict[str, Any] = {
             "speed_mps": round(math.hypot(float(vel[0]), float(vel[1])), 3),
             "tilt_deg": round(math.degrees(math.acos(max(-1.0, min(1.0, tilt_cos)))), 2),
             "power_w": round(float(m.last_power_w), 1),
             "wheel_contacts": [1 if b in on_ground else 0 for b in m.wheel_body_ids],
             "susp_travel": susp,
             "torque_nm": round(torque, 1),
-            "payload_kg": round(float(m.payload_soil_kg), 3),
+            "payload_kg": round(float(m.excavation.committed_soil_kg + m.payload_soil_kg), 3),
             "belly_contact": belly,
         }
+        if m.spec.scoop is not None:
+            out["scoop_clearance_m"] = round(float(m.excavation.scoop_clearance_m), 4)
+            out["scoop_breached"] = bool(m.excavation.scoop_breached)
+        if m.spec.drills:
+            out["drill_depth_m"] = round(float(m.excavation.drill_depth_m), 4)
+            out["drill_active"] = bool(m.excavation.drill_active)
+            out["drill_rpm"] = round(float(m.excavation.drill_rpm), 1)
+        return out
 
     def get_pose_frame(self) -> dict[str, Any]:
         """Extract 20 Hz WebGL pose frame in site ADF Y-up coordinates (`design.links[]` order).
@@ -1376,7 +2010,7 @@ class PhysicsBubble:
         yaw = _yaw_from_zup_quat(self.data.xquat[m.root_body_id])
         lidar_age = max(0.0, self.sim_time_ms - m.lidar_last_sim_ms)
         telemetry = [
-            m.payload_soil_kg,
+            float(m.excavation.committed_soil_kg) + float(m.payload_soil_kg),
             m.last_power_w,
             m.cum_elec_j,
             m.cum_waste_heat_j,
@@ -1439,6 +2073,8 @@ class PhysicsBubble:
                         "battery_mJ": int(round(m.battery_mj)),
                         "control_mode": m.control_mode,
                         "power_w": round(m.last_power_w, 3),
+                        "soil_adjust_kg": round(float(m.soil_adjust_kg), 4),
+                        **self._control_receipt_ext(m),
                     },
                 }
             )
@@ -1465,7 +2101,7 @@ class PhysicsBubble:
         }
 
         envelope: dict[str, Any] = {
-            "version": 1,
+            "version": REPLAY_ENVELOPE_VERSION,
             "bubble_id": self.bubble_id,
             "site": self.site,
             "arch": self.arch,
@@ -1487,6 +2123,7 @@ class PhysicsBubble:
                 "center_adf": list(self._init_center_adf),
                 "terrain_cfg": self._init_terrain_cfg,
                 "machines": self._init_machines_cfg,
+                **({"parked": self._init_parked} if self._init_parked else {}),
                 "dt_s": self.dt_s,
                 "motor_efficiency": self.motor_efficiency,
             },

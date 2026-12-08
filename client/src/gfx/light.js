@@ -10,7 +10,10 @@
 //   rig.frame(focus, radius, { even })     what the shadows have to cover this frame (even: radius changes smoothly, as in a zoom)
 //   rig.render(renderer, scene, camera)    shadow passes (only when something changed), then the picture
 //   rig.invalidate()                       a caster moved: redraw the maps (rig.invalidate(true): soon, not now)
+//   rig.invalidateAt(x, z, r, { motion })  a caster moved here: redraw only the maps that cover it (motion: rate-capped)
 //   rig.outlineObject(root, { movers })    ink outline for a design that moves
+//   buildOutlineHulls(root, { movers })    the same hulls once, for many copies of one design;
+//   rig.attachOutlineHulls(root, hulls)    hung on one copy (shares the hull geometry)
 //
 // The two maps cost a scene pass each, so they are redrawn only when they must
 // be: a caster moved (invalidate), the sun moved by about a texel of shadow, or
@@ -39,7 +42,6 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 import { createHeightShadow, HF_LEVELS } from './heightShadow.js';
 
 export const CAST_LAYER = 20;
-const CONTACT_SIZE = 512;
 // The focus may wander this far (as a share of the radius asked for) before a
 // map is drawn again around it. Each map is that much wider than asked, and
 // shadows fade out around the focus, not around the map: what is covered stays
@@ -209,11 +211,77 @@ const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a
 
 let rigCount = 0;
 
+/** One hull from world-space (or anchor-space) geometries: merged, welded, with smoothed normals. Frees nothing given. */
+function hullGeometry(geometries) {
+  const list = geometries.map((src) => {
+    const g = new THREE.BufferGeometry().setAttribute('position', src.getAttribute('position').clone());
+    return src.index ? g.setIndex(src.index.clone()).toNonIndexed() : g;
+  });
+  if (!list.length) return null;
+  const merged = mergeGeometries(list, false); list.forEach((g) => g.dispose());
+  const hull = mergeVertices(merged, 1e-3); merged.dispose();
+  hull.computeVertexNormals();
+  return hull;
+}
+
+/**
+ * The solid parts of a tree, grouped by the node they ride on (root, or one of
+ * movers), in that node's own frame. As outlineObject chooses them.
+ */
+function hullLists(root, { movers = [], minSize, minLength } = {}) {
+  root.updateMatrixWorld(true);
+  const anchors = new Set(movers), lists = new Map();
+  const size = new THREE.Vector3(), sc = new THREE.Vector3(), m = new THREE.Matrix4(), inv = new THREE.Matrix4();
+  const span = new THREE.Box3().setFromObject(root).getSize(size), S = Math.max(span.x, span.y, span.z);
+  const thick = minSize ?? Math.min(0.7, Math.max(0.07, 0.05 * S)), long = minLength ?? Math.min(2.5, 0.16 * S);
+  root.traverse((o) => {
+    const mat = o.material;
+    if (!o.isMesh || o.isInstancedMesh || o.userData.adfSkip || o.userData.adfSkipOutline || !mat || Array.isArray(mat) || mat.transparent || !(mat.isMeshToonMaterial || mat.isMeshLambertMaterial || mat.isMeshStandardMaterial)) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    o.geometry.boundingBox.getSize(size).multiply(sc.setFromMatrixScale(o.matrixWorld));
+    const d = [size.x, size.y, size.z].sort((a, b) => a - b);
+    if (d[0] < thick || d[2] < long) return;
+    let anchor = o;
+    while (anchor !== root && !anchors.has(anchor)) anchor = anchor.parent;
+    m.multiplyMatrices(inv.copy(anchor.matrixWorld).invert(), o.matrixWorld);
+    const g = new THREE.BufferGeometry().setAttribute('position', o.geometry.getAttribute('position').clone());
+    if (o.geometry.index) g.setIndex(o.geometry.index.clone());
+    g.applyMatrix4(m);
+    if (!lists.has(anchor)) lists.set(anchor, []);
+    lists.get(anchor).push(g);
+  });
+  return lists;
+}
+
+/**
+ * The ink hulls of a design, made once for every copy of it (see
+ * rig.attachOutlineHulls). Each is keyed by the node it rides on: '__root__'
+ * for root, else the mover's name (an adf/1 link id). Needs no rig.
+ * Returns { entries: [{ anchorKey, geometry }], dispose() }; dispose() frees the
+ * geometry, which every copy shares: call it when no copy is drawn any more.
+ */
+export function buildOutlineHulls(root, opts = {}) {
+  const entries = [];
+  for (const [anchor, list] of hullLists(root, opts)) {
+    const geometry = hullGeometry(list);
+    list.forEach((g) => g.dispose());
+    if (!geometry) continue;
+    geometry.userData.adfSharedHull = true;
+    entries.push({ anchorKey: anchor === root ? '__root__' : anchor.name, geometry });
+  }
+  return { entries, dispose() { for (const e of entries) e.geometry.dispose(); entries.length = 0; } };
+}
+
 export function createLighting(opts = {}) {
   const id = ++rigCount;
   const hazeGLSL = opts.hazeGLSL || DEFAULT_HAZE_GLSL;
   const phone = opts.phone ?? (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches);
   const mapSize = opts.shadowMapSize || (phone ? 1024 : 2048);
+  // The contact map is a blur: a quarter of the texels on a phone shows the same shade.
+  const contactSize = opts.contactMapSize || (phone ? 256 : 512);
+  // Something driving redraws the maps at most this often (ms); anything else at once.
+  const shadowMotionMs = opts.shadowMotionMs ?? (phone ? 220 : 100);
+  const contactMotionMs = opts.contactMotionMs ?? (phone ? 330 : 160);
   const PARS = (phone ? '' : '#define ADF_TAPS_9\n') + PARS_BASE;
 
   // ---- targets
@@ -221,7 +289,7 @@ export function createLighting(opts = {}) {
   depthTex.compareFunction = THREE.LessEqualCompare;
   depthTex.minFilter = depthTex.magFilter = THREE.LinearFilter;
   const shadowRT = new THREE.WebGLRenderTarget(mapSize, mapSize, { format: THREE.RedFormat, type: THREE.UnsignedByteType, depthTexture: depthTex, depthBuffer: true, stencilBuffer: false, generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
-  const contactRT = new THREE.WebGLRenderTarget(CONTACT_SIZE, CONTACT_SIZE, { format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+  const contactRT = new THREE.WebGLRenderTarget(contactSize, contactSize, { format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false, stencilBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
   const shadowCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 100);
   const contactCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 100);
   shadowCam.layers.set(CAST_LAYER); contactCam.layers.set(CAST_LAYER);
@@ -414,20 +482,18 @@ export function createLighting(opts = {}) {
    * that is not disposed keeps its parent, and so the whole tree it was added
    * to, alive for as long as the rig lives.
    */
-  function outline(geometries) {
-    const list = geometries.map((src) => {
-      const g = new THREE.BufferGeometry().setAttribute('position', src.getAttribute('position').clone());
-      return src.index ? g.setIndex(src.index.clone()).toNonIndexed() : g;
-    });
-    if (!list.length) return null;
-    const merged = mergeGeometries(list, false); list.forEach((g) => g.dispose());
-    const hull = mergeVertices(merged, 1e-3); merged.dispose();
-    hull.computeVertexNormals();
-    const mesh = new THREE.Mesh(hull, inkMat);
+  function inkMesh(geometry) {
+    const mesh = new THREE.Mesh(geometry, inkMat);
     mesh.matrixAutoUpdate = false; mesh.frustumCulled = false; mesh.raycast = noRaycast;
     mesh.userData.adfSkip = true; mesh.userData.adfInk = true;
     mesh.visible = !!look && look.ink.width > 0;
     inkMeshes.add(mesh);
+    return mesh;
+  }
+  function outline(geometries) {
+    const hull = hullGeometry(geometries);
+    if (!hull) return null;
+    const mesh = inkMesh(hull);
     return { mesh, dispose() { mesh.removeFromParent(); mesh.geometry.dispose(); inkMeshes.delete(mesh); } };
   }
   /**
@@ -438,28 +504,8 @@ export function createLighting(opts = {}) {
    * the design thick and a sixth of it long. One draw call per hull.
    * Returns { meshes, dispose() }.
    */
-  function outlineObject(root, { movers = [], minSize, minLength } = {}) {
-    root.updateMatrixWorld(true);
-    const anchors = new Set(movers), lists = new Map();
-    const size = new THREE.Vector3(), sc = new THREE.Vector3(), m = new THREE.Matrix4(), inv = new THREE.Matrix4();
-    const span = new THREE.Box3().setFromObject(root).getSize(size), S = Math.max(span.x, span.y, span.z);
-    const thick = minSize ?? Math.min(0.7, Math.max(0.07, 0.05 * S)), long = minLength ?? Math.min(2.5, 0.16 * S);
-    root.traverse((o) => {
-      const mat = o.material;
-      if (!o.isMesh || o.isInstancedMesh || o.userData.adfSkip || !mat || Array.isArray(mat) || mat.transparent || !(mat.isMeshToonMaterial || mat.isMeshLambertMaterial || mat.isMeshStandardMaterial)) return;
-      if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
-      o.geometry.boundingBox.getSize(size).multiply(sc.setFromMatrixScale(o.matrixWorld));
-      const d = [size.x, size.y, size.z].sort((a, b) => a - b);
-      if (d[0] < thick || d[2] < long) return;
-      let anchor = o;
-      while (anchor !== root && !anchors.has(anchor)) anchor = anchor.parent;
-      m.multiplyMatrices(inv.copy(anchor.matrixWorld).invert(), o.matrixWorld);
-      const g = new THREE.BufferGeometry().setAttribute('position', o.geometry.getAttribute('position').clone());
-      if (o.geometry.index) g.setIndex(o.geometry.index.clone());
-      g.applyMatrix4(m);
-      if (!lists.has(anchor)) lists.set(anchor, []);
-      lists.get(anchor).push(g);
-    });
+  function outlineObject(root, opts = {}) {
+    const lists = hullLists(root, opts);
     const meshes = [], hulls = [];
     for (const [anchor, list] of lists) {
       const hull = outline(list);
@@ -469,6 +515,28 @@ export function createLighting(opts = {}) {
     return {
       meshes,
       dispose() { for (const hull of hulls) hull.dispose(); hulls.length = 0; meshes.length = 0; },
+    };
+  }
+  /**
+   * Hangs hulls made by buildOutlineHulls on one copy of their design: on root,
+   * or on the mover of the same name. One mesh each, on the shared geometry.
+   * Returns { meshes, dispose() }; dispose() takes the meshes off and lets the
+   * rig forget them, and leaves the geometry to whoever made the hulls.
+   */
+  function attachOutlineHulls(root, hulls, { movers = [] } = {}) {
+    const byName = new Map();
+    for (const m of movers) if (m?.name) byName.set(m.name, m);
+    const meshes = [];
+    for (const e of hulls?.entries ?? []) {
+      const anchor = e.anchorKey === '__root__' ? root : byName.get(e.anchorKey) ?? root.getObjectByName(e.anchorKey);
+      if (!anchor) continue;
+      const mesh = inkMesh(e.geometry);
+      anchor.add(mesh);
+      meshes.push(mesh);
+    }
+    return {
+      meshes,
+      dispose() { for (const mesh of meshes) { mesh.removeFromParent(); inkMeshes.delete(mesh); } meshes.length = 0; },
     };
   }
   const inkMeshes = new Set();
@@ -514,6 +582,8 @@ export function createLighting(opts = {}) {
   let mapRadius = 0, contactRadius = 0;
   // Why a map has to be drawn again. fresh: both in the same frame (a new look, the first frame).
   let shadowDirty = true, contactDirty = true, fresh = true, lazyShadow = 0, lazyContact = 0, groundSeen = -1;
+  // A caster that drives about: the map is drawn again once its rate allows (shadowMotionMs, contactMotionMs).
+  let motionShadowDirty = false, motionContactDirty = false, lastShadowMs = -1e9, lastContactMs = -1e9;
   let frameNo = 0, shadowFrame = -1e9, contactFrame = -1e9, contactWait = 0;
   const stats = { shadow: 0, contact: 0 };
   const tmp = new THREE.Vector3(), X = new THREE.Vector3(), Y = new THREE.Vector3(), c1 = col('#000000'), c2 = col('#000000');
@@ -528,6 +598,33 @@ export function createLighting(opts = {}) {
   function invalidate(lazy = false) {
     if (lazy === true) { lazyShadow = lazyShadow || frameNo + 1; lazyContact = lazyContact || frameNo + 1; return; }
     shadowDirty = contactDirty = true;
+  }
+  /**
+   * A caster within r metres of (x, z) has moved: only a map that covers that
+   * place is drawn again. y: its height (default the focus's), which matters for
+   * the shadow map at a low sun. motion (default): it is driving, and the map is
+   * redrawn at the capped rate; motion false: at once; lazy: as invalidate(true).
+   * Before a map is first drawn nothing needs saying: it is drawn anyway.
+   */
+  function invalidateAt(x, z, r = 2, { motion = true, lazy = false, y = focus.y } = {}) {
+    if (mapRadius > 0) {
+      // The shadow map's square, in light space: whatever stands over it casts into it.
+      const W = mapRadius * (1 + SLACK) + r;
+      tmp.set(x - snapped.x, y - snapped.y, z - snapped.z);
+      if (Math.abs(tmp.dot(mapX)) <= W && Math.abs(tmp.dot(mapY)) <= W) {
+        if (lazy) lazyShadow = lazyShadow || frameNo + 1;
+        else if (motion) motionShadowDirty = true;
+        else shadowDirty = true;
+      }
+    }
+    if (contactRadius > 0) {
+      const W = contactRadius * (1 + SLACK) + r;
+      if (Math.abs(x - contactAt.x) <= W && Math.abs(z - contactAt.z) <= W) {
+        if (lazy) lazyContact = lazyContact || frameNo + 1;
+        else if (motion) motionContactDirty = true;
+        else contactDirty = true;
+      }
+    }
   }
 
   function setLook(preset) {
@@ -661,7 +758,7 @@ export function createLighting(opts = {}) {
 
   // Contact map: straight up from below, over the inner part of the same area.
   function placeContact() {
-    const CR = contactSpan(), W = CR * (1 + SLACK), ct = 2 * W / CONTACT_SIZE, snap = ct * 16;
+    const CR = contactSpan(), W = CR * (1 + SLACK), ct = 2 * W / contactSize, snap = ct * 16;
     contactAt.set(Math.round(focus.x / snap) * snap, Math.round(focus.y / 16) * 16 - 600, Math.round(focus.z / snap) * snap);
     contactRadius = CR;
     contactCam.left = -W; contactCam.right = W; contactCam.top = W; contactCam.bottom = -W;
@@ -740,8 +837,11 @@ export function createLighting(opts = {}) {
     if (lazyShadow && frameNo - lazyShadow >= LAZY_FRAMES) shadowDirty = true;
     if (lazyContact && frameNo - lazyContact >= LAZY_FRAMES) contactDirty = true;
     const sunUp = U.uLSun.value.r + U.uLSun.value.g + U.uLSun.value.b > 1e-4;
-    let doShadow = sunUp && (shadowDirty || shadowOff() || sunMoved());
-    let doContact = contactDirty || contactOff();
+    const nowMs = performance.now();
+    const shadowMotion = motionShadowDirty && nowMs - lastShadowMs >= shadowMotionMs;
+    const contactMotion = motionContactDirty && nowMs - lastContactMs >= contactMotionMs;
+    let doShadow = sunUp && (shadowDirty || shadowMotion || shadowOff() || sunMoved());
+    let doContact = contactDirty || contactMotion || contactOff();
     if (!fresh) {
       // One map a frame. The shadow's edge is sharp and the contact shade is a
       // blur, so while both keep changing (something is driving) the shadow map
@@ -761,14 +861,14 @@ export function createLighting(opts = {}) {
         scene.overrideMaterial = depthMat;
         renderer.setRenderTarget(shadowRT);
         renderer.render(scene, shadowCam);
-        shadowDirty = false; lazyShadow = 0; shadowFrame = frameNo; stats.shadow++;
+        shadowDirty = motionShadowDirty = false; lazyShadow = 0; shadowFrame = frameNo; lastShadowMs = nowMs; stats.shadow++;
       }
       if (doContact) {
         placeContact();
         scene.overrideMaterial = contactMat;
         renderer.setRenderTarget(contactRT);
         renderer.render(scene, contactCam);
-        contactDirty = false; lazyContact = 0; contactFrame = frameNo; stats.contact++;
+        contactDirty = motionContactDirty = false; lazyContact = 0; contactFrame = frameNo; lastContactMs = nowMs; stats.contact++;
       }
       scene.overrideMaterial = over; scene.background = bg;
       renderer.setRenderTarget(target);
@@ -791,7 +891,9 @@ export function createLighting(opts = {}) {
   }
 
   return {
-    uniforms: U, patch, lit, adopt, outline, outlineObject, setLook, setGround, setEnv, frame, render, invalidate,
+    uniforms: U, patch, lit, adopt, outline, outlineObject, buildOutlineHulls, attachOutlineHulls, setLook, setGround, setEnv, frame, render, invalidate, invalidateAt,
+    /** The cap on redraws for driving casters, in ms (for measuring). */
+    motionRate: { shadowMs: shadowMotionMs, contactMs: contactMotionMs, contactSize },
     gradeGLSL: GRADE_ONLY,
     get look() { return look; },
     get busy() { return hf.busy; },
@@ -807,7 +909,7 @@ export function createLighting(opts = {}) {
     get area() {
       return {
         shadow: { x: snapped.x, z: snapped.z, radius: mapRadius * (1 + SLACK), texel: 2 * mapRadius * (1 + SLACK) / mapSize },
-        contact: { x: contactAt.x, z: contactAt.z, radius: contactRadius * (1 + SLACK), texel: 2 * contactRadius * (1 + SLACK) / CONTACT_SIZE },
+        contact: { x: contactAt.x, z: contactAt.z, radius: contactRadius * (1 + SLACK), texel: 2 * contactRadius * (1 + SLACK) / contactSize },
       };
     },
     /**
@@ -828,7 +930,8 @@ export function createLighting(opts = {}) {
       if (deepCopy) { deepCopy.userData.quad.geometry.dispose(); deepCopy.userData.quad.material.dispose(); deepCopy = null; }
       shadowRT.dispose(); depthTex.dispose(); contactRT.dispose(); depthMat.dispose(); contactMat.dispose(); inkMat.dispose();
       for (const m of litCache.values()) m.dispose();
-      for (const m of inkMeshes) m.geometry.dispose();
+      // (Hulls shared by many copies, buildOutlineHulls, belong to whoever made them.)
+      for (const m of inkMeshes) if (!m.geometry.userData.adfSharedHull) m.geometry.dispose();
       litCache.clear(); inkMeshes.clear(); hf.dispose();
     },
   };

@@ -25,6 +25,11 @@
 //     within FAR_M. Beyond that a thing is not drawn and its post
 //     (econ/world.js) stands for it. So a design costs two draw calls whatever
 //     its count, and a few hundred stand-ins of a few hundred triangles at most;
+//   - an adf/1 vehicle is built once a design (acquireAdf1Template): the
+//     nearest dozen of all of them (six on a phone) within ADF1_LOD.nearIn are
+//     posed link by link on pooled copies of it, the rest out to midIn are the
+//     kit in one instanced mesh a design (no shadow, no ink), and beyond that
+//     the stand-in, as any other design;
 //   - a placement is stood on the ground once; which instances are near is
 //     worked out again only when the camera has moved or a few times a second;
 //     a machine's matrix is written only while its plan moves it.
@@ -36,7 +41,8 @@
 import * as THREE from 'three';
 import { stateAt } from '@shared/sim/index.js';
 import { isAdf1 } from '@shared/v3/contract.js';
-import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
+import { disposeDesignObject, acquireAdf1Template, cloneAdf1Instance, releaseAdf1Template } from '../../design/buildMesh.js';
+import { buildOutlineHulls } from '../../gfx/light.js';
 import { kitFor, soupGeometry } from './baseKits.js';
 import { shipKits, createShipCraneRig } from './baseShip.js';
 import { reactorQueries } from './reactorReads.js';
@@ -46,7 +52,9 @@ const UP = new THREE.Vector3(0, 1, 0);
 const noRaycast = () => {};
 const QUALITY = { full: 1, phone: 0.75 };
 const NEAR_M = 420, NEAR_MOST = 24, FAR_M = 3200, FAR_MOST = 200;
-const ARTICULATED_M = 800, ARTICULATED_MOST = 32;
+// adf/1 vehicles, as machines.js draws the founder's: posed in full inside nearIn (kept to nearOut), the rigid kit to
+// midIn (kept to midOut), then the stand-in. Effective metres, times the quality.
+const ADF1_LOD = { nearIn: 55, nearOut: 64, midIn: 250, midOut: 270 };
 const MAX_OPEN_LANDED_SHIPS = 2;
 const OPEN_SHIP_ENTER_M = 280, OPEN_SHIP_EXIT_M = 300, OPEN_SHIP_CYCLE_S = 36;
 const LOAD_M = 2200, READ_GAP_MS = 1500, BURST_GAP_MS = 150, REREAD_MS = 300000, CHECK_S = 0.25;
@@ -158,7 +166,7 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   articulatedGroup.name = 'landed-adf1';
   base?.group?.add(articulatedGroup);
   let currentRig = light?.() ?? null;
-  let plots = [], disposed = false, offset = null, reactorQueue = null, reactorBusy = false, nextRead = 0, checkIn = 0, version = 0, shadowAt = 0, frame = 0;
+  let plots = [], disposed = false, offset = null, reactorQueue = null, reactorBusy = false, nextRead = 0, checkIn = 0, version = 0;
   let hiddenId = null;
   let landedState = 'loading', landedLoadedAt = 0; // 'loading' | 'done' | 'fallback'
   let initialSettled = false;
@@ -169,10 +177,119 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   const pause = slicer(() => (initialSettled ? SLICE_IDLE_MS : SLICE_INITIAL_MS));
   const lastCam = new THREE.Vector3(Infinity, 0, 0);
   const at = new THREE.Vector3(), turn = new THREE.Quaternion(), one = new THREE.Vector3(1, 1, 1);
+  const ADF1_NEAR_MAX = terrain.quality === 'phone' ? 6 : 12;
+  const rootPos = new THREE.Vector3(), rootQuat = new THREE.Quaternion();
+  // Shadows follow what moves, and only where a map covers it (rig.invalidateAt).
+  const MOTION = { motion: true, lazy: false, y: 0 };
+  const STATIC_CAST = { motion: false, lazy: false, y: 0 };
+  function castRadius(d) {
+    const box = d?.box;
+    if (!box) return 4;
+    return Math.hypot(box.max.x - box.min.x, box.max.y - box.min.y, box.max.z - box.min.z) * 0.5 + 1;
+  }
+  function castCenterY(t, d) {
+    if (!d?.box) return t.y;
+    return t.posed ? t.y : t.y + (d.box.min.y + d.box.max.y) * 0.5;
+  }
+  function castAt(t, d, how = MOTION) {
+    const rig = currentRig ?? light?.() ?? null;
+    if (!rig || !Number.isFinite(t?.x) || !Number.isFinite(t?.z)) return;
+    if (!rig.invalidateAt) { rig.invalidate(how.lazy); return; }
+    const r = castRadius(d);
+    const cy = castCenterY(t, d);
+    const prev = t.lastCast;
+    if (prev && Number.isFinite(prev[0]) && Math.hypot(t.x - prev[0], t.z - prev[2]) > 0.5) {
+      how.y = prev[1];
+      rig.invalidateAt(prev[0], prev[2], prev[3] || r, how);
+    }
+    how.y = cy;
+    rig.invalidateAt(t.x, t.z, r, how);
+    if (prev) { prev[0] = t.x; prev[1] = cy; prev[2] = t.z; prev[3] = r; }
+  }
+  function clearCast(t, d, how = STATIC_CAST) {
+    const rig = currentRig ?? light?.() ?? null;
+    const prev = t?.lastCast;
+    const r = castRadius(d);
+    if (rig) {
+      if (!rig.invalidateAt) {
+        rig.invalidate(how.lazy);
+      } else {
+        const hadPrev = prev && Number.isFinite(prev[0]);
+        if (hadPrev) {
+          how.y = prev[1];
+          rig.invalidateAt(prev[0], prev[2], prev[3] || r, how);
+        }
+        if (Number.isFinite(t?.x) && Number.isFinite(t?.z) && (!hadPrev || Math.hypot(t.x - prev[0], t.z - prev[2]) > 0.5)) {
+          how.y = castCenterY(t, d);
+          rig.invalidateAt(t.x, t.z, r, how);
+        }
+      }
+    }
+    if (prev) { prev[0] = NaN; prev[1] = NaN; prev[2] = NaN; prev[3] = 0; }
+  }
+  function disposeArticulatedRig(art) {
+    if (!art) return;
+    if (art.lit) { art.lit.ink?.dispose(); art.lit.undo(true); art.lit = null; }
+    art.obj.group.removeFromParent();
+    disposeDesignObject(art.obj.group);
+  }
+  function trimAdf1Pools() {
+    let totalIdle = 0;
+    for (const d of designs.values()) totalIdle += d.pool?.length ?? 0;
+    if (totalIdle <= ADF1_NEAR_MAX) return;
+    for (let pass = 0; pass < 2 && totalIdle > ADF1_NEAR_MAX; pass++) {
+      for (const d of designs.values()) {
+        if (!d.pool?.length) continue;
+        const activeCount = d.rigs.length - d.pool.length;
+        if (pass === 0 && activeCount > 0) continue;
+        while (d.pool.length && totalIdle > ADF1_NEAR_MAX) {
+          const art = d.pool.pop();
+          const idx = d.rigs.indexOf(art);
+          if (idx >= 0) d.rigs.splice(idx, 1);
+          disposeArticulatedRig(art);
+          totalIdle--;
+        }
+        if (d.rigs.length === 0 && d.hulls) {
+          d.hulls.dispose();
+          d.hulls = null;
+        }
+      }
+    }
+  }
+  function clearEmptyDesignMeshes(d) {
+    if (!d || d.members.size > 0) return;
+    if (d.near && (d.near.count > 0 || d.near.visible)) {
+      d.near.count = 0;
+      d.near.visible = false;
+      d.near.instanceMatrix.needsUpdate = true;
+      (currentRig ?? light?.())?.invalidate(true);
+    }
+    for (const mesh of [d.midMesh, d.farMesh]) {
+      if (!mesh) continue;
+      if (mesh.count > 0 || mesh.visible) {
+        mesh.count = 0;
+        mesh.visible = false;
+        mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+    if (d.pool?.length) {
+      while (d.pool.length) {
+        const art = d.pool.pop();
+        const idx = d.rigs.indexOf(art);
+        if (idx >= 0) d.rigs.splice(idx, 1);
+        disposeArticulatedRig(art);
+      }
+      if (d.rigs.length === 0 && d.hulls) {
+        d.hulls.dispose();
+        d.hulls = null;
+      }
+    }
+  }
 
   const serverNow = () => time() ?? (offset === null ? Date.now() : Date.now() + offset);
   const mine = (row) => row && row.owner?.name !== 'FOUNDER' && row.site === site && row.deployed !== false;
 
+  /** A posed copy in the rig's materials, with its design's ink hulls (made once a design, shared by every copy). */
   function dressArticulated(art) {
     if (!art?.obj) return;
     const nextRig = currentRig ?? light?.() ?? null;
@@ -185,52 +302,66 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     if (!nextRig) return;
     const undo = nextRig.adopt(art.obj.group, { cast: true });
     const movers = Object.values(art.obj.links || {}).filter(Boolean);
-    const ink = nextRig.outlineObject(art.obj.group, { movers });
+    let ink;
+    if (nextRig.attachOutlineHulls) {
+      const tpl = art.d.template.template;
+      art.d.hulls ??= buildOutlineHulls(tpl.group, { movers: Object.values(tpl.links).filter(Boolean) });
+      ink = nextRig.attachOutlineHulls(art.obj.group, art.d.hulls, { movers });
+    } else ink = nextRig.outlineObject(art.obj.group, { movers });
     art.lit = { rig: nextRig, undo, ink };
   }
 
+  /** A posed copy for a thing coming close: from its design's pool, or a new one on the template's buffers. */
   function ensureArticulated(t, d) {
     if (t.adf1) return t.adf1;
-    if (!d?.design || disposed) return null;
-    let obj;
-    try {
-      obj = buildDesignObject(d.design);
-    } catch {
-      return null;
+    if (!d?.template || disposed) return null;
+    let art = d.pool.pop();
+    if (!art) {
+      const obj = cloneAdf1Instance(d.template);
+      articulatedGroup.add(obj.group);
+      art = { obj, d, lit: null, attached: false };
+      d.rigs.push(art);
+      dressArticulated(art);
     }
+    const obj = art.obj;
+    // (Last posed for another thing, maybe: back to its rest pose.)
+    for (const id of obj.linkOrder) {
+      const l = obj.links[id];
+      if (!l?.userData.restPos) continue;
+      l.position.copy(l.userData.restPos); l.quaternion.copy(l.userData.restQuat);
+    }
+    obj.group.position.set(0, 0, 0); obj.group.quaternion.identity();
+    obj.updateDampers?.();
     obj.group.name = `adf1-${t.id}`;
-    obj.group.traverse((o) => { o.raycast = noRaycast; });
-    articulatedGroup.add(obj.group);
-    const art = { obj, lit: null, attached: false };
+    obj.group.visible = t.id !== hiddenId;
+    art.attached = false;
     t.adf1 = art;
-    dressArticulated(art);
     const m = v3();
     if (m?.attachV3Machine) {
-      m.attachV3Machine(t.id, obj, obj.linkOrder);
+      m.attachV3Machine(t.id, obj, obj.linkOrder, obj.rootLinkId ?? d.template.rootLinkId ?? null);
       art.attached = true;
     }
-    (currentRig ?? light?.())?.invalidate(true);
+    if (t.id !== hiddenId && Number.isFinite(t.x)) castAt(t, d, STATIC_CAST);
     return art;
   }
 
-  function detachArticulated(t) {
+  /** Back to the pool (keepBuffer=true), or permanently detached & pose-cleared (keepBuffer=false). */
+  function detachArticulated(t, { keepBuffer = true } = {}) {
+    if (!keepBuffer && t?.id) v3()?.v3Poses?.clearPose?.(t.id);
     const art = t?.adf1;
     if (!art) return;
     t.adf1 = null;
-    v3()?.detachV3Machine?.(t.id, art.obj);
-    if (art.lit) {
-      art.lit.ink?.dispose();
-      art.lit.undo(true);
-      art.lit = null;
-    }
-    art.obj.group.removeFromParent();
-    disposeDesignObject(art.obj.group);
-    (currentRig ?? light?.())?.invalidate(true);
+    if (art.attached) v3()?.detachV3Machine?.(t.id, art.obj, { keepBuffer });
+    art.attached = false;
+    art.obj.group.visible = false;
+    art.d.pool.push(art);
+    t.posed = null;          // (the rigid copy that takes over writes its matrix afresh)
+    clearCast(t, art.d, STATIC_CAST);
   }
 
   function setLighting(nextRig) {
     currentRig = nextRig ?? null;
-    for (const t of things.values()) if (t.adf1) dressArticulated(t.adf1);
+    for (const d of designs.values()) for (const art of d.rigs ?? []) dressArticulated(art);
   }
 
   let shipAnimTime = 0, lastOpenShipShadowMs = 0, landedCranePhase = null;
@@ -323,17 +454,21 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     let t = things.get(row.id);
     const isNew = !t;
     if (!t) {
-      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, turn: new THREE.Quaternion(), matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity, adf1: null, openShip: null };
+      t = { id: row.id, row, design_id: row.design_id, name: row.name, owner: row.owner, kind: row.kind, x: NaN, z: NaN, yaw: 0, y: 0, turn: new THREE.Quaternion(), matrix: new THREE.Matrix4(), seated: null, as: null, dist: Infinity, adf1: null, openShip: null, lastCast: [NaN, NaN, NaN, 0] };
       things.set(row.id, t);
       version++;
     }
     const designChanged = t.design_id !== row.design_id;
     if (designChanged) {
-      detachArticulated(t);
+      const oldD = designs.get(t.design_id);
+      detachArticulated(t, { keepBuffer: false });
       detachOpenShip(t);
-      designOf(t.design_id)?.members.delete(t);
+      if (t.as === 'near' || t.as === 'adf1') clearCast(t, oldD, STATIC_CAST);
+      oldD?.members.delete(t);
+      clearEmptyDesignMeshes(oldD);
       t.design_id = row.design_id;
       t.as = null;
+      t.posed = null;
     }
     t.row = row; t.owner = row.owner; t.kind = row.kind; t.name = row.name;
     // (The state a /things read gives is now's; a row from the stream or a page has its own, and the old reading is dropped.)
@@ -350,10 +485,18 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   function drop(id) {
     const t = things.get(id);
     if (!t) return;
-    detachArticulated(t);
+    const oldD = designs.get(t.design_id);
+    const wasDrawn = t.as !== null;
+    detachArticulated(t, { keepBuffer: false });
     detachOpenShip(t);
-    designs.get(t.design_id)?.members.delete(t);
+    if (t.as === 'near' || t.as === 'adf1') clearCast(t, oldD, STATIC_CAST);
+    oldD?.members.delete(t);
     things.delete(id);
+    clearEmptyDesignMeshes(oldD);
+    if (wasDrawn) {
+      lastCam.x = Infinity;
+      checkIn = 0;
+    }
     version++;
   }
   /** Rows of things (machine pages, stream events, /things or /landed answers), whatever their owner: FOUNDER's are left out here. */
@@ -412,17 +555,12 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
             const kit = await kitFor(design, pause, { lines: false, solarStanchions }, solarStanchions ? 'landed-solar' : 'landed');
             if (kit) { d.kit = kit.lit; d.far = kit.far?.count ? kit.far : kit.lit; d.box = kit.box; }
           }
-          if (d.isAdf1 && !d.box && !disposed) {
-            try {
-              const probe = buildDesignObject(design);
-              d.box = probe.box.isEmpty()
-                ? new THREE.Box3(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1, 0.5))
-                : probe.box.clone();
-              disposeDesignObject(probe.group);
-            } catch { /* fall through */ }
-          }
           if (disposed) return;
-          d.state = (d.kit || (d.isAdf1 && d.box)) ? 'ready' : 'none';
+          if (d.isAdf1 && !d.template) {
+            // One build of it for every copy drawn; its box is the one every tier stands on.
+            try { d.template = acquireAdf1Template(design, 'landed:' + d.id); d.box = d.template.box; } catch { d.template = null; }
+          }
+          d.state = (d.kit || (d.isAdf1 && d.template)) ? 'ready' : 'none';
           for (const t of d.members) t.seated = null;
           lastCam.x = Infinity;
           checkIn = 0;
@@ -538,7 +676,8 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     if (!id) return null;
     let d = designs.get(id);
     if (d) return d;
-    d = { state: 'loading', members: new Set(), near: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false, shipKits: null, openGeo: null, isAdf1: false, design: null };
+    d = { id, state: 'loading', members: new Set(), near: null, midMesh: null, farMesh: null, cap: 0, kit: null, far: null, box: null, hasSolar: false, machine: false, ship: false, shipKits: null, openGeo: null, isAdf1: false, design: null,
+      template: null, rigs: [], pool: [], hulls: null };
     designs.set(id, d);
     pendingFetch.add(id);
     scheduleDesignBatch();
@@ -546,12 +685,14 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
   }
   function meshes(d) {
     const needNear = !d.isAdf1 && Boolean(d.kit);
+    const needMid = d.isAdf1 && Boolean(d.kit);
     const needFar = Boolean(d.far);
-    if (!needNear && !needFar) return;
+    if (!needNear && !needMid && !needFar) return;
     const want = Math.max(4, d.members.size);
     if (d.cap >= want) return;
-    for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
+    for (const m of [d.near, d.midMesh, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
     d.near = null;
+    d.midMesh = null;
     d.farMesh = null;
     const make = (src, cast) => {
       const im = new THREE.InstancedMesh(soupGeometry(src), undefined, want);
@@ -560,6 +701,8 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       return im;
     };
     if (needNear) d.near = make(d.kit, true);
+    // (The middle distance of an adf/1 design: the rigid kit, no shadow, one draw call.)
+    if (needMid) d.midMesh = make(d.kit, false);
     if (needFar) d.farMesh = make(d.far, false);
     d.cap = want;
   }
@@ -608,22 +751,23 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       return false;
     }
     if (!grp.visible) grp.visible = true;
+    const rootId = d?.template?.rootLinkId ?? art.obj.rootLinkId ?? null;
     if (!art.attached) {
       const m = v3();
       if (m?.attachV3Machine) {
-        m.attachV3Machine(t.id, art.obj, art.obj.linkOrder);
+        m.attachV3Machine(t.id, art.obj, art.obj.linkOrder, rootId);
         art.attached = true;
       }
     }
     if (vp?.isLive?.(t.id, nowMs)) {
       // Live MuJoCo poses drive every link in site world-space with grp at identity.
-      const rp = vp.getRootPos?.(t.id);
+      const rp = vp.getRootPos?.(t.id, rootId);
       if (rp) { t.x = rp[0]; t.y = rp[1]; t.z = rp[2]; }
       return false;
     }
     if (vp?.hasPose?.(t.id)) {
       // Hibernated after live physics: preserve the final MuJoCo pose unless relocated > 0.75 m.
-      const rp = vp.getRootPos?.(t.id);
+      const rp = vp.getRootPos?.(t.id, rootId);
       const coords = planCoords(t, now);
       if (rp) {
         const drift = coords ? Math.hypot(coords.x - rp[0], coords.z - rp[2]) : 0;
@@ -658,6 +802,32 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       }
     }
     return false;
+  }
+
+  /**
+   * Where an adf/1 thing drawn rigid (middle or far) stands: posed (live or hibernated physics), at its declared
+   * root link as streamed times the template's rootRestInvMatrix, the same place its posed copy would be; else seated
+   * as any thing is. True when its matrix changed.
+   */
+  function placeRigid(t, d, now, nowMs, vp, cheap) {
+    const rootId = d.template?.rootLinkId ?? null;
+    if (d.template && vp?.getRootTransform?.(t.id, nowMs, rootPos, rootQuat, rootId)) {
+      const live = vp.isLive?.(t.id, nowMs);
+      if (!live) {
+        // Hibernated: the last pose holds unless its plan has taken it more than 0.75 m from there.
+        const c = planCoords(t, now);
+        if (c && Math.hypot(c.x - rootPos.x, c.z - rootPos.z) > 0.75) { vp.clearPose?.(t.id); t.posed = null; t.seated = null; return place(t, d, now, cheap); }
+      }
+      const k = t.posed ??= new Float64Array(7).fill(NaN);
+      if (rootPos.x === k[0] && rootPos.y === k[1] && rootPos.z === k[2] && rootQuat.x === k[3] && rootQuat.y === k[4] && rootQuat.z === k[5] && rootQuat.w === k[6]) return false;
+      k[0] = rootPos.x; k[1] = rootPos.y; k[2] = rootPos.z; k[3] = rootQuat.x; k[4] = rootQuat.y; k[5] = rootQuat.z; k[6] = rootQuat.w;
+      t.x = rootPos.x; t.y = rootPos.y; t.z = rootPos.z;
+      t.matrix.compose(rootPos, rootQuat, one).multiply(d.template.rootRestInvMatrix);
+      t.seated = null;
+      return true;
+    }
+    if (t.posed) { t.posed = null; t.seated = null; }
+    return place(t, d, now, cheap);
   }
 
   // ---- reads: fast single-request initial colony load, falling back to plot/reactor reads
@@ -815,11 +985,10 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     const vp = v3()?.v3Poses ?? null;
     shipAnimTime += Math.min(Math.max(0, dt || 0), 0.1);
     // Machines move by their plans (or live V3 MuJoCo poses): those drawn are put where they are every frame.
-    let moved = false, farMoved = false, openShipMoved = false;
-    frame++;
+    let openShipMoved = false;
     for (const d of designs.values()) {
       if (d.state !== 'ready') continue;
-      let wroteNear = false, wroteFar = false;
+      let wroteNear = false, wroteMid = false, wroteFar = false;
       for (const t of d.members) {
         if (t.openShip) {
           if (t.id === hiddenId) {
@@ -832,22 +1001,32 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
           continue;
         }
         if (t.adf1) {
-          if (syncArticulated(t, d, now, nowMs, vp)) moved = true;
+          // (Posed by live physics, its moves are seen to by machines.js, where it is attached.)
+          if (syncArticulated(t, d, now, nowMs, vp)) castAt(t, d);
           continue;
         }
-        if (t.id === hiddenId || t.kind !== 'machine' || !t.as) continue;
+        if (t.id === hiddenId || !t.as) continue;
+        if (d.isAdf1 && (t.as === 'mid' || t.as === 'far')) {
+          // (Neither casts: nothing to redraw in the shadow maps.)
+          const mesh = t.as === 'mid' ? d.midMesh : d.farMesh;
+          if (mesh && (t.kind === 'machine' || vp?.hasPose?.(t.id) || t.posed) && placeRigid(t, d, now, nowMs, vp, true)) {
+            mesh.setMatrixAt(t.slot, t.matrix);
+            if (t.as === 'mid') wroteMid = true; else wroteFar = true;
+          }
+          continue;
+        }
+        if (t.kind !== 'machine') continue;
         if (t.as === 'near' && d.near) {
-          if (place(t, d, now, false)) { d.near.setMatrixAt(t.slot, t.matrix); wroteNear = true; moved = true; }
+          if (place(t, d, now, false)) { d.near.setMatrixAt(t.slot, t.matrix); wroteNear = true; castAt(t, d); }
         } else if (t.as === 'far' && d.farMesh) {
-          if (place(t, d, now, true)) { d.farMesh.setMatrixAt(t.slot, t.matrix); wroteFar = true; farMoved = true; }
+          // (Stand-ins cast no shadow: nothing to redraw.)
+          if (place(t, d, now, true)) { d.farMesh.setMatrixAt(t.slot, t.matrix); wroteFar = true; }
         }
       }
       if (wroteNear && d.near) d.near.instanceMatrix.needsUpdate = true;
+      if (wroteMid && d.midMesh) d.midMesh.instanceMatrix.needsUpdate = true;
       if (wroteFar && d.farMesh) d.farMesh.instanceMatrix.needsUpdate = true;
     }
-    // Shadows follow what moves, as machines.js has them: a few times a second for machines seen close, now and then for the rest.
-    if (moved && frame - shadowAt >= 4) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(); }
-    else if (farMoved && frame - shadowAt >= 90) { shadowAt = frame; (currentRig ?? light?.())?.invalidate(true); }
     if (openShipMoved && nowMs - lastOpenShipShadowMs >= 250) {
       lastOpenShipShadowMs = nowMs;
       (currentRig ?? light?.())?.invalidate(true);
@@ -858,21 +1037,22 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     checkIn = CHECK_S;
     lastCam.copy(cam);
     let changed = false;
-    const shipDesigns = [];
+    const shipDesigns = [], adf1Lists = [];
     for (const d of designs.values()) {
-      if (d.state !== 'ready' || !d.members.size) continue;
+      if (d.state !== 'ready') continue;
+      if (!d.members.size) { clearEmptyDesignMeshes(d); continue; }
       meshes(d);
       const list = [];
       for (const t of d.members) {
         if (t.id === hiddenId) {
-          if (t.adf1) t.adf1.obj.group.visible = false;
+          if (t.adf1) detachArticulated(t, { keepBuffer: true });
           if (t.openShip) t.openShip.root.visible = false;
           if (t.as !== null) { t.as = null; changed = true; }
           continue;
         }
-        const rp = d.isAdf1 ? vp?.getRootPos?.(t.id) : null;
-        if (rp && vp?.hasPose?.(t.id)) {
-          t.x = rp[0]; t.y = rp[1]; t.z = rp[2];
+        if (d.isAdf1 && d.template && vp?.hasPose?.(t.id)) {
+          if (!t.adf1) placeRigid(t, d, now, nowMs, vp, true);
+          else { const rp = vp.getRootPos?.(t.id, d.template.rootLinkId); if (rp) { t.x = rp[0]; t.y = rp[1]; t.z = rp[2]; } }
         } else if (!t.seated || t.kind === 'machine') {
           place(t, d, now, t.kind === 'machine' && t.as !== 'near' && t.as !== 'adf1');
         }
@@ -880,38 +1060,8 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         list.push(t);
       }
       if (d.isAdf1) {
-        list.sort((a, b) => {
-          const aLive = vp?.isLive?.(a.id, nowMs) ? 0 : 1;
-          const bLive = vp?.isLive?.(b.id, nowMs) ? 0 : 1;
-          if (aLive !== bLive) return aLive - bLive;
-          return a.dist - b.dist;
-        });
-        let aCount = 0, f = 0;
-        for (const t of list) {
-          const isV3Live = Boolean(vp?.isLive?.(t.id, nowMs));
-          const as = (isV3Live || (t.dist < ARTICULATED_M * Q && aCount < ARTICULATED_MOST))
-            ? 'adf1'
-            : (d.farMesh && t.dist < FAR_M * Q && f < FAR_MOST ? 'far' : null);
-          if ((as === null) !== (t.as === null)) changed = true;
-          t.as = as;
-          if (as === 'adf1') {
-            aCount++;
-            ensureArticulated(t, d);
-            syncArticulated(t, d, now, nowMs, vp);
-          } else {
-            if (t.adf1) detachArticulated(t);
-            if (as === 'far' && d.farMesh) {
-              if (!t.seated) place(t, d, now, true);
-              t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix);
-            }
-          }
-        }
-        if (d.near) { d.near.count = 0; d.near.visible = false; }
-        if (d.farMesh) {
-          d.farMesh.count = f;
-          d.farMesh.visible = f > 0;
-          d.farMesh.instanceMatrix.needsUpdate = true;
-        }
+        // (Tiered below, over every adf/1 design at once: the posed copies are counted across all of them.)
+        adf1Lists.push({ d, list });
         continue;
       }
       if (d.ship && d.shipKits?.openBase) {
@@ -941,6 +1091,54 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
         d.farMesh.visible = f > 0;
         d.farMesh.instanceMatrix.needsUpdate = true;
       }
+    }
+    if (adf1Lists.length) {
+      // The nearest of every adf/1 design are posed in full, ADF1_NEAR_MAX at most; the rest of the middle
+      // distance is the rigid kit, and beyond that the stand-in.
+      const cands = [];
+      for (const { list } of adf1Lists) for (const t of list) cands.push(t);
+      cands.sort((a, b) => a.dist - b.dist);
+      let granted = 0;
+      for (const t of cands) {
+        const was = t.as, d = designs.get(t.design_id);
+        if (d?.template && t.dist < (was === 'adf1' ? ADF1_LOD.nearOut : ADF1_LOD.nearIn) * Q && granted < ADF1_NEAR_MAX) { t.want = 'adf1'; granted++; }
+        else if (d?.midMesh && t.dist < (was === 'adf1' || was === 'mid' ? ADF1_LOD.midOut : ADF1_LOD.midIn) * Q) t.want = 'mid';
+        else t.want = d?.farMesh && t.dist < FAR_M * Q ? 'far' : null;
+      }
+      // Demote leaving Near rigs first so promotions reuse pooled rigs instead of allocating extra clones.
+      for (const { list } of adf1Lists) {
+        for (const t of list) {
+          if (t.adf1 && t.want !== 'adf1') detachArticulated(t, { keepBuffer: true });
+        }
+      }
+      for (const { d, list } of adf1Lists) {
+        list.sort((a, b) => a.dist - b.dist);
+        let mi = 0, f = 0;
+        for (const t of list) {
+          let as = t.want;
+          if (as === 'far' && f >= FAR_MOST) as = null;
+          if ((as === null) !== (t.as === null)) changed = true;
+          t.as = as;
+          if (as === 'adf1') {
+            ensureArticulated(t, d);
+            syncArticulated(t, d, now, nowMs, vp);
+            continue;
+          }
+          if (as === 'mid' || as === 'far') {
+            placeRigid(t, d, now, nowMs, vp, true);
+            if (as === 'mid') { t.slot = mi; d.midMesh.setMatrixAt(mi++, t.matrix); }
+            else { t.slot = f; d.farMesh.setMatrixAt(f++, t.matrix); }
+          }
+        }
+        if (d.near) { d.near.count = 0; d.near.visible = false; }
+        for (const [mesh, n] of [[d.midMesh, mi], [d.farMesh, f]]) {
+          if (!mesh) continue;
+          mesh.count = n;
+          mesh.visible = n > 0;
+          mesh.instanceMatrix.needsUpdate = true;
+        }
+      }
+      trimAdf1Pools();
     }
     if (shipDesigns.length) {
       const candidates = [];
@@ -1055,9 +1253,13 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       hiddenId = next;
       if (prev?.adf1) prev.adf1.obj.group.visible = true;
       if (prev?.openShip) prev.openShip.root.visible = true;
+      if (prev && Number.isFinite(prev.x)) castAt(prev, designs.get(prev.design_id), STATIC_CAST);
       const cur = hiddenId ? things.get(hiddenId) : null;
-      if (cur?.adf1) cur.adf1.obj.group.visible = false;
-      if (cur?.openShip) cur.openShip.root.visible = false;
+      if (cur) {
+        if (cur.adf1) detachArticulated(cur, { keepBuffer: true });
+        if (cur.openShip) cur.openShip.root.visible = false;
+        clearCast(cur, designs.get(cur.design_id), STATIC_CAST);
+      }
       lastCam.x = Infinity;
       checkIn = 0;
     },
@@ -1106,13 +1308,17 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
     get version() { return version; },
     /** For checks: how much is drawn. */
     stats() {
-      let near = 0, far = 0, articulated = 0, openShips = 0, calls = 0;
-      for (const d of designs.values()) { if (d.near?.visible) { calls++; near += d.near.count; } if (d.farMesh?.visible) { calls++; far += d.farMesh.count; } }
+      let near = 0, mid = 0, far = 0, articulated = 0, openShips = 0, calls = 0;
+      for (const d of designs.values()) {
+        if (d.near?.visible) { calls++; near += d.near.count; }
+        if (d.midMesh?.visible) { calls++; mid += d.midMesh.count; }
+        if (d.farMesh?.visible) { calls++; far += d.farMesh.count; }
+      }
       for (const t of things.values()) {
         if (t.adf1?.obj?.group?.visible) articulated++;
         if (t.openShip?.root?.visible) openShips++;
       }
-      return { things: things.size, designs: designs.size, near, far, articulated, openShips, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
+      return { things: things.size, designs: designs.size, near, mid, far, articulated, openShips, calls, plotsRead: [...plotRead.values()].filter((r) => r.at).length };
     },
     dispose() {
       if (disposed) return;
@@ -1121,13 +1327,18 @@ export function createLanded({ site, terrain, base, time = () => null, light = (
       pendingFetch.clear();
       buildQueue.length = 0;
       for (const t of things.values()) {
-        detachArticulated(t);
+        detachArticulated(t, { keepBuffer: false });
         detachOpenShip(t);
       }
       articulatedGroup.removeFromParent();
       for (const d of designs.values()) {
-        for (const m of [d.near, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
+        for (const m of [d.near, d.midMesh, d.farMesh]) if (m) { m.release(); m.geometry.dispose(); m.dispose(); }
         if (d.openGeo) { d.openGeo.dispose(); d.openGeo = null; }
+        // Every posed copy made (in use or pooled), the shared ink hulls, then the template's own buffers.
+        for (const art of d.rigs) disposeArticulatedRig(art);
+        d.rigs.length = 0; d.pool.length = 0;
+        d.hulls?.dispose(); d.hulls = null;
+        if (d.template) { releaseAdf1Template(d.template); d.template = null; }
       }
       designs.clear(); things.clear();
     },

@@ -288,8 +288,11 @@ export function makeWorldThermal(stage, options = {}) {
       entry.deferred_heat_ms = entry.deferred_heat_ms ?? 0;
 
       // Only a machine on the ground, in good standing, pays for heat from its own battery.
-      // A bank placement's energy belongs to the power roster; a held or airborne thing
-      // cannot be written. Those get no heater: the node never warms on unpaid energy.
+      // Every deployed, unheld placement with battery_Wh > 0 is a power-roster bank (see
+      // isBank in world-power.js) whose energy backs player titles and market escrow:
+      // world.js:v3Draw rejects non-machines (not_machine) and econ/audit.js:bankFlow
+      // excludes heat. Roster banks and held/airborne things therefore get no heater so
+      // nodes never warm on unpaid energy and the books stay clean.
       const thing = snap.thing ?? {};
       const settleable = thing.kind === 'machine' && !thing.booksHold && !thing.designHold && !thing.inFlight;
       // H5: Never interrupt a running v2 plan/delivery/charge lease; its heat is owed until it ends.

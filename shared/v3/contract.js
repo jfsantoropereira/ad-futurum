@@ -103,6 +103,34 @@ export function tireSolref(tireStiffness, tireDamping, { clamp = true } = {}) {
   return [-k, -b];
 }
 
+// Wave 2 frozen constants: suspension auto-damping, attachable/tunable dampers, ground-breaching
+// digging, and cylindrical drill bores.
+export const DEFAULT_SUSPENSION_DAMPING_RATIO = 0.65;
+
+export const DAMPER_LIMITS = Object.freeze({
+  max_damping: 5000,       // N·s/m (linear/tendon) or N·m·s/rad (rotary)
+  max_stiffness: 50000,    // N/m (tendon) or N·m/rad (rotary)
+  max_rest_length_m: 12,
+  max_per_design: 32,
+});
+
+export const DRILL_LIMITS = Object.freeze({
+  min_radius_m: 0.04,
+  max_radius_m: 0.50,
+  default_radius_m: 0.125,
+  min_length_m: 0.25,
+  max_length_m: 4.0,
+  default_length_m: 0.80,
+});
+
+export const DIG_BREACH_DEFAULTS = Object.freeze({
+  min_breach_m: 0.03,      // cutting edge must physically penetrate >= 3 cm below surface
+  max_bite_depth_m: 0.22,
+  min_sweep_speed_mps: 0.04,
+  min_drill_rpm: 15,
+  soil_resistance_n_per_m: 1400, // resistive force per metre of penetration/drag
+});
+
 // Proper right-handed rotation (+90° around +X) mapping ADF Y-up (+X east, +Y up, +Z south)
 // to MuJoCo / OpenUSD Z-up (+X east, +Y north = -Z_adf, +Z up = +Y_adf).
 export const ADF_TO_ZUP = Object.freeze({
@@ -202,6 +230,8 @@ export const ADF1_LEGACY_COMPONENT_TYPES = Object.freeze(
 export const V3_COMPONENT_TYPES = Object.freeze([
   // Articulated robotics bindings (Orch 1 + Orch 2)
   'wheel_drive', 'hopper_bay', 'scoop_edge', 'hitch', 'lidar', 'imu',
+  // Suspension & excavation hardware (Wave 2)
+  'damper', 'drill',
   // Mars thermodynamics (Orch 3)
   'radiator', 'heater', 'heat_exchanger',
   // Methalox propulsion & inter-site flyers (Orch 4)
@@ -249,6 +279,10 @@ const ALLOWED_COMPONENT_KEYS = new Set([
   'area_m2', 'emissivity', 'absorptivity', 'max_temp_k', 'min_temp_k',
   'range_m', 'fov_deg', 'rays',
   'friction', 'tire_stiffness', 'tire_damping',
+  // damper (Mode A joint damper or Mode B point-to-point spatial tendon)
+  'link2', 'pos2', 'damping', 'min_damping', 'max_damping', 'stiffness', 'rest_length', 'range',
+  // drill (bore component backed by an authored actuated joint)
+  'length', 'axis',
 ]);
 const ALLOWED_EQUALITY_KEYS = {
   connect: new Set(['type', 'body1', 'body2', 'anchor', 'solref', 'solimp']),
@@ -257,6 +291,8 @@ const ALLOWED_EQUALITY_KEYS = {
 };
 const SET_EQUALITY_TYPES = new Set(EQUALITY_TYPES);
 const WHEEL_ONLY_COMPONENT_KEYS = ['friction', 'tire_stiffness', 'tire_damping'];
+const DAMPER_ONLY_COMPONENT_KEYS = ['link2', 'pos2', 'damping', 'min_damping', 'max_damping', 'stiffness', 'rest_length', 'range'];
+const DRILL_ONLY_COMPONENT_KEYS = ['length', 'axis'];
 const ALLOWED_CAD_KEYS = {
   box: new Set(['op', 'pos', 'rot', 'size']),
   wedge: new Set(['op', 'pos', 'rot', 'size']),
@@ -914,9 +950,13 @@ export function validateAdf1Structure(rawDesign) {
     errors.push(`joints: ${actuatorCount} actuators exceed max_actuators (${ADF1_LIMITS.max_actuators})`);
   }
 
+  const jointById = new Map();
   const jointTypeById = new Map();
   for (const j of joints) {
-    if (j && typeof j === 'object' && typeof j.id === 'string') jointTypeById.set(j.id, j.type);
+    if (j && typeof j === 'object' && typeof j.id === 'string') {
+      jointById.set(j.id, j);
+      jointTypeById.set(j.id, j.type);
+    }
   }
   validateEqualities(design.equality, linkIds, jointTypeById, errors);
 
@@ -948,6 +988,8 @@ export function validateAdf1Structure(rawDesign) {
     errors.push('components: must be an array');
   }
   const components = Array.isArray(design.components) ? design.components : [];
+  const damperIds = new Set();
+  let damperCount = 0;
   components.forEach((comp, ci) => {
     const p = `components[${ci}]`;
     if (!comp || typeof comp !== 'object' || Array.isArray(comp)) {
@@ -976,7 +1018,167 @@ export function validateAdf1Structure(rawDesign) {
         if (comp[k] !== undefined) errors.push(`${p}.${k}: only allowed on wheel_drive components`);
       }
     }
+    if (comp.type === 'damper') {
+      damperCount += 1;
+      if (typeof comp.id !== 'string' || !SLUG_RE.test(comp.id)) {
+        errors.push(`${p}.id: required valid slug for damper components`);
+      } else if (damperIds.has(comp.id)) {
+        errors.push(`${p}.id: duplicate damper id "${comp.id}"`);
+      } else {
+        damperIds.add(comp.id);
+      }
+      const hasJoint = comp.joint !== undefined && comp.joint !== null;
+      const hasLink2 = comp.link2 !== undefined && comp.link2 !== null;
+      if (hasJoint === hasLink2) {
+        errors.push(`${p}: damper must specify either joint (joint damper) or link2 (point-to-point tendon), not both or neither`);
+      }
+      if (hasJoint) {
+        const j = jointById.get(comp.joint);
+        if (j) {
+          if (j.type === 'fixed') errors.push(`${p}.joint: cannot attach damper to fixed joint "${comp.joint}"`);
+          if (j.actuator !== undefined && j.actuator !== null) {
+            errors.push(`${p}.joint: cannot attach passive damper to actuated joint "${comp.joint}" (prevents zero-energy brake bypass)`);
+          }
+        }
+        if (comp.pos2 !== undefined) errors.push(`${p}.pos2: only allowed on point-to-point dampers (with link2)`);
+        if (comp.rest_length !== undefined) errors.push(`${p}.rest_length: only allowed on point-to-point dampers (with link2)`);
+        if (comp.range !== undefined) errors.push(`${p}.range: only allowed on point-to-point dampers (with link2)`);
+      }
+      if (hasLink2) {
+        if (typeof comp.link2 !== 'string' || !linkIds.has(comp.link2)) {
+          errors.push(`${p}.link2: unknown link "${comp.link2}"`);
+        } else if (comp.link2 === comp.link) {
+          errors.push(`${p}.link2: must differ from link "${comp.link}"`);
+        }
+        if (comp.pos2 !== undefined && !isVec3(comp.pos2)) {
+          errors.push(`${p}.pos2: must be [x, y, z]`);
+        }
+        if (comp.rest_length !== undefined && (!isFiniteNum(comp.rest_length) || comp.rest_length < 0 || comp.rest_length > DAMPER_LIMITS.max_rest_length_m)) {
+          errors.push(`${p}.rest_length: must be in [0, ${DAMPER_LIMITS.max_rest_length_m}] m`);
+        }
+        if (comp.range !== undefined) {
+          if (!isVec2(comp.range) || comp.range[0] < 0 || comp.range[1] <= comp.range[0] || comp.range[1] > DAMPER_LIMITS.max_rest_length_m) {
+            errors.push(`${p}.range: must be [min_m >= 0, max_m > min_m] <= ${DAMPER_LIMITS.max_rest_length_m} m`);
+          }
+        }
+      }
+      if (!isFiniteNum(comp.damping) || comp.damping <= 0 || comp.damping > DAMPER_LIMITS.max_damping) {
+        errors.push(`${p}.damping: required finite number in (0, ${DAMPER_LIMITS.max_damping}]`);
+      }
+      const minD = comp.min_damping;
+      const maxD = comp.max_damping;
+      if (minD !== undefined && (!isFiniteNum(minD) || minD < 0 || minD > DAMPER_LIMITS.max_damping)) {
+        errors.push(`${p}.min_damping: must be in [0, ${DAMPER_LIMITS.max_damping}]`);
+      }
+      if (maxD !== undefined && (!isFiniteNum(maxD) || maxD <= 0 || maxD > DAMPER_LIMITS.max_damping)) {
+        errors.push(`${p}.max_damping: must be in (0, ${DAMPER_LIMITS.max_damping}]`);
+      }
+      if (isFiniteNum(minD) && isFiniteNum(maxD) && minD > maxD) {
+        errors.push(`${p}.min_damping: must be <= max_damping`);
+      }
+      if (isFiniteNum(comp.damping)) {
+        if (isFiniteNum(minD) && comp.damping < minD) errors.push(`${p}.damping: must be >= min_damping`);
+        if (isFiniteNum(maxD) && comp.damping > maxD) errors.push(`${p}.damping: must be <= max_damping`);
+      }
+      if (comp.stiffness !== undefined && (!isFiniteNum(comp.stiffness) || comp.stiffness < 0 || comp.stiffness > DAMPER_LIMITS.max_stiffness)) {
+        errors.push(`${p}.stiffness: must be in [0, ${DAMPER_LIMITS.max_stiffness}]`);
+      }
+    } else {
+      for (const k of DAMPER_ONLY_COMPONENT_KEYS) {
+        if (comp[k] !== undefined) errors.push(`${p}.${k}: only allowed on damper components`);
+      }
+    }
+    if (comp.type === 'drill') {
+      let drillAxisValid = true;
+      let drillAxisUnit = [0, -1, 0];
+      if (comp.axis !== undefined) {
+        if (!isVec3(comp.axis) || Math.hypot(comp.axis[0], comp.axis[1], comp.axis[2]) < 1e-6) {
+          errors.push(`${p}.axis: must be a non-zero [x, y, z] unit vector`);
+          drillAxisValid = false;
+        } else {
+          const n = Math.hypot(comp.axis[0], comp.axis[1], comp.axis[2]);
+          drillAxisUnit = [comp.axis[0] / n, comp.axis[1] / n, comp.axis[2] / n];
+        }
+      }
+      if (comp.joint === undefined || comp.joint === null) {
+        errors.push(`${p}.joint: drill requires an authored actuated joint (continuous or revolute) so electrical energy accounts through H2`);
+      } else {
+        const j = jointById.get(comp.joint);
+        if (j) {
+          if (j.type !== 'continuous' && j.type !== 'revolute') {
+            errors.push(`${p}.joint: drill joint "${comp.joint}" must be a rotary ("continuous" or "revolute") joint`);
+          }
+          if (!j.actuator) errors.push(`${p}.joint: drill joint "${comp.joint}" must have an actuator`);
+          // Parity with physics-worker/excavation.py: joint must spin comp.link and align with drill axis
+          if ((j.type === 'continuous' || j.type === 'revolute') && typeof comp.link === 'string' && linkIds.has(comp.link)) {
+            const parentJointByChild = new Map();
+            for (const jt of joints) {
+              if (jt && typeof jt.child === 'string' && !parentJointByChild.has(jt.child)) parentJointByChild.set(jt.child, jt);
+            }
+            const chain = [];
+            let cur = comp.link;
+            const seenLinks = new Set();
+            let reaches = false;
+            while (true) {
+              if (cur === j.child) { reaches = true; break; }
+              if (seenLinks.has(cur)) break;
+              seenLinks.add(cur);
+              const pj = parentJointByChild.get(cur);
+              if (!pj) break;
+              chain.push(pj);
+              cur = pj.parent;
+            }
+            if (!reaches) {
+              errors.push(`${p}.joint: drill joint "${comp.joint}" does not drive drill link "${comp.link}"`);
+            } else if (drillAxisValid) {
+              const qMul = (a, b) => [
+                a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+                a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+                a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+              ];
+              const qConj = (q) => [q[0], -q[1], -q[2], -q[3]];
+              const qRot = (q, v) => {
+                const r = qMul(qMul(q, [0, v[0], v[1], v[2]]), qConj(q));
+                return [r[1], r[2], r[3]];
+              };
+              const rotOrZero = (r) => (isVec3(r) ? r : [0, 0, 0]);
+              const rawAxis = isVec3(j.axis) ? j.axis : [0, 1, 0];
+              const rawN = Math.hypot(rawAxis[0], rawAxis[1], rawAxis[2]) || 1;
+              let axis = qRot(eulerDegToQuatWxyz(rotOrZero(j.child_rot)), [rawAxis[0] / rawN, rawAxis[1] / rawN, rawAxis[2] / rawN]);
+              for (let ci = chain.length - 1; ci >= 0; ci--) {
+                const pj = chain[ci];
+                const qp = eulerDegToQuatWxyz(rotOrZero(pj.parent_rot));
+                const qc = eulerDegToQuatWxyz(rotOrZero(pj.child_rot));
+                axis = qRot(qConj(qMul(qp, qConj(qc))), axis);
+              }
+              const an = Math.hypot(axis[0], axis[1], axis[2]) || 1;
+              const dot = Math.abs((axis[0] / an) * drillAxisUnit[0] + (axis[1] / an) * drillAxisUnit[1] + (axis[2] / an) * drillAxisUnit[2]);
+              if (dot < 0.85) {
+                errors.push(`${p}.axis: drill axis must align with spin joint "${comp.joint}" axis (|dot| = ${dot.toFixed(2)} < 0.85)`);
+              }
+            }
+          }
+        }
+      }
+      if (comp.power_w !== undefined) {
+        errors.push(`${p}.power_w: drill power comes from its actuated joint.actuator.power_w, not drill.power_w`);
+      }
+      if (comp.radius !== undefined && (!isFiniteNum(comp.radius) || comp.radius < DRILL_LIMITS.min_radius_m || comp.radius > DRILL_LIMITS.max_radius_m)) {
+        errors.push(`${p}.radius: must be in [${DRILL_LIMITS.min_radius_m}, ${DRILL_LIMITS.max_radius_m}] m`);
+      }
+      if (comp.length !== undefined && (!isFiniteNum(comp.length) || comp.length < DRILL_LIMITS.min_length_m || comp.length > DRILL_LIMITS.max_length_m)) {
+        errors.push(`${p}.length: must be in [${DRILL_LIMITS.min_length_m}, ${DRILL_LIMITS.max_length_m}] m`);
+      }
+    } else {
+      for (const k of DRILL_ONLY_COMPONENT_KEYS) {
+        if (comp[k] !== undefined) errors.push(`${p}.${k}: only allowed on drill components`);
+      }
+    }
   });
+  if (damperCount > DAMPER_LIMITS.max_per_design) {
+    errors.push(`components: ${damperCount} dampers exceed max ${DAMPER_LIMITS.max_per_design}`);
+  }
 
   return { ok: errors.length === 0, errors, warnings, resolved: design };
 }

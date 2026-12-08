@@ -22,7 +22,30 @@ const DEFAULT_ROUTE = '#/space';
 const canvas = document.getElementById('gl');
 const uiRoot = document.getElementById('ui');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// Pixel ratio. A phone draws at most 1.35 device pixels to a CSS pixel (its panel is too dense for more to be
+// seen, and every pixel is paid for in fill), a desktop at most 2. Either steps down a rung while frames run
+// long and back up once they have room again: paceDpr, below.
+const isMobile = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+const DPR = isMobile
+  ? { most: 1.35, rungs: [1, 1.15, 1.35], downMs: 28, upMs: 18 }
+  // (Up at 18 ms, not less: a 60 Hz screen hands out frames 16.7 ms apart however little each one costs.)
+  : { most: 2, rungs: [1, 1.25, 1.5, 1.75, 2], downMs: 26, upMs: 18 };
+const DPR_DOWN_HOLD_MS = 1500, DPR_DOWN_GAP_MS = 3000, DPR_UP_GAP_MS = 5000;
+const dpr = { rungs: [], i: 0, max: 1, ema: 0, over: 0, under: 0, upHold: 3000, changedAt: performance.now(), upAt: -1e9, stepDowns: 0, stepUps: 0 };
+/** The rungs for this screen: 1 (or less, on a screen of fewer pixels than that) up to its own ratio or the cap. */
+function setDprRungs() {
+  const max = Math.min(window.devicePixelRatio || 1, DPR.most), min = Math.min(1, max);
+  if (dpr.rungs.length && max === dpr.max) return false;
+  const cur = dpr.rungs.length ? renderer.getPixelRatio() : max;
+  dpr.max = max;
+  dpr.rungs = [...new Set([min, max, ...DPR.rungs.filter((r) => r > min && r < max)])].sort((a, b) => a - b);
+  // (The rung at or below the ratio in use: a screen that changed does not start a climb or a fall.)
+  dpr.i = 0;
+  for (let k = 0; k < dpr.rungs.length; k++) if (dpr.rungs[k] <= cur + 1e-6) dpr.i = k;
+  renderer.setPixelRatio(dpr.rungs[dpr.i]);
+  return true;
+}
+setDprRungs();
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
 renderer.setClearColor('#0b0d14');
@@ -458,7 +481,48 @@ function resize() {
   active?.resize?.(w, h);
   incoming?.resize?.(w, h);
 }
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => { setDprRungs(); resize(); });
+
+/**
+ * Frame pacing to pixel ratio. Only frames of a scene on show count (not a crossing, a load, a hidden tab, or a
+ * stall of a quarter second). Their time is smoothed; one rung down once it has stayed over DPR.downMs for
+ * 1.5 s, one up once it has stayed under DPR.upMs for longer (3 s, doubled each time a climb has to be undone
+ * at once), never two changes within a few seconds of each other.
+ */
+function paceDpr(now, raw) {
+  if (document.hidden || !state.ready || crossing || incoming || !(raw > 0 && raw < 250)) { dpr.over = dpr.under = 0; return; }
+  dpr.ema = dpr.ema ? dpr.ema + 0.1 * (raw - dpr.ema) : raw;
+  dpr.over = dpr.ema > DPR.downMs ? dpr.over + raw : 0;
+  dpr.under = dpr.ema < DPR.upMs ? dpr.under + raw : 0;
+  const since = now - dpr.changedAt;
+  if (dpr.over >= DPR_DOWN_HOLD_MS && since >= DPR_DOWN_GAP_MS && dpr.i > 0) {
+    // (A climb that could not be held: the next one waits twice as long.)
+    dpr.upHold = now - dpr.upAt < 10000 ? Math.min(60000, dpr.upHold * 2) : dpr.upHold;
+    stepDpr(-1, now);
+  } else if (dpr.under >= dpr.upHold && since >= DPR_UP_GAP_MS && dpr.i < dpr.rungs.length - 1) {
+    dpr.upAt = now;
+    stepDpr(1, now);
+  }
+}
+function stepDpr(dir, now) {
+  dpr.i += dir;
+  renderer.setPixelRatio(dpr.rungs[dpr.i]);
+  const w = window.innerWidth, h = window.innerHeight;
+  active?.resize?.(w, h);
+  incoming?.resize?.(w, h);
+  dpr.over = dpr.under = 0; dpr.changedAt = now;
+  if (dir < 0) dpr.stepDowns++; else dpr.stepUps++;
+}
+state.perf = {
+  isMobile,
+  get dpr() { return renderer.getPixelRatio(); },
+  get minDpr() { return dpr.rungs[0]; },
+  get maxDpr() { return dpr.max; },
+  get emaMs() { return dpr.ema; },
+  get stepDowns() { return dpr.stepDowns; },
+  get stepUps() { return dpr.stepUps; },
+  get rungs() { return [...dpr.rungs]; },
+};
 function onHistory() {
   if (parseRoute(location.hash).hash === state.route?.hash) return;
   // Back (or a new address) with the account or play screen open: the screen
@@ -481,8 +545,10 @@ function draw() {
   else if (active) renderScene(active, renderer);
 }
 renderer.setAnimationLoop((now) => {
-  const dt = Math.min(0.1, (now - last) / 1000); last = now;
-  if (paused) return;
+  const raw = now - last;
+  const dt = Math.min(0.1, raw / 1000); last = now;
+  if (paused) { dpr.over = dpr.under = 0; dpr.ema = 0; return; }
+  paceDpr(now, raw);
   director.update();
   update(dt, now / 1000);
   draw();
@@ -490,7 +556,7 @@ renderer.setAnimationLoop((now) => {
 if (import.meta.env.DEV) {
   let clock = performance.now() / 1000;
   state.flight = {
-    pause(value = true) { paused = value; },
+    pause(value = true) { paused = value; dpr.over = dpr.under = 0; dpr.ema = 0; },
     step(seconds = 0) {
       const count = Math.max(1, Math.ceil(seconds * 30));
       for (let i = 0; i < count; i++) { clock += seconds / count; update(seconds / count, clock); }

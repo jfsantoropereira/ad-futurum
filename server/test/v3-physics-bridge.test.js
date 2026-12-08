@@ -417,8 +417,12 @@ test('HTTP routes, TWO separate WS endpoints (/ws/v3/control/:id & /ws/v3/poses/
   });
   assert.deepEqual([...registeredTools.keys()].sort(), [
     'bubble_status',
+    'machine_actuate',
     'machine_control_mode',
+    'machine_control_program',
     'machine_ml_endpoint',
+    'machine_set_damping',
+    'machine_telemetry',
   ]);
   const epRes = await registeredTools.get('machine_ml_endpoint').fn({ id: 'v3-rover-1' });
   const ep = JSON.parse(epRes.content[0].text);
@@ -831,8 +835,9 @@ test('rebuilt bubbles keep the committed soil, and a failed control-mode switch 
   failMode = true;
   await assert.rejects(bridge.setControlMode('m-fresh', 'manual_drive'), /worker_refused_mode/);
   assert.equal(bridge.getControlMode('m-fresh'), 'stock_firmware');
+  // m-fresh stands where m-soil runs, so it wakes into m-soil's bubble (a shared bubble).
   const reopened = await bridge.wakeMachine('m-fresh');
-  assert.equal(reopened.machine_specs[0].control_mode, 'stock_firmware');
+  assert.equal(reopened.machine_specs.find((m) => m.id === 'm-fresh').control_mode, 'stock_firmware');
 });
 
 test('detaching a flyer closes its origin control handles; it controls cleanly at the destination', async (t) => {

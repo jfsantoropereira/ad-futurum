@@ -1,4 +1,5 @@
 import { LIMITS, computeDesign } from '../shared/design.js';
+import { reactorThermalWarning } from '../shared/sim/thermal.js';
 import { isAdf1 } from '../shared/v3/contract.js';
 import { computeAdf1Design } from '../shared/v3/compat.js';
 import { evaluateAdf1WithCad } from '../shared/cad/evaluate.js';
@@ -76,6 +77,35 @@ function checkDesignName(design) {
 export const ADF0_VEHICLE_RETIRED_ERROR =
   'adf/0 vehicle designs are retired: new vehicles require format "adf/1" with articulated links and suspension joints (joint_stiffness, springref, joint_damping, armature, equality); call guide({topic:"design"}) for working suspension templates.';
 
+function earthOnlyPartsWarning(stats) {
+  const earthParts = stats?.manufacturability?.earth_only_parts;
+  if (!Array.isArray(earthParts) || !earthParts.length) return null;
+  const labels = [];
+  const seen = new Set();
+  for (const part of earthParts) {
+    const label = part.material ? `${part.type} (${part.material})` : part.type;
+    if (!seen.has(label)) {
+      seen.add(label);
+      labels.push(label);
+    }
+  }
+  const kg = stats.manufacturability?.earth_only_kg;
+  const kgText = Number.isFinite(kg) && kg > 0 ? ` (${Math.round(kg * 100) / 100} kg)` : '';
+  return `earth_only_parts: ${labels.join(', ')}${kgText} must ship from Earth and cannot be fabricated via Mars ISRU`;
+}
+
+function withValidationWarnings(design, stats) {
+  if (!stats?.ok) return stats;
+  const existing = Array.isArray(stats.warnings) ? stats.warnings : [];
+  const extra = [];
+  const earthWarning = earthOnlyPartsWarning(stats);
+  if (earthWarning && !existing.includes(earthWarning)) extra.push(earthWarning);
+  const reactorWarning = reactorThermalWarning(design, stats);
+  if (reactorWarning && !existing.includes(reactorWarning)) extra.push(reactorWarning);
+  if (!extra.length) return stats;
+  return { ...stats, warnings: [...existing, ...extra] };
+}
+
 // Only incoming designs use the storage schema. Previously stored content keeps
 // its original bytes and id and is recomputed by storage as needed.
 export function validateIncomingDesign(design) {
@@ -84,7 +114,7 @@ export function validateIncomingDesign(design) {
     checkDesignName(design);
     const content = designContent(design);
     if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
-    return { ...content, stats: computeAdf1Design(design) };
+    return { ...content, stats: withValidationWarnings(design, computeAdf1Design(design)) };
   }
   // New vehicles must author articulated adf/1 links and suspension joints;
   // already-saved adf/0 vehicles remain grandfathered in storage.
@@ -104,7 +134,7 @@ export function validateIncomingDesign(design) {
   }
   const content = designContent(design);
   if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
-  return { ...content, stats: computeDesign(design) };
+  return { ...content, stats: withValidationWarnings(design, computeDesign(design)) };
 }
 
 /**
@@ -119,7 +149,7 @@ export async function validateIncomingDesignAsync(design) {
   const content = designContent(design);
   if (Buffer.byteLength(content.json) > DESIGN_BYTES) throw tooLarge();
   const cadEval = await evaluateAdf1WithCad(design, { includeStep: false, includeMeshes: false });
-  return { ...content, stats: computeAdf1Design(design, cadEval) };
+  return { ...content, stats: withValidationWarnings(design, computeAdf1Design(design, cadEval)) };
 }
 
 export function newDesign(design) {

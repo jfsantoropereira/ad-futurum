@@ -692,7 +692,7 @@ class TestSiteTerrainSdf(unittest.TestCase):
         """Bites in SDF-owned columns lower a tracked ground, so repeated bites go deeper or take nothing."""
         meshed, plain = flat_meshed_cfg(), flat_cfg()
         # Same scripted scoop path: identical bites and soil (pure bookkeeping).
-        for dx, z_tip, passes in ((0.14, 0.0, 1), (0.05, 0.0, 1), (0.1, -0.2, 3)):
+        for dx, z_tip, passes in ((0.14, -0.06, 1), (0.05, -0.06, 1), (0.1, -0.2, 3)):
             with self.subTest(dx=dx, z_tip=z_tip, passes=passes):
                 kg_s, n_s, _ = scripted_dig(meshed, dx, z_tip, passes)
                 kg_p, n_p, _ = scripted_dig(plain, dx, z_tip, passes)
@@ -714,7 +714,7 @@ class TestSiteTerrainSdf(unittest.TestCase):
         self.assertLess(abs(kg[0] - kg[1]) / kg[1], 0.20, f"soil sdf {kg[0]:.1f} kg vs heightfield {kg[1]:.1f} kg")
 
         # The bitten ground rides through hibernate/restore and through replay.
-        _, _, b = scripted_dig(meshed, 0.14, 0.0, 1)
+        _, _, b = scripted_dig(meshed, 0.14, -0.06, 1)
         snap = b.capture_snapshot()
         self.assertGreater(len(snap["sdf_dug"]), 0)
         again = PhysicsBubble(
@@ -771,7 +771,7 @@ class TestSiteTerrainSdf(unittest.TestCase):
     def test_restore_reports_current_terrain_hash(self) -> None:
         """After digs, a bubble reopened from the snapshot reports the dug terrain's hash, not the fresh patch's."""
         meshed = flat_meshed_cfg()
-        _, n, b = scripted_dig(meshed, 0.14, 0.0, 1)
+        _, n, b = scripted_dig(meshed, 0.14, -0.06, 1)
         self.assertGreater(n, 0)
         b.apply_voxel_edit({"op": "dig", "spec": {"shape": "box", "min": [-15.0, -0.3, -1.0], "max": [-14.0, 0.1, 1.0]}})
         self.assertEqual(b.terrain_patch_hash, b.terrain.compute_hash())

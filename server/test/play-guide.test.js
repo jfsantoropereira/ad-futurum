@@ -79,14 +79,15 @@ test('the handshake is short: what the game is, the timeline, start with guide',
   assert.match(instructionsFor('open'), /ships_launch.*5 minutes.*real time/);
 });
 
-test('the design topic carries the format, its rules and the sample rover inline', () => {
+test('the design topic carries the format, its rules and the sample rover pointer', () => {
   const design = guides.open.read('design');
   assert.match(design, /# Design format `adf\/0`/);
   assert.match(design, /unknown_design_field/);
   assert.match(design, /## Sample rover/);
-  assert.ok(design.includes('ID abcdef012345'));
-  const json = /```json\n([\s\S]*?)```/.exec(design.slice(design.indexOf('## Sample rover')))[1];
-  assert.deepEqual(JSON.parse(json), JSON.parse(sample.json), 'the sample is the stored design, whole');
+  const sampleSection = design.slice(design.indexOf('## Sample rover'));
+  assert.ok(sampleSection.includes('ID `abcdef012345`'));
+  assert.ok(sampleSection.includes('`design_get({id:"abcdef012345"})`'));
+  assert.doesNotMatch(sampleSection, /```json/);
   assert.doesNotMatch(design, /expandParts|reactorGeometry|pathfinder-rover\.json/);
 });
 
