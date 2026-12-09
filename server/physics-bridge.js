@@ -55,6 +55,8 @@ const REFUSAL_STOP = { blocked: 'blocked', land_forbidden: 'no_entry', forbidden
 const DEFAULT_WAKE_SWEEP_MS = 5000;
 const WAKE_BACKOFF_MS = 2000;
 const WAKE_BACKOFF_CAP_MS = 60_000;
+const WORKER_RECONNECT_BASE_MS = 1000;
+const WORKER_RECONNECT_CAP_MS = 15_000;
 const RAD_TO_DEG = 180 / Math.PI;
 // Proving-ground bubbles (server/v3/proving.js): their id is also their pose "site" and their one
 // machine's id. They never touch the world: no settlement, no meter, no voxels or things.
@@ -312,6 +314,8 @@ export function createPhysicsBridge({
   now = () => Date.now(),
   programIdleGraceMs = DEFAULT_PROGRAM_IDLE_GRACE_MS,
   wakeSweepMs = DEFAULT_WAKE_SWEEP_MS,
+  workerReconnectBaseMs = WORKER_RECONNECT_BASE_MS,
+  workerReconnectCapMs = WORKER_RECONNECT_CAP_MS,
   clustering = BUBBLE_CLUSTERING,
 } = {}) {
   const events = new EventEmitter();
@@ -479,6 +483,7 @@ export function createPhysicsBridge({
         workerEntry.mujoco_version = msg.mujoco_version || PHYSICS_DEFAULTS.mujoco_version;
         workerEntry.platform = msg.platform || null;
         workerEntry.status = 'online';
+        workerEntry.reconnectAttempt = 0;
         connectWorkerPoseSocket(workerEntry);
         events.emit('worker_online', workerEntry);
         for (const goal of programGoals.values()) if (goal.status === 'pending') dispatchProgramGoal(goal);
@@ -510,6 +515,62 @@ export function createPhysicsBridge({
     }
   }
 
+  function scheduleWorkerReconnect(entry) {
+    if (closed || !entry.url || entry.adapter || entry.reconnectTimer) return;
+    if (!(workerReconnectBaseMs > 0)) return;
+    const cap = Math.max(workerReconnectBaseMs, workerReconnectCapMs);
+    const delay = Math.min(cap, workerReconnectBaseMs * (2 ** entry.reconnectAttempt));
+    entry.reconnectAttempt += 1;
+    const timer = setTimeout(() => {
+      if (entry.reconnectTimer === timer) entry.reconnectTimer = null;
+      if (closed || entry.ws) return;
+      connectWorkerSocket(entry);
+    }, delay);
+    timer.unref?.();
+    entry.reconnectTimer = timer;
+  }
+
+  function connectWorkerSocket(entry, onSettled = null) {
+    if (closed || !entry.url || entry.adapter) {
+      onSettled?.();
+      return;
+    }
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    const ws = new WebSocket(entry.url, { headers: authHeaders(), perMessageDeflate: false });
+    entry.ws = ws;
+    ws.on('open', () => {
+      if (entry.ws !== ws) return;
+      entry.last_heartbeat_ms = now();
+    });
+    ws.on('message', (data) => {
+      if (entry.ws !== ws) return;
+      try {
+        const msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
+        handleWorkerMessage(entry, msg);
+        if (msg?.type === 'worker_hello') onSettled?.();
+      } catch { /* skip malformed worker msg */ }
+    });
+    ws.on('close', () => {
+      if (entry.ws !== ws) return;
+      entry.ws = null;
+      entry.status = 'offline';
+      if (entry.poseWs) {
+        try { entry.poseWs.close(); } catch { /* ignore */ }
+        entry.poseWs = null;
+      }
+      onSettled?.();
+      scheduleWorkerReconnect(entry);
+    });
+    ws.on('error', () => {
+      if (entry.ws !== ws) return;
+      entry.status = 'offline';
+      onSettled?.();
+    });
+  }
+
   /**
    * Register a remote WS worker (`{ url, arch?, capacity?, worker_id? }`) or
    * a custom/in-process worker adapter (`{ worker_id, arch, capacity, adapter }`).
@@ -531,6 +592,8 @@ export function createPhysicsBridge({
       latency_ms: 0,
       ws: null,
       poseWs: null,
+      reconnectTimer: null,
+      reconnectAttempt: 0,
       adapter: cfg.adapter || null,
       readyPromise: null,
     };
@@ -549,8 +612,6 @@ export function createPhysicsBridge({
 
     if (cfg.url) {
       entry.readyPromise = new Promise((resolve) => {
-        const ws = new WebSocket(cfg.url, { headers: authHeaders(), perMessageDeflate: false });
-        entry.ws = ws;
         let settled = false;
         const finish = () => {
           if (!settled) {
@@ -558,28 +619,7 @@ export function createPhysicsBridge({
             resolve(entry);
           }
         };
-        ws.on('open', () => {
-          entry.last_heartbeat_ms = now();
-        });
-        ws.on('message', (data) => {
-          try {
-            const msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
-            handleWorkerMessage(entry, msg);
-            if (msg?.type === 'worker_hello') finish();
-          } catch { /* skip malformed worker msg */ }
-        });
-        ws.on('close', () => {
-          entry.status = 'offline';
-          if (entry.poseWs) {
-            try { entry.poseWs.close(); } catch { /* ignore */ }
-            entry.poseWs = null;
-          }
-          finish();
-        });
-        ws.on('error', () => {
-          entry.status = 'offline';
-          finish();
-        });
+        connectWorkerSocket(entry, finish);
       });
     }
     return entry;
@@ -3511,8 +3551,16 @@ export function createPhysicsBridge({
     }
     pendingRpc.clear();
     for (const w of workers.values()) {
-      try { w.poseWs?.close(); } catch { /* ignore */ }
-      try { w.ws?.close(); } catch { /* ignore */ }
+      if (w.reconnectTimer) {
+        clearTimeout(w.reconnectTimer);
+        w.reconnectTimer = null;
+      }
+      const poseWs = w.poseWs;
+      const ws = w.ws;
+      w.poseWs = null;
+      w.ws = null;
+      try { poseWs?.close(); } catch { /* ignore */ }
+      try { ws?.close(); } catch { /* ignore */ }
       try { await w.adapter?.close?.(); } catch { /* ignore */ }
     }
     workers.clear();

@@ -697,6 +697,7 @@ class PhysicsWorkerServer:
             self.host,
             self.port,
             compression=None,  # disable per-message deflate to keep 50 Hz p99 minimal
+            max_size=16 * 1024 * 1024,  # wide 257x257 terrain + SDF bubble_open payloads exceed 1 MiB default
             max_queue=64,
         )
         # Resolve actual bound port (supports port=0 ephemeral binding in tests)
