@@ -39,6 +39,8 @@ const refused = async (promise) => {
   try { await promise; } catch (error) { return error; }
   assert.fail('expected a refusal');
 };
+// The Kestrel as it shipped before Season 0 dropped it: a player's old copy of it is still refused by name.
+const kestrelDesign = JSON.parse(readFileSync(path.join(root, 'server/test/fixtures/adf0/aircraft.json'), 'utf8'));
 const box = (name, size, material = 'aluminum') => ({ name, kind: 'structure', parts: [{ type: 'box', size, material }] });
 // The stock reactor at another power: its keep-out is 100 m x sqrt(P / 10 kW).
 function reactor(name, power_w) {
@@ -167,9 +169,9 @@ test('when packing leaves out a piece already aboard, the refusal is about the p
 });
 
 test('the Season 0 Kestrel refused by id says why (B2)', async (t) => {
-  const { store, game, stock } = await fixture(t);
+  const { store, game, own } = await fixture(t);
   const player = store.createPlayer('Flyer');
-  const error = await refused(game.setCargo(player, stock('aircraft.json'), { add: 1 }));
+  const error = await refused(game.setCargo(player, own(player, kestrelDesign), { add: 1 }));
   assert.equal(error.message, 'folding_required');
   assert.equal(error.field, 'design_id');
   assert.match(error.reason, /Kestrel revision was shipped disassembled and has no stowed geometry here, so it can never be loaded/);
@@ -192,9 +194,9 @@ test('the room a lane leaves is the room the layout gives, on its 0.5 m grid; a 
 });
 
 test('a plot full of machines and things they come to says no room left, not that the lane leaves 0 m (round 2, 8)', async (t) => {
-  const { store, stock } = await fixture(t);
+  const { store, stock, own } = await fixture(t);
   // The hold as requirePlotRoom sees it (mass and packing are checked before it): machines fill the lane zone.
-  const carrier = stock('carrier.json'), bin = stock('feed-bin.json');
+  const carrier = own(store.createPlayer('Hauler'), JSON.parse(readFileSync(path.join(root, 'server/test/fixtures/adf0/carrier.json'), 'utf8'))), bin = stock('feed-bin.json');
   const cargo = [{ design_id: bin, slot: -1, qty: 20 }, { design_id: carrier, slot: -1, qty: 220 }];
   let error;
   try { requirePlotRoom(store, cargo, carrier, 1, () => 'Carrier'); } catch (caught) { error = caught; }
@@ -221,11 +223,11 @@ test('pallets with "any": a piece no pallet can take is told why by an empty pal
 });
 
 test('a piece aboard that can never pack is named, not the piece being added (round 2, 10a)', async (t) => {
-  const { store, game, stock, own } = await fixture(t);
+  const { store, game, own } = await fixture(t);
   const player = store.createPlayer('Blocked Hold');
   const ship = store.ship(player.id, 1).id;
   // Written straight to the hold, as an older server could: the folded Kestrel, then an invalid design.
-  const kestrel = stock('aircraft.json');
+  const kestrel = own(player, kestrelDesign);
   store.transaction(() => store.setCargo(ship, kestrel, -1, 1));
   const crate = own(player, box('Small crate', [0.5, 0.5, 0.5]));
   let error = await refused(game.setCargo(player, crate, { add: 1 }));

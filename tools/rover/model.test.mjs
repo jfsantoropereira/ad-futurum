@@ -7,7 +7,7 @@ import {
   driveForce, electricalWork, soilCuttingForce, soilDensity, solarPower, updateCharge,
 } from '../../client/src/scenes/mars/rover/model.js';
 
-const pathfinder = JSON.parse(readFileSync(new URL('../../content/season0/pathfinder-rover.json', import.meta.url)));
+const pathfinder = JSON.parse(readFileSync(new URL('../../server/test/fixtures/adf0/pathfinder-rover.json', import.meta.url)));
 
 test('regolith cutting force agrees with the design estimate', () => {
   const { dig } = computeDesign(pathfinder).perf;

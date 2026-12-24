@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { testTerrain } from '../../shared/sim/terrain.js';
 import { describeDesign, planLanding, plotFit } from '../landing.js';
-import { fixture, root } from './fixture.js';
+import { fixture, root, sample } from './fixture.js';
+import { designFile } from './world-fixture.js';
 import { makeDesign } from '../input.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -81,8 +82,9 @@ test('adding pieces one at a time: the plot is refused 409 plot_full like mass, 
   const loader = store.createPlayer('Piece Loader');
   const box = (name, size) => makeDesign({ format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material: 'aluminum' }] });
   const crate = box('Crate', [0.5, 0.4, 0.5]), post = box('Post', [0.3, 1, 0.3]);
-  store.transaction(() => { store.putDesign(loader.id, crate); store.putDesign(loader.id, post); });
-  const small = [id('starter-buggy.json'), crate.id, id('lamp-post.json'), post.id];
+  const pup = makeDesign(JSON.parse(readFileSync(designFile('starter-buggy.json'), 'utf8')));
+  store.transaction(() => { for (const design of [pup, crate, post]) store.putDesign(loader.id, design); });
+  const small = [pup.id, crate.id, id('lamp-post.json'), post.id];
   const each = [];
   let last;
   for (let i = 0; i < 240; i++) {
@@ -100,7 +102,7 @@ test('a hold that already exceeds its plot keeps its pieces, is marked, and take
   const f = await fixture(t);
   const { token, player } = await f.signup('Over Loaded');
   const seeded = (await f.json('/api/designs?published=1&limit=100')).designs.filter((d) => d.owner.name === 'FOUNDER');
-  const fold = seeded.find((d) => d.name === 'Fold array').id, pup = seeded.find((d) => d.name === 'Pup').id;
+  const fold = seeded.find((d) => d.name === 'Fold array').id, rover = seeded.find((d) => d.name === sample.name).id;
   // Loaded before the plot was a limit: written straight to the hold.
   const db = new DatabaseSync(path.join(f.dir, 'data', 'adf.db'));
   t.after(() => db.close());
@@ -111,7 +113,7 @@ test('a hold that already exceeds its plot keeps its pieces, is marked, and take
   const plan = plotFit([{ design_id: 'fold-array', slot: -1, qty: 120 }], describe, starship);
   assert.deepEqual(manifest.plot, { side_m: 120, fits: false, placed: plan.placed, unplaced: [{ design_id: fold, qty: 120 - plan.placed }], more: [] });
   // Nothing more goes aboard, of any design; taking pieces off is always allowed.
-  assert.equal((await f.json('/api/manifest/items', post({ design_id: pup, add: 1 }, token), 409)).error, 'plot_full');
+  assert.equal((await f.json('/api/manifest/items', post({ design_id: rover, add: 1 }, token), 409)).error, 'plot_full');
   assert.equal((await f.json('/api/manifest/items', post({ design_id: fold, add: 1 }, token), 409)).error, 'plot_full');
   const fewer = await f.json('/api/manifest/items', post({ design_id: fold, add: -10 }, token));
   assert.equal(fewer.items.find((item) => item.design_id === fold).qty, 110);

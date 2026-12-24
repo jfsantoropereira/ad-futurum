@@ -7,7 +7,7 @@ import { makeFlight } from '../../client/src/scenes/mars/rover/flight.js';
 import { updateCharge } from '../../client/src/scenes/mars/rover/model.js';
 import { createSimulation, initPhysics, makeEquipment, prepareParts, STEP } from '../../client/src/scenes/mars/rover/physics.js';
 
-const load = (file) => JSON.parse(readFileSync(new URL(`../../content/season0/${file}.json`, import.meta.url)));
+const load = (file) => JSON.parse(readFileSync(new URL(`../../server/test/fixtures/adf0/${file}.json`, import.meta.url)));
 
 function range(design) {
   const stats = computeDesign(design);

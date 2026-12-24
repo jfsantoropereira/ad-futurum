@@ -24,7 +24,7 @@ import { openStore } from '../storage.js';
 import { seedSeason0 } from '../season0.js';
 import { makeWorld, newThing } from '../world.js';
 import { fixture, root } from './fixture.js';
-import { exhibit, forever } from './world-fixture.js';
+import { addDesign, designFile, exhibit, forever } from './world-fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -41,12 +41,6 @@ async function temp(t) {
   const dir = await mkdtemp(path.join(parent, 'adf-stageb-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
-}
-
-function addDesign(store, owner, file) {
-  const data = makeDesign(JSON.parse(readFileSync(path.join(root, 'content/season0', file))));
-  store.transaction(() => store.putDesign(owner.id, data, true));
-  return data;
 }
 
 async function harness(t, options = {}) {
@@ -96,7 +90,7 @@ test('founder site imports a machine once and progress resumes with stable IDs',
   layout.machines[0].program[0].seconds = 1;
   await writeFile(path.join(seedsDir, 'site-jezero.json'), JSON.stringify(layout));
   for (const file of ['battery-bank.json', 'starter-digger.json']) {
-    await copyFile(path.join(root, 'content/season0', file), path.join(seedsDir, file));
+    await copyFile(designFile(file), path.join(seedsDir, file));
   }
   const h = await harness(t, { seedsDir });
   const id = 'season0-jezero-machine-digger';

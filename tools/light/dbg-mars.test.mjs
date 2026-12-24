@@ -11,7 +11,7 @@ import { makeFlight } from '../../client/src/scenes/mars/rover/flight.js';
 import { createSimulation, initPhysics, makeEquipment, makeGround, prepareParts, STEP } from '../../client/src/scenes/mars/rover/physics.js';
 
 const root = new URL('../../', import.meta.url);
-const load = async (file) => JSON.parse(await readFile(new URL(`content/season0/${file}.json`, root)));
+const load = async (file) => JSON.parse(await readFile(new URL(`server/test/fixtures/adf0/${file}.json`, root)));
 const hooks = registerHooks({
   resolve(name, context, next) {
     return next(name.startsWith('@shared/') ? new URL(name.slice(1), root).href : name, context);

@@ -3,7 +3,6 @@
 // world's reads, and are gone with ADF_WORLD=off.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import express from 'express';
@@ -13,6 +12,7 @@ import { makeKey } from '../auth.js';
 import { ApiError } from '../input.js';
 import { makeMarketRuntime } from '../econ/market.js';
 import { makeReadBudget } from '../read-budget.js';
+import { publicReactorId } from '../season0.js';
 import { fixture, root } from './fixture.js';
 import { harness, make } from './world-fixture.js';
 import { legacyMarketRules } from './market-rules-fixture.js';
@@ -50,9 +50,8 @@ test('the economy reads over HTTP and MCP: same handlers, same codes, on the rea
   } };
   const server = await fixture(t, { worldProviders: providers(), readBudget });
   const { token, player } = await server.signup('READER');
-  const layout = JSON.parse(readFileSync(new URL('../../content/season0/site-jezero.json', import.meta.url), 'utf8'));
-  const id = `season0-jezero-machine-${layout.machines[0].key}`;
-  // Seeding takes several scheduler turns. Wait for the machine this test needs.
+  // The one thing a new Jezero has: a public reactor. Seeding takes several scheduler turns, so wait for it.
+  const id = publicReactorId('jezero', 1);
   const readyBy = performance.now() + 30000;
   const machineRoute = `/api/machines/${id}`;
   let seeded = await server.request(machineRoute);

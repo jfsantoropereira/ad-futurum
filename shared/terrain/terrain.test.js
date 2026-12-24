@@ -1,5 +1,6 @@
 // The shared height and material model: the same ground for the server and the browser.
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { MATERIALS as ENGINE_MATERIALS } from '../sim/soil.js';
 import { lattice, terrainProvider } from '../sim/terrain.js';
@@ -11,6 +12,10 @@ import { digest, probe, probeMath } from './probe.js';
 
 const bits = (v) => { const b = new BigUint64Array(new Float64Array([v]).buffer)[0]; return b.toString(16).padStart(16, '0'); };
 const fresh = async (site, opts) => createTerrainModel(site, await loadSite(site, fileReader(), opts));
+// The shipped maps have no works. These are the works of the bases that stood there: roads, pads, cuts and heaps.
+const layouts = fileReader(fileURLToPath(new URL('./fixtures', import.meta.url))), ground = fileReader();
+const builtReader = (name) => (name.endsWith('-layout.json') ? layouts : ground)(name);
+const freshBuilt = async (site) => createTerrainModel(site, await loadSite(site, builtReader));
 
 // What this model answers to the fixed questions of probe.js, without a
 // layout (so that moving the base does not move these). They change only when
@@ -149,12 +154,12 @@ for (const site of ['jezero', 'korolev']) {
     assert.ok(model.obstacles(...box, 0.5).length > all.length, 'smaller stones on request');
     assert.deepEqual(model.obstacles(...box), all);
     // None on worked ground, nor with any part of it over a work or a placement.
-    const wb = model.works.box;
+    const built = await freshBuilt(site), wb = built.works.box;
     let onBase = 0;
-    for (const r of model.obstacles(wb[0], wb[1], wb[2], wb[3], 0.5)) {
+    for (const r of built.obstacles(wb[0], wb[1], wb[2], wb[3], 0.5)) {
       onBase++;
-      assert.equal(model.surfaceAt(r.x, r.z), '', `a stone on worked ground at ${r.x}, ${r.z}`);
-      assert.ok(!model.works.clear(r.x, r.z, r.radius), `a stone reaching onto the works at ${r.x}, ${r.z}`);
+      assert.equal(built.surfaceAt(r.x, r.z), '', `a stone on worked ground at ${r.x}, ${r.z}`);
+      assert.ok(!built.works.clear(r.x, r.z, r.radius), `a stone reaching onto the works at ${r.x}, ${r.z}`);
     }
     assert.ok(onBase > 0, 'stones lie between the works');
   });
@@ -162,7 +167,7 @@ for (const site of ['jezero', 'korolev']) {
 
 for (const site of ['jezero', 'korolev']) {
   test(site + ': the layout’s works are ground, with their materials, and part of the version', { timeout: 120000 }, async () => {
-    const bare = await fresh(site, { layout: false }), worked = await fresh(site);
+    const bare = await fresh(site, { layout: false }), worked = await freshBuilt(site);
     const works = worked.layout.works;
     assert.ok(works.length > 20 && worked.works.count === works.length);
     assert.notEqual(bare.version, worked.version);
@@ -233,13 +238,13 @@ for (const site of ['jezero', 'korolev']) {
     const wb = worked.works.box;
     for (const [x, z] of [[wb[0] - 300.25, wb[1] - 100.5], [wb[2] + 250, wb[3] + 80.75], [9000.25, -7000.5]]) assert.equal(worked.heightAt(x, z), bare.heightAt(x, z));
     // One work moved by a millimetre is other ground.
-    const data = await loadSite(site, fileReader());
+    const data = await loadSite(site, builtReader);
     const moved = { ...data, layout: { ...data.layout, works: data.layout.works.map((q, i) => (i || !q.plane ? q : { ...q, plane: [q.plane[0], q.plane[1], q.plane[2] + 0.001, q.plane[3], q.plane[4]] })) } };
     assert.notEqual(createTerrainModel(site, moved).version, worked.version);
   });
 
   test(site + ': the works are continuous, and the grid they are found through changes nothing', { timeout: 120000 }, async () => {
-    const worked = await loadTerrainModel(site), layout = worked.layout, H = worked.field.H;
+    const worked = await freshBuilt(site), layout = worked.layout, H = worked.field.H;
     // The same works through grids of other cell sizes: the same ground, to the bit, on and round every work.
     const a = createWorks(layout), b = createWorks(layout, { cell: 41 }), c = createWorks(layout, { cell: 7 });
     const ta = {}, tb = {}, tc = {};

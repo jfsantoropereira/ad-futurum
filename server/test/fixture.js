@@ -13,6 +13,8 @@ import { PROVING_COURSE_VERSION } from '../../shared/terrain/proving-ground.js';
 export const PASSWORD = 'correct horse battery';
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const sample = JSON.parse(await readFile(new URL('../../content/season0/pathfinder-rover.json', import.meta.url), 'utf8'));
+// The same rover in the adf/0 format: checked without the CAD kernel and driven by the engine's own planner.
+export const sampleAdf0 = JSON.parse(await readFile(new URL('./fixtures/adf0/pathfinder-rover.json', import.meta.url), 'utf8'));
 export const sampleAdf1 = makeSixLinkRoverAdf1();
 
 // Host scheduling can make a read look expensive. Tests that exercise the

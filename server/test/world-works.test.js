@@ -9,7 +9,7 @@ import { SINTER } from '../../shared/sim/soil.js';
 import { testTerrain } from '../../shared/sim/terrain.js';
 import { LAND } from '../world-land.js';
 import { seedSeason0 } from '../season0.js';
-import { digest, EPOCH, exhibit, forever, harness, make, readMeter, sameDigest, soilBalance, temp } from './world-fixture.js';
+import { designFile, digest, EPOCH, exhibit, forever, harness, make, readMeter, sameDigest, soilBalance, temp } from './world-fixture.js';
 import { root } from './fixture.js';
 
 const HOUR = 3600000;
@@ -549,7 +549,7 @@ test('FOUNDER’s machines come from the site layout with their programs, keep t
   const dir = await temp(t, 'adf-layout-');
   const content = path.join(dir, 'content');
   await mkdir(content);
-  for (const file of ['excavator.json', 'hauler.json']) await copyFile(path.join(root, 'content/season0', file), path.join(content, file));
+  for (const file of ['excavator.json', 'hauler.json']) await copyFile(designFile(file), path.join(content, file));
   const quarry = forever([{ kind: 'dig', from: [0, 0], to: [10, 10], depth_m: 0.5, on_full: 'next' }, { kind: 'dump', pos: [30, 5], radius_m: 8 }], 0.05);
   const layout = (machines) => writeFile(path.join(content, 'site-jezero.json'), JSON.stringify({ placements: [], machines }));
   await layout([{ key: 'badger-1', file: 'excavator.json', pos: [-12, 5], name: 'Badger 1', program: quarry },

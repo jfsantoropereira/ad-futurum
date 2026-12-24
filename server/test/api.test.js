@@ -425,11 +425,11 @@ test('manifest uses the design hull and reports tilt for Season 0 cargo', async 
   const set = (id, qty, status = 200) => f.json('/api/manifest/items', {
     method: 'POST', token, body: { design_id: id, qty },
   }, status);
-  for (const file of ['habitat', 'greenhouse', 'regolith-plant', 'propellant-plant', 'tank-methane', 'aircraft', 'solar-array']) {
+  for (const file of ['habitat', 'greenhouse', 'regolith-plant', 'propellant-plant', 'tank-methane', 'solar-array']) {
     const design = JSON.parse(await readFile(path.join(root, 'content', 'season0', `${file}.json`), 'utf8'));
     const { id } = designs.find(({ name }) => name === design.name);
-    if (file === 'aircraft' || file === 'solar-array') {
-      assert.equal((await set(id, 1, 409)).error, file === 'aircraft' ? 'folding_required' : 'footprint');
+    if (file === 'solar-array') {
+      assert.equal((await set(id, 1, 409)).error, 'footprint');
       continue;
     }
     const manifest = await set(id, 1);

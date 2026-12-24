@@ -1,7 +1,7 @@
 // Shared set-up for the Mars world tests: a flat site on a clock the test steps by hand.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -32,8 +32,19 @@ export async function temp(t, prefix = 'adf-world-test-') {
   return dir;
 }
 
-export function addDesign(store, owner, file, change) {
-  const raw = JSON.parse(readFileSync(path.join(root, 'content/season0', file)));
+// A vehicle in the adf/0 format where there is one: the engine plans those itself, so a test needs no
+// physics worker. The Season 0 vehicles are adf/1 and wait for one. Everything else is the Season 0 file.
+export function designFile(file) {
+  const legacy = path.join(root, 'server/test/fixtures/adf0', file);
+  return existsSync(legacy) ? legacy : path.join(root, 'content/season0', file);
+}
+
+export const addDesign = (store, owner, file, change) => putDesign(store, owner, designFile(file), change);
+/** The Season 0 file itself, adf/1 or not: for tests about the design, not about driving it. */
+export const addShipped = (store, owner, file, change) => putDesign(store, owner, path.join(root, 'content/season0', file), change);
+
+function putDesign(store, owner, file, change) {
+  const raw = JSON.parse(readFileSync(file));
   change?.(raw);
   const data = makeDesign(raw);
   store.transaction(() => store.putDesign(owner.id, data, true));

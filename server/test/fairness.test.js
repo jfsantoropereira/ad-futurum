@@ -18,7 +18,7 @@ import { makeLimits, SIGNUP, wideGroup } from '../limits.js';
 import { makePreviews, PICTURE_WAIT_MS } from '../previews.js';
 import { makeReadBudget } from '../read-budget.js';
 import { openStore } from '../storage.js';
-import { fixture, PASSWORD, sample } from './fixture.js';
+import { fixture, PASSWORD, sampleAdf0 } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -694,7 +694,7 @@ test('an agent is told which field, which rule and how much room, and can delete
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer ' + owner.token } } }));
   t.after(() => client.close());
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
-  const adf0Machine = { ...sample, kind: 'machine' };
+  const adf0Machine = { ...sampleAdf0, kind: 'machine' };
   const withId = { ...adf0Machine, name: 'x1', parts: adf0Machine.parts.map((part) => ({ ...part, id: 'wheel_left' })) };
   for (const name of ['design_validate', 'design_save']) {
     const refused = await call(name, { design: withId });

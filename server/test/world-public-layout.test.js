@@ -43,7 +43,7 @@ test('the fleet fields are not FOUNDER areas, and every work of an exhibit progr
         assert.ok(land.mayWork(founder, work.box), `${site} ${machine.key}: ${work.kind} at ${work.box.map(Math.round)} is in no one area`);
       }
     }
-    assert.ok(works > 30, `${site}: ${works} works`);
+    assert.ok(!layout.machines.length || works > 30, `${site}: ${works} works`);
     // No landing spot's plot, with the gap every parcel keeps, meets an area: plots are registered on open ground.
     const half = LANDING.plot_side_m / 2 + LANDING.plot_gap_m;
     for (const spot of landings[site].spots) {

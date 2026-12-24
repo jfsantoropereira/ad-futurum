@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { billOfMaterials, computeDesign, computePart, expandParts, validateDesign } from './design.js';
+import './v3/compat.js';   // computeDesign reads adf/1 designs through this
 import { FLUIDS, ISRU_APPARATUS, MATERIALS } from './materials.js';
 import { packCargo } from './packer.js';
 import {

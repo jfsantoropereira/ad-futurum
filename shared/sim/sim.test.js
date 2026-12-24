@@ -5,6 +5,7 @@ import { planRoute, PROGRAM_LIMITS, stateAt, validateProgram } from './index.js'
 import { readFileSync } from 'node:fs';
 import { MARS } from '../constants.js';
 import { computeDesign } from '../design.js';
+import '../v3/compat.js';   // computeDesign and machineModel read adf/1 designs through this
 import { MOTOR } from '../materials.js';
 import { rangeHeight, rangeLanes } from './range-fixture.js';
 import { cuttingForce, digPerformance, driveRates, GROUND, machineModel, rideSpeed, rollingResistance, slopeLimit, stability } from './model.js';
@@ -152,7 +153,7 @@ const season0 = (file) => {
   const stats = computeDesign(design);
   return { design, stats, model: machineModel(stats, design) };
 };
-const fleet = ['pathfinder-rover.json', 'hauler.json', 'excavator.json', 'starter-digger.json', 'starter-buggy.json'].map(season0);
+const fleet = ['pathfinder-rover.json', 'hauler.json', 'excavator.json', 'starter-digger.json', 'starter-buggy.json', 'scout.json', 'grader.json', 'ice-rig.json'].map(season0);
 const scaled = (model, factor) => ({ ...model, mass_kg: model.mass_kg * factor });
 
 test('driving: no machine gets more work out than its motors put in, or drives where its wheels cannot hold', () => {
