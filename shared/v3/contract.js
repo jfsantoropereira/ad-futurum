@@ -488,6 +488,21 @@ export function actuatedJoints(design) {
   return design.joints.filter((j) => j && j.actuator != null);
 }
 
+/** A design full of such numbers gets the first few named, not all. */
+const MAX_NOT_FINITE = 10;
+
+/** Every number in a design must be finite, also in fields that have no check of their own. */
+function checkAllFinite(val, path, errors) {
+  if (errors.length >= MAX_NOT_FINITE) return;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) errors.push(`${path}: must be a finite number`);
+  } else if (Array.isArray(val)) {
+    val.forEach((item, i) => checkAllFinite(item, `${path}[${i}]`, errors));
+  } else if (val && typeof val === 'object') {
+    for (const [k, v] of Object.entries(val)) checkAllFinite(v, path ? `${path}.${k}` : k, errors);
+  }
+}
+
 function checkDim(v, path, errors, { allowZero = false } = {}) {
   if (!isFiniteNum(v)) {
     errors.push(`${path}: must be a finite number`);
@@ -544,6 +559,14 @@ function validateSketch(sketch, path, errors) {
         sketch.segments.forEach((seg, idx) => {
           if (!seg || typeof seg !== 'object' || !isVec2(seg.to)) {
             errors.push(`${path}.segments[${idx}].to: must be [x, y]`);
+          }
+          if (seg?.bulge !== undefined && !isFiniteNum(seg.bulge)) {
+            errors.push(`${path}.segments[${idx}].bulge: must be a finite number`);
+          }
+          for (const key of ['via', 'cp1', 'cp2']) {
+            if (seg?.[key] !== undefined && !isVec2(seg[key])) {
+              errors.push(`${path}.segments[${idx}].${key}: must be [x, y] finite numbers`);
+            }
           }
         });
       }
@@ -1179,6 +1202,11 @@ export function validateAdf1Structure(rawDesign) {
   if (damperCount > DAMPER_LIMITS.max_per_design) {
     errors.push(`components: ${damperCount} dampers exceed max ${DAMPER_LIMITS.max_per_design}`);
   }
+
+  // Last, so that a field's own message comes first; a number already reported is not repeated.
+  const notFinite = [];
+  checkAllFinite(design, '', notFinite);
+  for (const e of notFinite) if (!errors.includes(e)) errors.push(e);
 
   return { ok: errors.length === 0, errors, warnings, resolved: design };
 }
