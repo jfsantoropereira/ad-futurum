@@ -559,8 +559,9 @@ export function createPhysicsBridge({
 
   /** Send out the program steps that wait for a worker, a few at a time. */
   function wakePending() {
+    if (closed) return; // runWaker takes nothing off the queue any more
     for (const goal of programGoals.values()) if (goal.status === 'pending' && (goal.next_wake_ms ?? 0) <= now()) wakeQueue.add(goal);
-    while (wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
+    while (!closed && wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
   }
 
   async function runWaker() {
@@ -1970,7 +1971,7 @@ export function createPhysicsBridge({
       goal.status = 'pending';
       wakeQueue.add(goal);
     }
-    while (wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
+    while (!closed && wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
     for (const [mid, ctl] of machineControl) {
       if (ctl.pending || !codeDriven(mid) || programGoals.has(mid) || pendingWakes.has(mid) || blockStates.get(mid)?.blocked) continue;
       const b = bubbles.get(machineToBubble.get(mid));

@@ -380,3 +380,29 @@ test('with no worker up, no terrain is worked out for the machines that wait', a
   await sleep(400);
   assert.equal(s.patches, 0);
 });
+
+// (Gone wrong, the bridge loops for ever. Here that ends in "Map maximum size exceeded" after some seconds: the test runner counts promises.)
+test('the server closes though a machine waits for its worker and another worker says hello meanwhile', async (t) => {
+  const s = await started(t), [lost] = s.workers, proving = new StandIn(s.fleet, 'proving'), late = new StandIn(s.fleet, 'late');
+  s.workers.push(proving, late);
+  await proving.listen();
+  await s.bridge.registerWorker({ url: proving.url }).readyPromise;
+  await s.bridge.openProvingBubble({ bubbleId: 'proving_closing01', design: { format: 'adf/1' } });
+  assert.equal(proving.bubbles.size, 1);
+  await lost.unplug();
+  while (s.bridge.getBubbleForMachine('rover-0').status === 'active') await sleep(5);
+  // Closing waits for the proving session's worker, which answers only once the late one has said hello.
+  let answer;
+  proving.queue = new Promise((resolve) => { answer = resolve; });
+  await late.listen();
+  s.bridge.registerWorker({ url: late.url });
+  let closed = false;
+  const hello = new Promise((resolve) => { s.bridge.events.on('worker_online', (w) => { if (w.worker_id === late.id) resolve(closed); }); });
+  const closing = s.bridge.close().then(() => { closed = true; });
+  assert.equal(await hello, false, 'the hello came while the server was closing');
+  await sleep(20);
+  answer();
+  await closing;
+  assert.equal(late.opens, 0);
+  s.sound();
+});
