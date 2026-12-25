@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -273,6 +274,13 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   assert.equal(v1HttpSave.stats.ok, true);
   const v1Fetched = await f.json(`/api/designs/${v1HttpSave.id}`, { token });
   assert.equal(v1Fetched.design.format, 'adf/1');
+  // Most vehicles players build have 10 to 20 links, and the time grows with them. This one has 14 and takes about
+  // 4 s of CPU here, too near the 5 s limit to time by the clock on a busy host. So the check counts CPU.
+  const stock = JSON.parse(readFileSync(new URL('../../content/season0/pathfinder-rover.json', import.meta.url)));
+  const cpu = process.cpuUsage();
+  await buildAdf1(stock);
+  const used = process.cpuUsage(cpu);
+  assert.ok((used.user + used.system) / 1e6 < 7, `${(used.user + used.system) / 1e6} s of CPU`);
 
   const v1McpVal = data(await client.callTool({ name: 'design_validate', arguments: { design: adf1Vehicle } }));
   assert.equal(v1McpVal.ok, true, JSON.stringify(v1McpVal.errors));

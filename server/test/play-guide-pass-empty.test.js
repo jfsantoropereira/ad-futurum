@@ -28,7 +28,7 @@ async function atReactor(t, withBank) {
   const h = await harness(t);
   const owner = h.player('Ann');
   h.plot(owner, [0, 0], 400);
-  const reactor = h.design('reactor-unit.json'), rover = h.design('pathfinder-rover.json'), bank = h.design('battery-bank.json');
+  const reactor = h.design('reactor-unit.json'), rover = h.shipped('pathfinder-rover.json'), bank = h.design('battery-bank.json');
   h.add(make('reactor', owner, reactor, { kind: 'placement', pos: [0, 0], time: h.time }));
   if (withBank) h.add(make('bank', owner, bank, { kind: 'placement', pos: [0, 150], time: h.time, battery_Wh: 0 }));
   const keepOut = h.world.get('reactor').thing.keep_out_m;
