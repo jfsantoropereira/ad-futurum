@@ -64,20 +64,20 @@ const p95 = (list) => list[Math.floor(list.length * 0.95)];
 
 test('behind a link six times slower than the stream, poses stay fresh and the link stays full', () => {
   const { from, latest, last } = run({ ms: 16_000, rate: () => 200, stopAt: 15_000 });
-  assert.ok(p95(from(0, 1000)) < 700, `first second: ${p95(from(0, 1000))} ms`);
-  assert.ok(p95(from(4000, 15_000)) < 500, `later: ${p95(from(4000, 15_000))} ms`);
+  assert.ok(p95(from(0, 1000)) < 800, `first second: ${p95(from(0, 1000))} ms`);
+  assert.ok(p95(from(4000, 15_000)) < 650, `later: ${p95(from(4000, 15_000))} ms`);
   assert.ok(from(5000, 9000).length > 0.9 * (4000 * 200) / 1240, 'the link is used');
   assert.deepEqual(latest, last, 'the last pose of every machine arrives after the stream stops');
 });
 
 test('poses are fresh again soon after a stall, a slow-down and a page that was busy', () => {
   const stall = run({ ms: 16_000, rate: (t) => (t > 3000 && t < 13_000 ? 0 : 200) });
-  assert.ok(p95(stall.from(14_000, 16_000)) < 500);
+  assert.ok(p95(stall.from(14_000, 16_000)) < 650);
   const slower = run({ ms: 9000, rate: (t) => (t < 3000 ? 12_500 : 200) });
   assert.ok(slower.from(1000, 3000).length > 1950, 'all of it on a fast link');
-  assert.ok(p95(slower.from(6000, 9000)) < 500);
+  assert.ok(p95(slower.from(6000, 9000)) < 650);
   const busy = run({ ms: 25_000, rate: () => 200, busy: (t) => t < 1500 });
-  assert.ok(p95(busy.from(16_000, 25_000)) < 500, 'a late first answer is not taken for the delay of the link for good');
+  assert.ok(p95(busy.from(16_000, 25_000)) < 650, 'a late first answer is not taken for the delay of the link for good');
 });
 
 test('a waiting frame goes only when every machine in it has a newer one', () => {
@@ -124,7 +124,39 @@ test('wrong, repeated and missing answers neither crash nor pile up memory', () 
   }
   assert.ok(liar.bufferedAmount < 80_000, `${liar.bufferedAmount} bytes held`);
   for (let i = 0; i < 2000 && !liar.terminated; i++) lied.push({ type: 'proving_sdf_edit', chunks: 'x'.repeat(10_000) });
-  assert.ok(liar.terminated && liar.bufferedAmount < 9_000_000, 'edits are not dropped, so the viewer is');
+  assert.ok(liar.terminated && liar.bufferedAmount < 4_300_000, 'edits are not dropped, so the viewer is');
+});
+
+test('a silent viewer of terrain edits is let go at about 1 MB, a slow one that still answers is kept', () => {
+  /** One 10 kB edit a second that the socket does not get rid of; the page answers one mark every `answerEvery` seconds. */
+  const watch = (seconds, answerEvery) => {
+    let t = 0;
+    const ws = fakeSocket();
+    ws.takes = false;
+    const feed = createPoseFeed(ws, () => t);
+    let answered = 0;
+    for (let s = 1; s <= seconds && !ws.terminated; s++) {
+      t = s * 1000;
+      feed.push({ type: 'proving_sdf_edit', chunks: 'x'.repeat(10_000) });
+      if (s % answerEvery === 0) feed.answer(answered += 1);
+    }
+    return ws;
+  };
+  const silent = watch(600, Infinity);
+  assert.ok(silent.terminated && silent.bufferedAmount < 1_100_000, `${silent.bufferedAmount} bytes held`);
+  const slow = watch(300, 10);
+  assert.ok(!slow.terminated && slow.bufferedAmount > 2_900_000);
+});
+
+test('a link that is always full is measured again without a long gap in the poses', () => {
+  const { from } = run({ ms: 40_000, rate: () => 900, rtt: 170 }); // the stream is 1.2 MB/s
+  for (let t = 5000; t < 40_000; t += 1000) assert.ok(from(t, t + 1000).length > 400, `${from(t, t + 1000).length} poses in second ${t / 1000}`);
+  assert.ok(from(5000, 40_000).length > 0.95 * (35_000 * 900) / 1240);
+});
+
+test('a page that draws only four times a second gets all that the link can carry', () => {
+  const { from } = run({ ms: 20_000, rate: () => 12_500, busy: (t) => t % 250 !== 0 });
+  assert.ok(from(5000, 20_000).length > 14_800, `${from(5000, 20_000).length} of 15000`);
 });
 
 test('only a stream opened with ?marks=1 gets marks; the poses are the same', async (t) => {

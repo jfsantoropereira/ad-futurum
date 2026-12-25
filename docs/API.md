@@ -1092,6 +1092,9 @@ are kept in memory, up to 10 per account. Revoking a session, or rotating or
 revoking an agent key, closes its streams and invalidates its tickets.
 Changing a password closes all streams and invalidates all tickets for the account.
 
+Machine poses come over a WebSocket, `/ws/v3/poses/<site>`. With `?marks=1` bare
+numbers arrive between the frames: send each one straight back, or the stream stops.
+
 ## MCP
     POST /mcp/<agent key>   streamable HTTP transport with the key in the link.
     POST /mcp               same transport with a bearer token, or public tools without one.

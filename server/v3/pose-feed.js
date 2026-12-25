@@ -12,10 +12,15 @@
 
 const WINDOW_START = 65_536; // bytes on the way before the link has been measured
 const WINDOW_MIN = 16_384;
-const QUEUE_MS = 100; // how long a frame may queue on the link
+const QUEUE_MS = 250; // how long a frame may queue on the link, or an answer behind a page busy with a long picture
 const REMEASURE_MS = 10_000;
 const NODE_HOLDS_BYTES = 65_536; // more than this still in Node: the socket takes nothing, whatever the page answers
-const STUCK_BYTES = 8_388_608;
+// Edits may not be dropped, so a viewer they pile up for in Node is let go: past the first limit when its
+// page has not answered for SILENT_MS either, past the second in any case. (The proving page does not
+// reconnect, so one that is slow but still answers is kept as long as that is safe.)
+const SILENT_BYTES = 1_048_576;
+const SILENT_MS = 15_000;
+const STUCK_BYTES = 4_194_304;
 
 /** `push(frame)` takes every frame for this viewer, `answer(n)` what its page sends back. */
 export function createPoseFeed(ws, now = () => performance.now()) {
@@ -30,7 +35,9 @@ export function createPoseFeed(ws, now = () => performance.now()) {
   let held = false; // a frame had to wait since the last answer
   let delayMs = Infinity; // the link's own: the shortest time a mark took to come back
   let measuredAt = 0;
+  let heardAt = now();
   let ignoreTo = 0; // marks up to this one waited behind an old backlog
+  let before = null; // { window, delayMs } to go back to once the delay has been measured again
 
   function mark() {
     lastMark += 1;
@@ -93,8 +100,8 @@ export function createPoseFeed(ws, now = () => performance.now()) {
     for (const pose of waiting) send(pose);
     clear();
     send(frame);
-    // A viewer that takes nothing in at all is let go: it must not pile them up here.
-    if (ws.bufferedAmount > STUCK_BYTES) ws.terminate();
+    const holds = ws.bufferedAmount;
+    if (holds > STUCK_BYTES || (holds > SILENT_BYTES && now() - heardAt > SILENT_MS)) ws.terminate();
   }
 
   function answer(n) {
@@ -103,6 +110,7 @@ export function createPoseFeed(ws, now = () => performance.now()) {
     const { at, sent, answered } = marks[index];
     marks.splice(0, index + 1);
     answeredBytes = sent;
+    heardAt = now();
     if (n > ignoreTo) measure(now() - at, sent - answered);
     flush();
   }
@@ -114,14 +122,23 @@ export function createPoseFeed(ws, now = () => performance.now()) {
       delayMs = Math.max(1, tookMs);
       measuredAt = t;
     }
+    if (before) {
+      // Only the delay was in question: carry on at the same bytes per ms. (A slower link shows in the next answers.)
+      window = Math.max(WINDOW_MIN, (before.window * (delayMs + QUEUE_MS)) / (before.delayMs + QUEUE_MS));
+      before = null;
+      held = false;
+      return;
+    }
     const targetMs = delayMs + QUEUE_MS;
     const late = tookMs > targetMs;
     const fits = arrived * Math.min(2, targetMs / Math.max(1, tookMs));
     if (tookMs <= delayMs + QUEUE_MS / 2) window = Math.max(window, fits);
     // (With nothing waiting, the stream and not the link sets the pace, and `arrived` says little.)
     else if (held) window = Math.max(WINDOW_MIN, fits);
-    if (held && ((late && window === WINDOW_MIN) || t - measuredAt > REMEASURE_MS)) {
+    const lost = late && window === WINDOW_MIN;
+    if (held && (lost || t - measuredAt > REMEASURE_MS)) {
       // The link's own delay may have grown, or was never seen without a queue: let the link run empty and look again.
+      if (!lost) before = { window, delayMs };
       delayMs = Infinity;
       measuredAt = t;
       window = WINDOW_MIN;
