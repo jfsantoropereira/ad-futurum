@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   ADF1_FORMAT,
   ADF1_LIMITS,
@@ -268,6 +269,74 @@ describe('V3 adf/1 design contract (H1, H2, M1-M4, M7)', () => {
     }
     deep.links[0].solids[0].cad = node;
     assert.match(validateAdf1Structure(deep).errors.join('\n'), /depth/);
+  });
+
+  // Built as text, because JSON can hold a number too large to read (`1e999`).
+  const withSegment = (fields) => JSON.parse(`{"format":"adf/1","name":"Path","kind":"structure","links":[{"id":"base","root":true,"solids":[{"material":"steel",
+    "cad":{"op":"extrude","depth":0.2,"sketch":{"kind":"path","start":[0,0],"segments":[{"to":[0.4,0]},{${fields}"to":[0.4,0.4]},{"to":[0,0.4]}]}}}]}]}`);
+
+  it('accepts every kind of path segment with finite numbers', () => {
+    for (const fields of ['', '"type":"arc","bulge":0.3,', '"type":"arc","bulge":-0.3,', '"type":"arc","bulge":0,', '"type":"arc","via":[0.5,0.2],', '"cp1":[0.5,0.1],', '"cp1":[0.5,0.1],"cp2":[0.5,0.3],']) {
+      const res = validateAdf1Structure(withSegment(fields));
+      assert.equal(res.ok, true, `${fields} ${res.errors.join('; ')}`);
+    }
+  });
+
+  it('path segment numbers must be finite', () => {
+    const at = 'links[0].solids[0].cad.sketch.segments[1]';
+    for (const bad of ['1e999', '-1e999', 'null', '"0.3"', '[0.3]']) {
+      const { ok, errors } = validateAdf1Structure(withSegment(`"type":"arc","bulge":${bad},`));
+      assert.equal(ok, false, bad);
+      assert.equal(errors[0], `${at}.bulge: must be a finite number`);
+    }
+    for (const key of ['via', 'cp1', 'cp2']) {
+      for (const bad of ['[1e999,0.2]', '[0.5,-1e999]', '[null,0.2]', '[0.5]', 'null', '0.5']) {
+        const { ok, errors } = validateAdf1Structure(withSegment(`"${key}":${bad},`));
+        assert.equal(ok, false, `${key} ${bad}`);
+        assert.equal(errors[0], `${at}.${key}: must be [x, y] finite numbers`);
+      }
+    }
+  });
+
+  it('path segment numbers given by a parameter must be finite too', () => {
+    const design = withSegment('"type":"arc","bulge":"$b",');
+    design.params = { b: 0.3 };
+    assert.equal(validateAdf1Structure(design).ok, true);
+    design.params.b = Infinity;
+    assert.equal(validateAdf1Structure(design).ok, false);
+  });
+
+  it('refuses a number that is not finite anywhere in a design', () => {
+    const vehicle = JSON.parse(readFileSync(new URL('../../content/season0/scout.json', import.meta.url), 'utf8'));
+    assert.equal(validateAdf1Structure(vehicle).ok, true);
+    let tried = 0;
+    const walk = (node, path) => {
+      for (const [k, v] of Object.entries(node)) {
+        const here = Array.isArray(node) ? `${path}[${k}]` : path ? `${path}.${k}` : k;
+        if (v && typeof v === 'object') { walk(v, here); continue; }
+        if (typeof v !== 'number') continue;
+        for (const bad of [Infinity, -Infinity, NaN]) {
+          node[k] = bad;
+          assert.equal(validateAdf1Structure(vehicle).ok, false, `${here} = ${bad}`);
+        }
+        node[k] = v;
+        tried++;
+      }
+    };
+    walk(vehicle, '');
+    assert.ok(tried > 100, `${tried} numbers`);
+    assert.equal(validateAdf1Structure(vehicle).ok, true);
+    // Fields without a check of their own.
+    vehicle.links[0].solids.push({ material: 'steel', cad: { op: 'shell', thickness: 0.01, open_faces: [[0, Infinity, 0]], target: { op: 'box', size: [1, 1, 1] } } });
+    assert.match(validateAdf1Structure(vehicle).errors[0], /open_faces\[0\]\[1\]: must be a finite number$/);
+  });
+
+  it('names only the first few of many numbers that are not finite', () => {
+    const design = withSegment('');
+    design.components = [{ type: 'radiator', link: 'base', size: Array(40_000).fill(Infinity) }];
+    const { ok, errors } = validateAdf1Structure(design);
+    assert.equal(ok, false);
+    assert.equal(errors.filter((e) => e.endsWith('must be a finite number')).length, 10);
   });
 
   it('evaluates adf/1 through the staged pipeline', async () => {
