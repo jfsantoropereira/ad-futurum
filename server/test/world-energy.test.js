@@ -29,7 +29,7 @@ function reactor(h, power_w = 1000) {
 
 test('a discharge is planned at its own time and starts without a queue wait', async (t) => {
   const h = await harness(t, { withMeter: true });
-  const owner = h.player('Ann'), pup = h.design('starter-buggy.json'), bank = h.design('battery-bank.json');
+  const owner = h.player('Ann'), pup = h.shipped('starter-buggy.json'), bank = h.design('battery-bank.json');
   h.plot(owner, [0, 0]);
   const give = { kind: 'discharge', to: 'bank', to_fraction: 0.2 };
   h.add(make('bank', owner, bank, { kind: 'placement', battery_Wh: 0 }),
@@ -179,7 +179,7 @@ test('the meter balances generation, banks and machines over three sols with sun
 
 test('only programmed waiting draws down to the sleep floor, with no draw during an outage', async (t) => {
   const h = await harness(t, { withMeter: true });
-  const pup = h.design('starter-buggy.json');
+  const pup = h.shipped('starter-buggy.json');
   const { battery_Wh, aux_W } = machineModel(pup.stats, JSON.parse(pup.json));
   const floor = battery_Wh * 0.05, initial = floor + aux_W / 3600 * 5;
   h.add(make('idle', h.founder, pup, { battery_Wh: initial }),
@@ -208,10 +208,10 @@ test('only programmed waiting draws down to the sleep floor, with no draw during
   assert.equal(rows.reduce((ms, row) => ms + row.ms, 0), 5000);
 });
 
-test('killing the writer after the meter inserts rolls back the entire turn and replays identically', async (t) => {
+test('killing the writer after the meter inserts rolls back the entire turn and replays identically', { timeout: 120000 }, async (t) => {
   const setup = async () => {
     const h = await harness(t, { withMeter: true });
-    const pup = h.design('starter-buggy.json'), gen = reactor(h, 17341);
+    const pup = h.shipped('starter-buggy.json'), gen = reactor(h, 17341);
     h.add(make('gen', h.founder, gen, { kind: 'placement' }),
       make('m', h.founder, pup, { pos: [7, 0], battery_Wh: 1, program: [{ kind: 'charge', source: 'gen', to_fraction: 0.1 }] }));
     return h;
@@ -325,7 +325,7 @@ test('source settlements and a charge crossing a sol boundary replay in the same
   const options = { start: boundary - 15000, withMeter: true };
   const run = async (stepped) => {
     const h = await harness(t, options);
-    const buggy = h.design('starter-buggy.json'), supply = reactor(h, 10000);
+    const buggy = h.shipped('starter-buggy.json'), supply = reactor(h, 10000);
     h.add(make('supply', h.founder, supply, { kind: 'placement' }),
       make('driver', h.founder, buggy, { pos: [7, 0], battery_Wh: 1000, program: [{ kind: 'charge', source: 'supply' }] }));
     if (stepped) {

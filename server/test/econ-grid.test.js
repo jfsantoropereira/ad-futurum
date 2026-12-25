@@ -97,7 +97,7 @@ test('a refused grid tick retries across the sol boundary without delaying an un
   });
   addBank('source', seller, 100 * MJ, [0, 0]);
   addBank('target', buyer, 50 * MJ, [200, 0]);
-  const rover = h.design('starter-buggy.json'), expiry = due + 100;
+  const rover = h.shipped('starter-buggy.json'), expiry = due + 100;
   const independent = post(buyer, { kind: 'buy', design_id: rover.id, price_J: 10, expires: expiry });
   const offer = post(seller, { kind: 'energy_sell', source: 'source', J: 20 * MJ, price_mJ_per_J: 1000,
     expires: retried + 2 * GRID.round_ms });
@@ -216,7 +216,7 @@ test('redeeming title and sending energy around a closed bank loop conserve titl
 test('a bank buy pays a visiting machine for energy from a public reactor and refuses a full bank', async (t) => {
   legacyMarketRules(t);
   const { h, seller, buyer, bank, addBank, post, take, balance, tape, check, mark } = await colony(t);
-  const rover = h.design('starter-buggy.json'), reactor = h.design('reactor-unit.json');
+  const rover = h.shipped('starter-buggy.json'), reactor = h.design('reactor-unit.json');
   h.add(make('public-reactor', h.store.ensurePublic(), reactor, { kind: 'placement', pos: [120, -70], time: h.time }),
     make('visitor', seller, rover, { pos: [120, -59], time: h.time, battery_Wh: rover.stats.perf.battery_Wh * 0.45 }));
   addBank('receiving', buyer, 20 * MJ, [155, 0]);
@@ -284,7 +284,7 @@ test('a machine can take an already-linked buy, and a seller can unlink without 
   const { h, seller, buyer, addBank, addGenerator, post, take, balance, tape, check, close } = await colony(t);
   addBank('bank', buyer, 20 * MJ, [155, 0]);
   addGenerator(seller, 'surplus', [0, 40], 3000);
-  h.add(make('visitor', seller, h.design('starter-buggy.json'), { pos: [125, 0], time: h.time }));
+  h.add(make('visitor', seller, h.shipped('starter-buggy.json'), { pos: [125, 0], time: h.time }));
   const order = post(buyer, { kind: 'energy', into: 'bank', J: 2 * MJ, price_mJ_per_J: 1000, expires: h.time + 180000 });
   take(seller, order, { source: 'surplus' });
   take(seller, order, { thing: 'visitor' });
@@ -303,7 +303,7 @@ test('inbound orders coexist with rentals and with each other and close on the o
   const { h, seller, buyer, addBank, post, take, balance, tape, check } = await colony(t);
   addBank('bank', buyer, 20 * MJ, [155, 0]);
   addBank('seller-bank', seller, 20 * MJ, [0, 0]);
-  h.add(make('visitor', seller, h.design('starter-buggy.json'), { pos: [125, 0], time: h.time }));
+  h.add(make('visitor', seller, h.shipped('starter-buggy.json'), { pos: [125, 0], time: h.time }));
   const rental = post(buyer, { kind: 'rent', thing: 'bank', price_J_per_sol: 100, max_sols: 1, deposit_J: 0 });
   const order = post(buyer, { kind: 'energy', into: 'bank', J: 5 * MJ, price_mJ_per_J: 1000, expires: h.time + 300000 });
   // Above the buyer's own 1000 mJ/J bid on the same bank: a crossed own spread is refused.
@@ -355,7 +355,7 @@ test('overlapping bank offers share the bank, the port and its owed floor', asyn
   addBank('third-bank', third, 0, [400, 0]);
   makeEconWrites({ econ: h.store.econ, stage: h.world }).pay(seller, { site, to: buyer.id, J: MJ });
   market().write.socket(seller, { bank: 'shared-bank', price: 0 });
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   h.add(make('visitor', third, rover, { pos: [8, 0], battery_Wh: 1000, time: EPOCH }));
   h.world.command(third, 'visitor', { kind: 'charge', source: 'shared-bank',
     to_fraction: 1100 / rover.stats.perf.battery_Wh });
@@ -595,7 +595,7 @@ test('a committed surplus round keeps its source rows and clock after a kill', {
 test('an exhibit charge published at the outage boundary is recovered after an audit-only reboot', { timeout: 15000 }, async (t) => {
   const nextSol = solStart(marsTime(EPOCH).sol + 1);
   const { h, check, reopen } = await colony(t);
-  const bank = h.design('battery-bank.json'), rover = h.design('starter-buggy.json');
+  const bank = h.design('battery-bank.json'), rover = h.shipped('starter-buggy.json');
   const founder = h.founder, korolev = 'korolev';
   const queued = Math.floor((nextSol - 300000) / 10000) * 10000;
   await h.at(queued);
@@ -642,7 +642,7 @@ test('a partial sol checkpoint cannot put an outage before already metered gener
 test('a paid machine discharge interrupted before commit replays only once', { timeout: 15000 }, async (t) => {
   legacyMarketRules(t);
   const { h, seller, buyer, addBank, post, take, tape, check, reopen, balance } = await colony(t);
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   addBank('bank', buyer, 20 * MJ, [155, 0]);
   h.add(make('visitor', seller, rover, { pos: [130, 0], time: h.time }));
   const order = post(buyer, { kind: 'energy', into: 'bank', J: MJ, price_mJ_per_J: 1000 });
@@ -790,7 +790,7 @@ test('expiry defers the held delivery order and leaves the next owner’s expiry
   const since = mark();
   const { econ } = h.store, due = leg().t1;
   assert.ok(due < order.expires);
-  const next = post(seller, { kind: 'buy', design_id: h.design('starter-buggy.json').id,
+  const next = post(seller, { kind: 'buy', design_id: h.shipped('starter-buggy.json').id,
     price_J: 10, expires: order.expires + 1 });
   const hold = () => econ.market.holds().find(({ ref }) => ref === order.id);
   const before = hold();
@@ -849,7 +849,7 @@ test('the final 1 mJ booked by a machine survives a wire deadline and a kill', {
   const { h, buyer, seller, addBank, addGenerator, post, take, tape, check, reopen } = await colony(t);
   addBank('receiver', buyer, 20 * MJ, [155, 0]);
   addGenerator(seller, 'surplus', [25, 20], 1110);
-  h.add(make('visitor', seller, h.design('starter-buggy.json'), { pos: [148, 0], time: h.time }));
+  h.add(make('visitor', seller, h.shipped('starter-buggy.json'), { pos: [148, 0], time: h.time }));
   const order = post(buyer, { kind: 'energy', into: 'receiver', J: 1, price_mJ_per_J: MJ });
   take(seller, order, { source: 'surplus' });
   await h.at(EPOCH + 1);
@@ -893,7 +893,7 @@ test('a hauler settles the selected soil order and cannot unload under it after 
   const { h, buyer, seller, addBank, post, take, tape, check } = await colony(t);
   addBank('funds', buyer, 20 * MJ, [207, 30]);
   h.add(make('bin', buyer, h.design('feed-bin.json'), { kind: 'placement', pos: [155, 0], time: EPOCH }));
-  const hauler = make('hauler', seller, h.design('hauler.json'), { pos: [147, 0], time: EPOCH });
+  const hauler = make('hauler', seller, h.shipped('hauler.json'), { pos: [147, 0], time: EPOCH });
   hauler.state.soil = [0, 1];
   h.add(hauler);
   const order = (price_J_per_m3) => post(buyer, { kind: 'delivery', bin: 'bin', soil: 'regolith', m3: 0.5,
@@ -907,7 +907,7 @@ test('a hauler settles the selected soil order and cannot unload under it after 
   assert.ok(h.store.econ.market.get(first.id));
   const gifts = makeEconWrites({ econ: h.store.econ, stage: h.world });
   gifts.accept(seller, { id: gifts.give(buyer, { to: seller.id, thing: 'bin' }).id });
-  const late = make('late-hauler', seller, h.design('hauler.json'), { pos: [147, 0], time: h.time });
+  const late = make('late-hauler', seller, h.shipped('hauler.json'), { pos: [147, 0], time: h.time });
   late.state.soil = [0, 1];
   h.add(late);
   assert.throws(() => h.world.command(seller, 'late-hauler', { kind: 'transfer', to: 'bin', seconds: 20, order: first.id }), /no_entry/);
@@ -978,7 +978,7 @@ test('landing opens bank and machine batteries at the configured share, includin
   assert.equal(LANDING.charge_fraction, 0.3);
   for (const fraction of [1, 0.3]) {
     const h = await harness(t), owner = h.player('Landed');
-    const bank = h.design('battery-bank.json'), rover = h.design('starter-buggy.json');
+    const bank = h.design('battery-bank.json'), rover = h.shipped('starter-buggy.json');
     LANDING.charge_fraction = fraction;
     try {
       assert.deepEqual(h.world.landShips({ time: EPOCH, landings: [{ ship_id: 'one', site, owner, rect: [0, 0, 120, 120],
@@ -1750,7 +1750,7 @@ test('a recipient cannot spend a frozen bank draw before healthy recovery', asyn
   h.plot(third, [400, 0]);
   addBank('held-source', seller, 10 * MJ, [0, 0]);
   addBank('buyer-funds', buyer, 2 * MJ, [200, 0]);
-  h.add(make('held-rover', seller, h.design('starter-buggy.json'), {
+  h.add(make('held-rover', seller, h.shipped('starter-buggy.json'), {
     pos: [7, 0], battery_Wh: 20, program: [{ kind: 'charge', source: 'held-source', to_fraction: 0.1 }],
   }));
   const since = mark();

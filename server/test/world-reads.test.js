@@ -397,7 +397,7 @@ test('a founder fleet with works on the ground: every public read is bounded in 
 
 test('a page of machines alone reaches a kilometre, leaves fixed things and the ground out, and is shared', async (t) => {
   const h = await harness(t);
-  const founder = h.founder, mule = h.design('hauler.json'), bank = h.design('battery-bank.json');
+  const founder = h.founder, mule = h.shipped('hauler.json'), bank = h.design('battery-bank.json');
   const things = [];
   // A base: forty fixed things near the middle, and machines out to 900 m.
   for (let i = 0; i < 40; i++) things.push(make('bank' + i, founder, bank, { kind: 'placement', pos: [i * 9 - 180, 20] }));

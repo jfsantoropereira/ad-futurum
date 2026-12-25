@@ -24,7 +24,7 @@ import { openStore } from '../storage.js';
 import { seedSeason0 } from '../season0.js';
 import { makeWorld, newThing } from '../world.js';
 import { fixture, root } from './fixture.js';
-import { addDesign, designFile, exhibit, forever } from './world-fixture.js';
+import { addDesign, addShipped, designFile, exhibit, forever } from './world-fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -323,7 +323,7 @@ test('battery banks recharge in closed form and a solar charge waits through nig
   plot(h.world, other, -8000, -8000, h.time);
   const bank = addDesign(h.store, owner, 'battery-bank.json');
   const solar = addDesign(h.store, other, 'solar-array.json');
-  const pup = addDesign(h.store, other, 'starter-buggy.json');
+  const pup = addShipped(h.store, other, 'starter-buggy.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Bank supply', kind: 'structure',
     parts: [{ type: 'reactor', power_w: 1000, pos: [0, 1, 0] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, reactor, true));
@@ -466,7 +466,7 @@ test('a bad persisted program is quarantined while a healthy machine continues',
 test('a long outage freezes bank generation and shifts its waiting receivers together', async (t) => {
   const h = await harness(t);
   const owner = h.store.ensureFounder(), bank = addDesign(h.store, owner, 'battery-bank.json');
-  const mule = addDesign(h.store, owner, 'hauler.json');
+  const mule = addShipped(h.store, owner, 'hauler.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Pause supply', kind: 'structure',
     parts: [{ type: 'reactor', power_w: 1000, pos: [0, 1, 0] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, reactor, true));

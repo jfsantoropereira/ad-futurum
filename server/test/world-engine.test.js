@@ -77,7 +77,7 @@ test('the live scheduler dates new plans when it runs and replays a committed pl
 test('SIGKILL after the receiver settles a transfer never meters the giver twice', { timeout: 60000 }, async (t) => {
   async function run({ kill = false, staleReference = false } = {}) {
     const h = await harness(t, { withMeter: true });
-    const owner = h.player('Owner'), sprout = h.design('starter-digger.json'), mule = h.design('hauler.json');
+    const owner = h.player('Owner'), sprout = h.shipped('starter-digger.json'), mule = h.shipped('hauler.json');
     h.plot(owner, [0, 0]);
     const giver = make('loader', owner, sprout, { pos: [4, 0] });
     giver.state.soil = [0, 0.372527744];
@@ -268,7 +268,7 @@ test('delivery approaches and unloads only a full matching load that still fits 
 test('SIGKILL after the delivery invoice was written replays the load, costs and invoice exactly once', { timeout: 60000 }, async (t) => {
   async function run(kill) {
     const h = await harness(t, { withMeter: true, delivery: () => deliveryOffer });
-    const buyer = h.player('Buyer'), seller = h.player('Seller'), digger = h.design('starter-digger.json'), plant = h.design('regolith-plant.json');
+    const buyer = h.player('Buyer'), seller = h.player('Seller'), digger = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json');
     h.plot(buyer, [0, 0]);
     h.plot(seller, [200, 0]);
     const giver = make('giver', seller, digger, { pos: [-80, 0] });
@@ -398,7 +398,7 @@ test('a refused soil invoice keeps its original order and both hoppers across a 
   h.plot(buyer, [0, 0]);
   h.plot(seller, [200, 0]);
   h.plot(recipient, [400, 0]);
-  const digger = h.design('starter-digger.json');
+  const digger = h.shipped('starter-digger.json');
   const giver = make('giver', seller, digger, { pos: [8, 0] });
   giver.state.soil = [0, 0.375];
   giver.soil_mJ = 1009;
@@ -555,7 +555,7 @@ for (const rental of [false, true]) {
 
 test('charging pays for transfer loss and the charging machines’ idle draw', async (t) => {
   const h = await harness(t, { withMeter: true });
-  const ann = h.player('ann'), sprout = h.design('starter-digger.json'), bank = h.design('battery-bank.json');
+  const ann = h.player('ann'), sprout = h.shipped('starter-digger.json'), bank = h.design('battery-bank.json');
   const cap = sprout.stats.perf.battery_Wh;
   h.plot(ann, [0, 0]);
   h.add(make('bank', ann, bank, { kind: 'placement', pos: [0, 0], battery_Wh: 50000 }),
@@ -655,7 +655,7 @@ test('a Mule transfers once to a nearly full feed bin and tips the rest', async 
 
 test('an owned feed bin waits for a batch instead of transferring a trickle', async (t) => {
   const h = await harness(t, { withMeter: true, feeds: new Map([['jezero', new Map([['bin', 3000]])]]) });
-  const owner = h.player('Owner'), mule = h.design('hauler.json'), plant = h.design('regolith-plant.json');
+  const owner = h.player('Owner'), mule = h.shipped('hauler.json'), plant = h.design('regolith-plant.json');
   h.plot(owner, [0, 0]);
   const bin = make('bin', owner, plant, { kind: 'placement' });
   bin.state.soil = [0, plant.stats.perf.hopper_m3 - 0.001];
@@ -700,7 +700,7 @@ test('a delivery that partially fills an order only pays for the soil that lande
   runtime.attach(h.world);
   const market = makeMarket({ econ, stage: h.world });
   const buyer = h.player('Buyer'), seller = h.player('Seller');
-  const sprout = h.design('starter-digger.json'), plant = h.design('regolith-plant.json'), bank = h.design('battery-bank.json');
+  const sprout = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json'), bank = h.design('battery-bank.json');
   h.plot(buyer, [0, 0]);
   h.plot(seller, [-200, 0]);
   const giver = make('giver', seller, sprout, { pos: [-80, 0] });

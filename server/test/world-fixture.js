@@ -40,7 +40,7 @@ export function designFile(file) {
 }
 
 export const addDesign = (store, owner, file, change) => putDesign(store, owner, designFile(file), change);
-/** The Season 0 file itself, adf/1 or not: for tests about the design, not about driving it. */
+/** The Season 0 file itself, adf/1 or not: for tests in which it does not have to drive or dig. */
 export const addShipped = (store, owner, file, change) => putDesign(store, owner, path.join(root, 'content/season0', file), change);
 
 function putDesign(store, owner, file, change) {
@@ -164,6 +164,8 @@ export async function harness(t, { provider = flat, dir, start = EPOCH, onTurn, 
     get founder() { return store.ensureFounder(); },
     player: (name) => store.createPlayer(name, 'hash-' + name),
     design: (file, change) => addDesign(store, store.ensureFounder(), file, change),
+    /** The vehicle players have, adf/1. It charges, discharges, transfers and builds here; to drive or dig it waits for a physics worker. */
+    shipped: (file, change) => addShipped(store, store.ensureFounder(), file, change),
     /** A plot for an owner, as a landed ship would give. */
     plot: (owner, pos, side_m = 120) => world.land.grant(owner, 'jezero', { pos, side_m }).parcel,
     add: (...things) => world.add(things.flat(), time),

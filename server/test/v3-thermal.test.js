@@ -28,7 +28,7 @@ test('world-thermal settles survival heat via world.v3.settleMachineDraw with 0 
   const nightMs = findSiteNightMs('korolev', EPOCH);
   const h = await harness(t, { start: nightMs });
   const dir = h.dir;
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const reactor = h.design('reactor-unit.json');
   const alice = h.player('ALICE');
   h.close();
@@ -124,7 +124,7 @@ test('world-thermal settles survival heat via world.v3.settleMachineDraw with 0 
 test('orch3-thermal mounts HTTP routes (/api/v3/sites/:site/thermal, /api/v3/machines/:id/thermal) and MCP tools (site_thermal, machine_thermal)', async (t) => {
   const h = await harness(t, { start: EPOCH });
   const dir = h.dir;
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const alice = h.player('ALICE');
   h.close();
 
@@ -220,7 +220,7 @@ test('thermal ticks skip bank placements, keep the books clean through a cold ni
   const nightMs = findSiteNightMs('korolev', EPOCH);
   const h = await harness(t, { start: nightMs });
   const dir = h.dir;
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const bank = h.design('battery-bank.json');
   const panels = h.design('solar-array.json');
   const reactor = h.design('reactor-unit.json');
@@ -292,7 +292,7 @@ test('a throttled emitter shares only the waste heat it makes: kept + captured e
   const nightMs = findSiteNightMs('korolev', EPOCH);
   const h = await harness(t, { start: nightMs });
   const dir = h.dir;
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const reactor = h.design('reactor-unit.json');
   const alice = h.player('ALICE');
   h.close();

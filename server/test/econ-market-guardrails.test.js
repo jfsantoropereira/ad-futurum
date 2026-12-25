@@ -335,7 +335,7 @@ test('a paid socket is priced on the tick, at least 900 mJ/J and on the bank cha
   take(buyer, offer, { into: 'buyer-bank', J: 2400 * MJ });
   for (let i = 0; i < 6; i++) await h.at(h.time + GRID.round_ms);
   assert.ok(endpoint('mid').soc < 0.35, `expected mid drained below 35% SoC, got ${endpoint('mid').soc}`);
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('buyer-rover', buyer, buggy, {
     pos: [10, 40],
     time: h.time,

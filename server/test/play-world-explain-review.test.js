@@ -91,7 +91,7 @@ test('R4: after a restart a queued charger and a queued fabricator take the firs
   const h = await harness(t);
   const { build } = yard(h, { ids: [] });
   const owner = h.store.player(h.world.get('fab').thing.owner.id);
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('rover', owner, buggy, { pos: [-30, 6], battery_Wh: buggy.stats.perf.battery_Wh / 4, time: h.time }));
   await h.at(h.time + 3000);
   h.world.command(owner, 'rover', { kind: 'charge', source: 'bank', to_fraction: 0.6 });
@@ -119,7 +119,7 @@ test('R4: a fabricator queued behind a charge that ends early joins the next rou
   const h = await harness(t);
   const { build } = yard(h, { ids: [] });
   const owner = h.store.player(h.world.get('fab').thing.owner.id);
-  const buggy = h.design('starter-buggy.json'), cap = buggy.stats.perf.battery_Wh;
+  const buggy = h.shipped('starter-buggy.json'), cap = buggy.stats.perf.battery_Wh;
   h.add(make('rover', owner, buggy, { pos: [-30, 6], battery_Wh: cap * 0.25, time: h.time }));
   await h.at(h.time + 3000);
   // Charged a little: its leg in the first round ends a few seconds in.
@@ -257,7 +257,7 @@ test('R7: a build that first waited for power checks for room again before it sp
 test('R4 review: a resume after a boot that recorded the pause and stopped waits for a round after it, not one already gone', async (t) => {
   const h = await harness(t);
   const { owner } = yard(h, { ids: [] });
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('rover', h.store.player(owner.id), buggy, { pos: [-30, 6], battery_Wh: buggy.stats.perf.battery_Wh / 4, time: h.time }));
   await h.at(h.time + 3000);
   h.world.command(owner, 'rover', { kind: 'charge', source: 'bank', to_fraction: 0.6 });
@@ -415,7 +415,7 @@ test('Round 4, 3: charging at an own generator when the owner has banks says whe
   h.plot(owner, [0, 0]);
   const reactor = makeDesign({ name: 'Relay', kind: 'structure', parts: [{ type: 'reactor', power_w: 2500 }] });
   h.store.transaction(() => h.store.putDesign(owner.id, reactor, true));
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('relay', owner, reactor, { kind: 'placement', pos: [0, 0] }),
     make('cedar-bank', owner, h.design('battery-bank.json'), { kind: 'placement', pos: [-50, -50], battery_Wh: 5000 }),
     make('courier', owner, buggy, { pos: [55, 0], battery_Wh: buggy.stats.perf.battery_Wh / 4 }));
@@ -463,7 +463,7 @@ test('Round 4, 4: a build of a machine that will start uncharged and out of reac
 test('Round 4, 4: an empty machine\'s no_charge says how far the nearest charger is and how near it must be', async (t) => {
   const h = await harness(t);
   const { owner } = corners(h);
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('empty', owner, buggy, { pos: [0, 0], battery_Wh: 0, time: h.time }));
   h.world.command(owner, 'empty', { kind: 'charge', source: 'bank' });
   await h.until(() => h.world.get('empty').thing.status === 'stopped', 60000, 1000);
@@ -501,7 +501,7 @@ test('Round 4, 1: an approach that stops lists the sides of the bank, the ship\'
   // As on ASPEN's third plot: the ship 15 m from a row of banks. The digger is down in a pit.
   h.add(make('ship', owner, ship, { kind: 'placement', pos: [49, 0] }),
     ...[-24, -12, 12, 24].map((z) => make('vault' + (z + 24), owner, bank, { kind: 'placement', pos: [40, z], battery_Wh: 0 })),
-    make('digger', owner, h.design('excavator.json'), { pos: [0, 0] }));
+    make('digger', owner, h.shipped('excavator.json'), { pos: [0, 0] }));
   h.world.command(owner, 'digger', { kind: 'discharge', to: 'vault36', to_fraction: 0.3 });
   await h.until(() => h.world.get('digger').thing.status === 'stopped', 120000, 1000);
   const { thing } = h.world.get('digger');
@@ -570,7 +570,7 @@ test('Round 6, 2: a paid load against a filled order, or one with less left than
   h.plot(owner, [0, 0]);
   h.plot(buyer, [200, 0]);
   h.add(make('their-bin', buyer, h.design('fabricator.json'), { kind: 'placement', pos: [150, 0] }));
-  const mole = (id) => { const m = make(id, owner, h.design('hauler.json'), { pos: [40, 0], time: h.time }); m.state.soil = [0, 1]; return m; };
+  const mole = (id) => { const m = make(id, owner, h.shipped('hauler.json'), { pos: [40, 0], time: h.time }); m.state.soil = [0, 1]; return m; };
   h.add(mole('short'), mole('filled'));
   left = 0.5;
   h.world.command(owner, 'short', { kind: 'transfer', to: 'their-bin', seconds: 600, order: 7 });

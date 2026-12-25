@@ -40,7 +40,7 @@ async function atReactor(t, withBank) {
 
 test('a machine charges at its owner\'s generator when the owner has no bank there', async (t) => {
   const h = await atReactor(t, false);
-  const rover = h.design('pathfinder-rover.json');
+  const rover = h.shipped('pathfinder-rover.json');
   assert.ok(h.world.get('rover').state.battery_Wh > rover.stats.perf.battery_Wh * 0.2, h.status('rover'));
 });
 
@@ -53,7 +53,7 @@ test('a fabricator design with a battery is a bank: a machine beside it charges 
     raw.parts.push({ type: 'battery', size: [1, 0.5, 1], pos: [-1.3, 0.25, 2.2], chem: 'lfp' });
   });
   assert.ok(fabricator.stats.ok, JSON.stringify(fabricator.stats.errors));
-  const rover = h.design('pathfinder-rover.json');
+  const rover = h.shipped('pathfinder-rover.json');
   h.add(make('fab', owner, fabricator, { kind: 'placement', pos: [0, 0], time: h.time, battery_Wh: fabricator.stats.perf.battery_Wh }));
   const keepOut = h.world.get('fab').thing.keep_out_m;
   h.add(make('rover', owner, rover, { pos: [keepOut + 2, 0], time: h.time, battery_Wh: 0 }));

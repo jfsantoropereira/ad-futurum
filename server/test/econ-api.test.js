@@ -271,7 +271,7 @@ test('open-mode HTTP and MCP share payments, gifts, public reads and refusal cod
   assert.deepEqual((await request('/api/sites/jezero/ledger?after=' + data(back).seq, 200)).entries, [payRow]);
 
   for (const name of ['market_list', 'market_post', 'market_take', 'market_close', 'socket_set']) assert.ok(anon.names.includes(name), name);
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   h.add(make('rover-sale', ada, rover, { pos: [30, 0] }));
   const offerData = { side: 'sell', thing: 'rover-sale', price_J: 2_000_000, expires: h.time + 30000 };
   assert.deepEqual(await post('/api/offers', 401, undefined, offerData), { error: 'auth_required' });

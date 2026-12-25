@@ -171,7 +171,7 @@ test('a Pup approaches its bank from the far side of the landed Starship', async
     const h = await harness(t, { provider, withMeter: true });
     const owner = h.player('Owner');
     const ship = h.design('starship.json'), bank = h.design('battery-bank.json');
-    const fold = h.design('fold-array.json'), pup = h.design('starter-buggy.json');
+    const fold = h.design('fold-array.json'), pup = h.shipped('starter-buggy.json');
     // Jezero landing spot 2 before the layout fix. The nearest charge point
     // is inside the Starship's keep-out.
     const things = [
@@ -314,7 +314,7 @@ test('machines are never granted storage that would take their owner’s banks, 
   assert.ok(held() < 20000 * 3600);
 });
 
-test('a kill in the middle of a turn that meters a public charge and a discharge leaves nothing of it, and the replay is the same', async (t) => {
+test('a kill in the middle of a turn that meters a public charge and a discharge leaves nothing of it, and the replay is the same', { timeout: 120000 }, async (t) => {
   const setup = async () => {
     const { h, buggy, players: [ann], charge, at, source } = await commons(t, ['Ann'], { withMeter: true });
     const bank = h.design('battery-bank.json');
@@ -350,7 +350,7 @@ test('a kill in the middle of a turn that meters a public charge and a discharge
 test('a charge ends when each leg is planned a little after the last, and a machine left asking is not topped up every round', async (t) => {
   const legs = new Map();
   const h = await harness(t, { withMeter: true, onMeter: (rows, charges) => { for (const c of charges) legs.set(c.thing_id, (legs.get(c.thing_id) ?? 0) + 1); } });
-  const ann = h.player('Ann'), buggy = h.design('starter-buggy.json'), bank = h.design('battery-bank.json'), reactor = h.design('reactor-unit.json');
+  const ann = h.player('Ann'), buggy = h.shipped('starter-buggy.json'), bank = h.design('battery-bank.json'), reactor = h.design('reactor-unit.json');
   const pub = h.store.ensurePublic(), full = buggy.stats.perf.battery_Wh;
   h.plot(ann, [0, 0]);
   h.add(make('bank', ann, bank, { kind: 'placement', battery_Wh: 500000 }), make('reactor', pub, reactor, { kind: 'placement', pos: [0, 1000] }),

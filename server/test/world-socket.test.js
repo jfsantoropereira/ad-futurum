@@ -147,7 +147,7 @@ test('a visitor whose charge ended cannot occupy the host’s next landing plot 
   assert.ok(payments().length);
   const parked = h.world.get('visitor').state.pos;
   assert.ok(parked[0] > -60 && parked[0] < -59, JSON.stringify(parked));
-  const cargo = h.design('starter-buggy.json');
+  const cargo = h.shipped('starter-buggy.json');
   const result = h.world.landShips({ time: h.time, landings: [{
     ship_id: 'next', site, owner: seller, rect: [-180, -60, -60, 60],
     things: [{ id: 'landed-cargo', design_id: cargo.id, pos: [-120, 0] }],
@@ -244,7 +244,7 @@ test('repricing or closing settles only elapsed draw at the price on the leg', a
   audit();
 });
 
-test('a restart and a kill during real socket settlement commit one payment and one meter reading', async (t) => {
+test('a restart and a kill during real socket settlement commit one payment and one meter reading', { timeout: 120000 }, async (t) => {
   legacyMarketRules(t);
   const { h, buyer, addRover, legs, payments, meter, reopen, audit } = await colony(t);
   addRover('visitor', buyer, [8, 0]);

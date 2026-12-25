@@ -162,7 +162,7 @@ test('Task 2: cold Korolev night excludes roster bank placements safely while ma
   const nightMs = findSiteNightMs('korolev', EPOCH);
   const h = await harness(t, { start: nightMs });
   const dir = h.dir;
-  const buggyDesign = h.design('starter-buggy.json');
+  const buggyDesign = h.shipped('starter-buggy.json');
   const bankDesign = h.design('battery-bank.json');
   const alice = h.player('ALICE');
   h.close();

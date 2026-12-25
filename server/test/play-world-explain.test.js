@@ -249,8 +249,9 @@ test('land_get: the limits say why there are no claims when claims are off', asy
   const h = await harness(t, { land: { ...LAND, claims_per_ship: 0 } });
   const { limits } = h.world.land.near(site, [0, 0], 100);
   assert.equal(limits.claims_per_ship, 0);
-  assert.match(limits.claims_note, /claims are off/i);
-  for (const key of ['plot_side_m', 'claim_area_m2', 'claim_lapse_ms', 'gap_m']) assert.ok(Object.hasOwn(limits, key), key);
+  assert.match(limits.claims_note, /claims are off.*plots.*landed ships/is);
+  for (const key of ['plot_side_m', 'claim_area_m2', 'claim_lapse_ms', 'gap_m']) assert.equal(limits[key], LAND[key], key);
+  assert.deepEqual(limits, landLimits({ ...LAND, claims_per_ship: 0 }));
   assert.ok(!Object.hasOwn(landLimits({ ...LAND, claims_per_ship: 2 }), 'claims_note'), 'no note when claims are on');
 });
 
@@ -290,7 +291,7 @@ test('D3: a rental that ends the lessor\'s program says so, and the rented machi
   const lessor = h.player('Lessor'), renter = h.player('Renter');
   h.plot(lessor, [0, 0]);
   h.plot(renter, [-200, 0]);
-  h.add(make('rover', lessor, h.design('starter-buggy.json'), { pos: [10, 10] }));
+  h.add(make('rover', lessor, h.shipped('starter-buggy.json'), { pos: [10, 10] }));
   h.world.program(lessor, 'rover', [{ kind: 'wait', seconds: 600 }]);
   await h.at(h.time + 1000);
   const listing = market.post(lessor, { kind: 'rent', thing: 'rover', max_sols: 1, price_J_per_sol: 0, deposit_J: 0 });
@@ -614,7 +615,7 @@ test('C2/D3 review: keep_out_m and the rental show the same in snapshots, change
   h.store.transaction(() => h.store.putDesign(lessor.id, shed, true));
   h.add(make('bank', lessor, h.design('battery-bank.json'), { kind: 'placement', pos: [-20, 0] }),
     make('shed', lessor, shed, { kind: 'placement', pos: [20, 0] }),
-    make('rover', lessor, h.design('starter-buggy.json'), { pos: [10, 10] }));
+    make('rover', lessor, h.shipped('starter-buggy.json'), { pos: [10, 10] }));
   const listing = market.post(lessor, { kind: 'rent', thing: 'rover', max_sols: 1, price_J_per_sol: 0, deposit_J: 0 });
   market.take(renter, { id: listing.id, sols: 1 });
   const snapshot = JSON.parse(h.world.snapshot(site, true, '', [0, 0], 64));
@@ -743,7 +744,7 @@ test('D3 runtime: a rental\'s return ends the renter\'s program and says returne
   const lessor = h.player('Lessor'), renter = h.player('Renter');
   h.plot(lessor, [0, 0]);
   h.plot(renter, [-200, 0]);
-  const digger = h.design('starter-digger.json');
+  const digger = h.shipped('starter-digger.json');
   h.add(make('rover', lessor, digger, { pos: [10, 10] }), make('bin', renter, h.design('fabricator.json'), { kind: 'placement', pos: [-200, 0] }));
   const listing = market.post(lessor, { kind: 'rent', thing: 'rover', max_sols: 1, price_J_per_sol: 0, deposit_J: 0 });
   market.take(renter, { id: listing.id, sols: 1 });

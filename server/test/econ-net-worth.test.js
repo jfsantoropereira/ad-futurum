@@ -136,7 +136,7 @@ test('exact net_worth_J identity and zero double-counting across bank, escrow, t
 
   const bankDesign = h.design('battery-bank.json');
   const solarDesign = h.design('solar-array.json');
-  const buggyDesign = h.design('starter-buggy.json');
+  const buggyDesign = h.shipped('starter-buggy.json');
 
   const bankWh = 5000;
   const buggyWh = 200;
@@ -319,7 +319,7 @@ test('site_leaderboard ranks infrastructure-heavy players above liquid hoarders,
 
   const bankDesign = h.design('battery-bank.json');
   const solarDesign = h.design('solar-array.json');
-  const buggyDesign = h.design('starter-buggy.json');
+  const buggyDesign = h.shipped('starter-buggy.json');
 
   // FOUNDER and PUBLIC have huge banks & structures — must NEVER appear on leaderboard.
   h.add(
@@ -420,7 +420,7 @@ test('HTTP, MCP, holdings, and /api/me agree on net_worth_J and assets_breakdown
 
   const bankDesign = h.design('battery-bank.json');
   const solarDesign = h.design('solar-array.json');
-  const buggyDesign = h.design('starter-buggy.json');
+  const buggyDesign = h.shipped('starter-buggy.json');
 
   const adaSolar = make('ada-solar', ada, solarDesign, { kind: 'placement', pos: [20, 0] });
   adaSolar.soil_mJ = 250_000;

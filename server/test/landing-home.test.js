@@ -16,7 +16,7 @@ test('a landed Pup charges at and discharges into its own bank from where it lan
   const ground = (await loadTerrainModel('jezero')).provider();
   const h = await harness(t, { provider: ground });
   const files = ['starship', 'battery-bank', 'fold-array', 'starter-buggy'];
-  const d = Object.fromEntries(files.map((file) => [file, h.design(file + '.json')]));
+  const d = Object.fromEntries(files.map((file) => [file, h.shipped(file + '.json')]));
   const designs = new Map(Object.values(d).map((x) => [x.id, describeDesign(JSON.parse(x.json), x.stats)]));
   const owners = SPOTS.map((i) => h.player('Home ' + i));
   const spots = loadSpots().jezero;

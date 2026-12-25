@@ -346,7 +346,7 @@ test('a long drive can go round an ice rim outside the first search window', asy
 test('a single transfer takes soil to an owned bin on a distant plot', async (t) => {
   const h = await harness(t);
   const owner = h.player('Hauler'), neighbor = h.player('Neighbour');
-  const digger = h.design('starter-digger.json'), plant = h.design('regolith-plant.json');
+  const digger = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json');
   h.plot(owner, [0, 0]);
   h.plot(neighbor, [600, 0]);
   h.plot(owner, [1200, 0]);
