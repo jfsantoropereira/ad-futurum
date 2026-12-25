@@ -331,10 +331,10 @@ test('a founder fleet with works on the ground: every public read is bounded in 
   }
   assert.equal(things.length, 120);
   for (let i = 0; i < things.length; i += 100) h.add(things.slice(i, i + 100));
-  // Half an hour of work puts cuts, heaps and graded strips on the ground of every cell.
+  // Six minutes of work puts cuts, heaps and graded strips on the ground of every cell, and fills the largest page a read may give.
   h.close();
   await h.open();
-  for (let at = 1; at <= 60; at++) await h.at(EPOCH + at * 30000);
+  for (let at = 1; at <= 12; at++) await h.at(EPOCH + at * 30000);
   const status = h.world.admin.status().sites.jezero;
   assert.ok(status.tiles > 160, 'tiles on the ground: ' + status.tiles);
   const worst = {};
@@ -368,7 +368,7 @@ test('a founder fleet with works on the ground: every public read is bounded in 
     cost('machine', () => h.world.get(page.things[0].id));
     cost('land', () => h.world.land.near('jezero', pos, 512));
   }
-  t.diagnostic(`300 machines, ${status.tiles} tiles: worst CPU by read, ms: ${Object.entries(worst).map(([k, v]) => k + ' ' + v.toFixed(2)).join(', ')}; largest snapshot page ${(biggestPage / 1024).toFixed(0)} KiB, largest tiles page ${(biggestTiles / 1024).toFixed(0)} KiB over ${pages} follow-on pages`);
+  t.diagnostic(`${things.length} machines, ${status.tiles} tiles: worst CPU by read, ms: ${Object.entries(worst).map(([k, v]) => k + ' ' + v.toFixed(2)).join(', ')}; largest snapshot page ${(biggestPage / 1024).toFixed(0)} KiB, largest tiles page ${(biggestTiles / 1024).toFixed(0)} KiB over ${pages} follow-on pages`);
   // Bytes are bounded by construction. Times are loose: this is a shared machine.
   assert.ok(biggestPage <= (128 + 64) * 1024 + 4096, 'snapshot page ' + biggestPage);
   assert.ok(biggestTiles <= 256 * 1024 + 40 * 1024, 'tiles page ' + biggestTiles);
