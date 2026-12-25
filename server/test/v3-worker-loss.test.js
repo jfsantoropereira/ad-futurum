@@ -11,7 +11,7 @@ import { makeMarketRuntime } from '../econ/market.js';
 import { createPhysicsBridge } from '../physics-bridge.js';
 import { openStore } from '../storage.js';
 import { makeWorld } from '../world.js';
-import { addDesign, flat, make, temp } from './world-fixture.js';
+import { addShipped, flat, make, temp } from './world-fixture.js';
 
 const STEP = 40;
 
@@ -134,7 +134,7 @@ async function site(t, { workers = 1, machines = 1, near = false, ...options } =
   const world = await makeWorld(store, new Map([['jezero', flat], ['korolev', flat]]), { mode: 'open', auto: false, now: () => Date.now(), devPlacement: true, areas: new Map(),
     meter: m.meter, owed: m.bankFloor, timers: m.timers, socket: m.socket, lessor: m.lessor, delivery: m.delivery, energyDelivery: m.energyDelivery, ownerChanged: m.ownerChanged });
   m.attach(world);
-  const books = makeBooks(store.econ, world), design = addDesign(store, store.ensureFounder(), 'starter-buggy.json'), ids = [], owners = [];
+  const books = makeBooks(store.econ, world), design = addShipped(store, store.ensureFounder(), 'starter-buggy.json'), ids = [], owners = [];
   for (let i = 0; i < machines; i++) {
     const owner = store.createPlayer('P' + i, 'k' + i), id = 'rover-' + i;
     world.land.grant(owner, 'jezero', { pos: [0, 400 * i - 2000], side_m: 100 });
