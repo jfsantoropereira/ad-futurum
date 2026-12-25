@@ -81,7 +81,7 @@ test('build checks station equipment, blueprint visibility, feedstocks and neste
   const h = await harness(t);
   const { owner, blueprint } = workshop(h, { load: 0 });
   const bob = h.player('Bob'), privateDesign = product(h, bob, { size: 0.09, published: false });
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   h.add(make('buggy', owner, buggy, { pos: [20, 20] }));
   assert.throws(() => h.world.command(owner, 'buggy', build(blueprint)), /not_fabricator/);
   assert.throws(() => h.world.command(owner, 'fab', build(privateDesign)), /design_not_found/);
@@ -341,7 +341,7 @@ test('builders share live generation while a charger draws from the bank in the 
     design.parts.find(({ type }) => type === 'fabricator').size = [1, 1, 1];
   } });
   const maker = stockThing(make('other-fab', owner, fab, { kind: 'placement', pos: [-20, 0] }), blueprint, { multiplier: 2 });
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   h.add(maker, make('rover', owner, rover, { pos: [24, 0], battery_Wh: rover.stats.perf.battery_Wh / 2 }));
   reactor(h, owner, 'a-reactor', 25000, [300, 0]);
   reactor(h, owner, 'b-reactor', 25000, [400, 0]);
@@ -432,7 +432,7 @@ test('open build grants and charging share a bank without crossing its floor, an
   const owed = 3600000;
   h = await harness(t, { owed: () => owed, meter: (...args) => h.store.econ.meter(...args) });
   const { owner, blueprint } = workshop(h, { stock_Wh: 1100 });
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   h.add(make('rover', owner, rover, { pos: [24, 0], battery_Wh: rover.stats.perf.battery_Wh / 2 }));
   const opts = { econ: h.store.econ, world: h.world };
   const mark = markEconomy(opts);

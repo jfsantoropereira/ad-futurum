@@ -47,12 +47,19 @@ test('a re-bake is cut into slices', () => {
   hf.flush(origin);
   hf.setSun(sunAt(40 * deg, 15 * deg), 15);
   const slices = [];
-  while (hf.busy) { const t0 = performance.now(); hf.update(origin, 4); slices.push(performance.now() - t0); assert.ok(slices.length < 4000); }
+  // CPU time: the bake looks at the clock between steps, so another program can only make a slice shorter.
+  while (hf.busy) {
+    const start = process.threadCpuUsage();
+    hf.update(origin, 4);
+    const { user, system } = process.threadCpuUsage(start);
+    slices.push((user + system) / 1000);
+    assert.ok(slices.length < 4000);
+  }
   slices.sort((x, y) => x - y);
   const typical = slices[Math.floor(slices.length * 0.8)], worst = slices[slices.length - 1];
   console.log(`re-bake at 4 ms a frame: ${slices.length} frames, typical slice ${typical.toFixed(1)} ms, worst ${worst.toFixed(1)} ms`);
-  // The worst is at the mercy of whatever else the machine is doing.
-  assert.ok(typical < 8, `slices take ${typical} ms`);
+  assert.ok(slices.length > 1, 'the re-bake is spread over frames');
+  assert.ok(typical < 8, `slices take ${typical} ms of CPU`);
 });
 
 for (const [name, az] of [['east', 0], ['south-west', 140 * deg], ['north', -90 * deg]]) {

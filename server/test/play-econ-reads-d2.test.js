@@ -30,7 +30,7 @@ test('D2: ledger rows carry player names and ref_kind; books and gifts rows carr
   h.plot(bo, [180, 300]);
 
   const bankDesign = h.design('battery-bank.json');
-  const roverDesign = h.design('starter-buggy.json');
+  const roverDesign = h.shipped('starter-buggy.json');
   const binDesign = h.design('feed-bin.json');
 
   h.add(make('ada-bank', ada, bankDesign, { kind: 'placement', pos: [0, 300], battery_Wh: 20_000_000 / 3600 }));

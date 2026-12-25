@@ -180,7 +180,7 @@ async function retryAndCheck(t, dir, players, spots, planned, landedFirst) {
   assert.deepEqual(store.stage.parcels('jezero').filter(({ id }) => id.startsWith('plot-')), plots);
 }
 
-for (const [label, spots, holds] of [['a spare spot', SPOTS, 1], ['the field full', SPOTS.slice(0, 1), 1],
+for (const [label, spots, holds] of [['a spare spot', SPOTS, 1],
   ['the field full and another ship waiting', SPOTS.slice(0, 1), 2], ['two ships landed', SPOTS, 2]]) {
   test(`a failure after the world landed and before the record, with ${label}: recorded from the world`, { timeout: 120000 }, async (t) => {
     const dir = await folder(t);

@@ -1,5 +1,6 @@
 // The shared height and material model: the same ground for the server and the browser.
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { MATERIALS as ENGINE_MATERIALS } from '../sim/soil.js';
 import { lattice, terrainProvider } from '../sim/terrain.js';
@@ -11,6 +12,10 @@ import { digest, probe, probeMath } from './probe.js';
 
 const bits = (v) => { const b = new BigUint64Array(new Float64Array([v]).buffer)[0]; return b.toString(16).padStart(16, '0'); };
 const fresh = async (site, opts) => createTerrainModel(site, await loadSite(site, fileReader(), opts));
+// The shipped maps have no works. These are the works of the bases that stood there: roads, pads, cuts and heaps.
+const layouts = fileReader(fileURLToPath(new URL('./fixtures', import.meta.url))), ground = fileReader();
+const builtReader = (name) => (name.endsWith('-layout.json') ? layouts : ground)(name);
+const freshBuilt = async (site) => createTerrainModel(site, await loadSite(site, builtReader));
 
 // What this model answers to the fixed questions of probe.js, without a
 // layout (so that moving the base does not move these). They change only when
@@ -59,7 +64,7 @@ for (const site of ['jezero', 'korolev']) {
     const b = await fresh(site, { layout: false });
     for (let i = 0; i < 3000; i++) b.heightAt(((i * 7919) % 30000) - 15000 + 0.25 * (i % 4), ((i * 104729) % 30000) - 15000);
     for (let i = 0; i < 300; i++) b.materialAt(((i * 4099) % 9000) - 4500, ((i * 8191) % 9000) - 4500);
-    b.obstacles(-3000, -3000, 3000, 3000);
+    b.obstacles(-2200, -2200, 2200, 2200);   // more tiles than the model remembers (4,096)
     assert.equal(probe(b).digest, first.digest);
     assert.equal(b.version, a.version);
     assert.match(a.version, /^tm\d+-[0-9a-f]{32}$/);
@@ -149,12 +154,12 @@ for (const site of ['jezero', 'korolev']) {
     assert.ok(model.obstacles(...box, 0.5).length > all.length, 'smaller stones on request');
     assert.deepEqual(model.obstacles(...box), all);
     // None on worked ground, nor with any part of it over a work or a placement.
-    const wb = model.works.box;
+    const built = await freshBuilt(site), wb = built.works.box;
     let onBase = 0;
-    for (const r of model.obstacles(wb[0], wb[1], wb[2], wb[3], 0.5)) {
+    for (const r of built.obstacles(wb[0], wb[1], wb[2], wb[3], 0.5)) {
       onBase++;
-      assert.equal(model.surfaceAt(r.x, r.z), '', `a stone on worked ground at ${r.x}, ${r.z}`);
-      assert.ok(!model.works.clear(r.x, r.z, r.radius), `a stone reaching onto the works at ${r.x}, ${r.z}`);
+      assert.equal(built.surfaceAt(r.x, r.z), '', `a stone on worked ground at ${r.x}, ${r.z}`);
+      assert.ok(!built.works.clear(r.x, r.z, r.radius), `a stone reaching onto the works at ${r.x}, ${r.z}`);
     }
     assert.ok(onBase > 0, 'stones lie between the works');
   });
@@ -162,7 +167,7 @@ for (const site of ['jezero', 'korolev']) {
 
 for (const site of ['jezero', 'korolev']) {
   test(site + ': the layout’s works are ground, with their materials, and part of the version', { timeout: 120000 }, async () => {
-    const bare = await fresh(site, { layout: false }), worked = await fresh(site);
+    const bare = await fresh(site, { layout: false }), worked = await freshBuilt(site);
     const works = worked.layout.works;
     assert.ok(works.length > 20 && worked.works.count === works.length);
     assert.notEqual(bare.version, worked.version);
@@ -233,13 +238,13 @@ for (const site of ['jezero', 'korolev']) {
     const wb = worked.works.box;
     for (const [x, z] of [[wb[0] - 300.25, wb[1] - 100.5], [wb[2] + 250, wb[3] + 80.75], [9000.25, -7000.5]]) assert.equal(worked.heightAt(x, z), bare.heightAt(x, z));
     // One work moved by a millimetre is other ground.
-    const data = await loadSite(site, fileReader());
+    const data = await loadSite(site, builtReader);
     const moved = { ...data, layout: { ...data.layout, works: data.layout.works.map((q, i) => (i || !q.plane ? q : { ...q, plane: [q.plane[0], q.plane[1], q.plane[2] + 0.001, q.plane[3], q.plane[4]] })) } };
     assert.notEqual(createTerrainModel(site, moved).version, worked.version);
   });
 
   test(site + ': the works are continuous, and the grid they are found through changes nothing', { timeout: 120000 }, async () => {
-    const worked = await loadTerrainModel(site), layout = worked.layout, H = worked.field.H;
+    const worked = await freshBuilt(site), layout = worked.layout, H = worked.field.H;
     // The same works through grids of other cell sizes: the same ground, to the bit, on and round every work.
     const a = createWorks(layout), b = createWorks(layout, { cell: 41 }), c = createWorks(layout, { cell: 7 });
     const ta = {}, tb = {}, tc = {};
@@ -255,17 +260,21 @@ for (const site of ['jezero', 'korolev']) {
       }
     }
     assert.ok(n > 5000);
-    // Across every work, two centimetres at a time: no step. (A wall is at most the quarry's face, two in one; a step would be its whole height at once.)
+    // Across every work, a quarter metre at a time and two centimetres where the ground is not nearly level: no step. (A wall is at most the quarry's face, two in one; a step would be its whole height at once.)
     let worst = 0;
     for (const w of layout.works) {
       const pts = w.poly || w.pts || (w.c ? [w.c] : w.cones);
       for (const p of [pts[0], pts[pts.length - 1]]) for (let k = 0; k < 3; k++) {
         const an = k * 1.0472 + 0.2, dx = Math.cos(an), dz = Math.sin(an);
-        let prev = H(p[0] - dx * 24 + 0.13, p[1] - dz * 24 + 0.07, 0.25);
-        for (let s = -24 + 0.02; s <= 24; s += 0.02) { const h = H(p[0] + dx * s + 0.13, p[1] + dz * s + 0.07, 0.25), d = Math.abs(h - prev); if (d > worst) worst = d; prev = h; }
+        const height = (s) => H(p[0] + dx * s + 0.13, p[1] + dz * s + 0.07, 0.25);
+        for (let s = -24, from = height(s); s < 24; s += 0.25) {
+          const to = height(s + 0.25);
+          if (Math.abs(to - from) > 0.02) for (let i = 1, prev = from; i <= 13; i++) { const h = height(s + 0.25 * i / 13); worst = Math.max(worst, Math.abs(h - prev)); prev = h; }
+          from = to;
+        }
       }
     }
-    assert.ok(worst < 0.12, `a step of ${worst} m in 2 cm`);
+    assert.ok(worst > 0 && worst < 0.12, `a step of ${worst} m in 2 cm`);
     // A fill bank against open ground is no steeper than loose soil lies (looked for beside the first floor).
     assert.ok(FILL_SLOPE > 0.6 && FILL_SLOPE < 0.7);
   });

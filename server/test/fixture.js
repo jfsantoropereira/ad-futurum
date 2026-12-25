@@ -3,7 +3,9 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { evaluateAdf1WithCad } from '../../shared/cad/evaluate.js';
 import { startServer } from '../index.js';
+import { makeDesign } from '../input.js';
 import { makeReadBudget } from '../read-budget.js';
 import { openStore } from '../storage.js';
 import { resolveRateScale } from '../world-rates.js';
@@ -13,6 +15,8 @@ import { PROVING_COURSE_VERSION } from '../../shared/terrain/proving-ground.js';
 export const PASSWORD = 'correct horse battery';
 export const root = fileURLToPath(new URL('../../', import.meta.url));
 export const sample = JSON.parse(await readFile(new URL('../../content/season0/pathfinder-rover.json', import.meta.url), 'utf8'));
+// The same rover in the adf/0 format: checked without the CAD kernel and driven by the engine's own planner.
+export const sampleAdf0 = JSON.parse(await readFile(new URL('./fixtures/adf0/pathfinder-rover.json', import.meta.url), 'utf8'));
 export const sampleAdf1 = makeSixLinkRoverAdf1();
 
 // Host scheduling can make a read look expensive. Tests that exercise the
@@ -22,19 +26,31 @@ export function makeTestReadBudget() {
   return makeReadBudget({ limits: { group: ample, server: ample }, ceiling: {} });
 }
 
+/**
+ * Build an adf/1 design before a test saves it through the server, which then finds it built. A save has
+ * 5 s for the CAD work, counted from the request, and the first one in a process also loads the kernel:
+ * on a busy host that alone can take longer.
+ */
+export async function buildAdf1(design) {
+  const built = await evaluateAdf1WithCad(design, { timeoutMs: 120000 });
+  assert.equal(built.ok, true, built.errors?.join('; '));
+}
+
 export async function fixture(t, options = {}) {
   const parent = process.env.DATA_DIR ?? tmpdir();
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const dir = await mkdtemp(path.join(parent, 'adf-server-test-'));
   let server;
+  const streams = [];
   const close = async () => {
+    for (const stream of streams.splice(0)) stream.abort();
     await server?.close();
     server = null;
   };
   const start = async (overrides) => {
     assert.equal(server, null);
     const { readBudget = makeTestReadBudget(), rateScale = resolveRateScale(process.env.ADF_RATE_SCALE, 1), ...config } = { ...options, ...overrides };
-    server = await startServer({ root, port: Number(process.env.PORT ?? 0), dev: false,
+    server = await startServer({ root, port: 0, dev: false,
       dataDir: path.join(dir, 'data'), rateScale, ...config, readBudget });
   };
   const url = () => `http://127.0.0.1:${server.port}`;
@@ -61,7 +77,16 @@ export async function fixture(t, options = {}) {
   // Opens the event stream with a one-use ticket, the way the browser does.
   async function eventStream(token) {
     const { ticket } = await json('/api/events/ticket', { method: 'POST', token });
-    return fetch(url() + '/api/events?ticket=' + ticket, { signal: AbortSignal.timeout(5000) });
+    // Five seconds to open; it then stays open until the test ends or cancels it.
+    const stream = new AbortController(), late = setTimeout(() => stream.abort(new Error('the event stream did not open')), 5000);
+    streams.push(stream);
+    try { return await fetch(url() + '/api/events?ticket=' + ticket, { signal: stream.signal }); } finally { clearTimeout(late); }
+  }
+  // Puts a design in a player's list without the save's checks and CAD work.
+  function putDesign(playerId, design) {
+    const st = openStore(path.join(dir, 'data'), 14), entry = makeDesign(design);
+    try { st.transaction(() => st.putDesign(playerId, entry)); } finally { st.close(); }
+    return entry;
   }
   // Records a passing proving-ground proof for tests that run without a live MuJoCo worker.
   function proveDesign(designId, courseVersion = PROVING_COURSE_VERSION) {
@@ -87,5 +112,5 @@ export async function fixture(t, options = {}) {
   });
   server = null;
   if (!options.manual) await start();
-  return { close, start, url, request, json, signup, eventStream, proveDesign, dir };
+  return { close, start, url, request, json, signup, eventStream, putDesign, proveDesign, dir };
 }

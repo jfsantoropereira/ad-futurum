@@ -3,7 +3,7 @@ import test from 'node:test';
 import { SOL_MS } from '../../shared/marstime.js';
 import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { makeEconReads } from '../econ/reads.js';
-import { harness, make } from './world-fixture.js';
+import { addShipped, harness, make } from './world-fixture.js';
 import { legacyMarketRules } from './market-rules-fixture.js';
 
 const site = 'jezero', MJ = 1_000_000, sol = Math.ceil(SOL_MS);
@@ -243,7 +243,7 @@ test('C5: not_a_bin says what the thing is and what a bin must be in reason and 
 test('N2: holdings keep generator and add generates plus generates_reason when inactive', async (t) => {
   const { h, a, reads } = await setup(t);
   const solar = h.design('solar-array.json');
-  const solarRover = h.design('pathfinder-rover.json');
+  const solarRover = addShipped(h.store, h.founder, 'pathfinder-rover.json');   // the adf/1 rover players have
   assert.ok(solarRover.stats.perf.solar_W > 0, 'pathfinder-rover should have solar_W > 0');
   h.add(make('solar-vehicle', a, solarRover, { pos: [30, 300], kind: 'machine', deployed: true }));
   h.add(make('solar-folded', a, solar, { pos: [40, 300], kind: 'placement', deployed: false }));

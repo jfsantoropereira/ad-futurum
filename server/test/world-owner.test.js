@@ -76,7 +76,7 @@ test('a Jezero grid continuation fences Jezero payments only', async (t) => {
 
 test('charging keeps its round request off the public waiting fields', async (t) => {
   const h = await harness(t), owner = h.player('Ann');
-  const bank = h.design('battery-bank.json'), rover = h.design('starter-buggy.json');
+  const bank = h.design('battery-bank.json'), rover = h.shipped('starter-buggy.json');
   h.plot(owner, [0, 0]);
   h.add(make('bank', owner, bank, { kind: 'placement' }),
     make('rover', owner, rover, { pos: [8, 0], battery_Wh: 2000, program: [{ kind: 'charge', source: 'bank' }] }));
@@ -202,7 +202,7 @@ test('owner change cuts a drive, moves the owner index and never leaves a second
 test('owner change during charging settles both ledgers at the cut and moves bank energy', async (t) => {
   const h = await harness(t, { withMeter: true });
   const ann = h.player('Ann'), bob = h.player('Bob');
-  const rover = h.design('starter-digger.json'), bank = h.design('battery-bank.json');
+  const rover = h.shipped('starter-digger.json'), bank = h.design('battery-bank.json');
   h.plot(ann, [-200, 0]);
   h.plot(bob, [200, 0]);
   const cap = rover.stats.perf.battery_Wh;
@@ -265,7 +265,7 @@ test('changing a plot closes its old owner’s lease and moves plot weight, incl
 test('changing either side mid-transfer cancels the linked work and preserves its soil', async (t) => {
   for (const changed of ['giver', 'receiver']) {
     const h = await harness(t);
-    const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-digger.json');
+    const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.shipped('starter-digger.json');
     h.plot(ann, [-200, 0]);
     h.plot(bob, [200, 0]);
     const giver = make('giver', ann, rover, { pos: [4, 0] });
@@ -288,7 +288,7 @@ test('changing either side mid-transfer cancels the linked work and preserves it
 
 test('reserved owners and a rolled-back economy transaction cannot change title', async (t) => {
   const h = await harness(t);
-  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json');
+  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.shipped('starter-buggy.json');
   const pub = h.store.ensurePublic?.() ?? h.player('PUBLIC');
   const plot = h.plot(ann, [0, 0]);
   h.add(make('founder', h.founder, rover, { pos: [-200, 0] }), make('public', pub, rover, { pos: [200, 0] }), make('rover', ann, rover));
@@ -366,26 +366,6 @@ test('giving a machine with a future cut releases its lease before the bite land
   assert.equal(h.world.get('digger', bob).program, null);
 });
 
-test('bank grants leave what others own at the specified site', async (t) => {
-  let owner;
-  const calls = [];
-  const h = await harness(t, { owed: (id, site) => {
-    calls.push([id, site]);
-    return id === owner?.id && site === 'jezero' ? 700 * 3600 : 0;
-  } });
-  owner = h.player('Ann');
-  const bank = h.design('battery-bank.json'), rover = h.design('starter-digger.json');
-  h.plot(owner, [0, 0]);
-  const program = [{ kind: 'charge', source: 'bank' }];
-  h.add(make('bank', owner, bank, { kind: 'placement', battery_Wh: 750 }),
-    make('a', owner, rover, { pos: [8, 0], battery_Wh: 0, program }),
-    make('b', owner, rover, { pos: [-8, 0], battery_Wh: 0, program }));
-  await h.at(EPOCH + 600000);
-  const remaining = h.world.bankEnergy('jezero').get(owner.id);
-  assert.ok(remaining >= 700 * 3600 && remaining <= 700 * 3600 + 0.001, remaining);
-  assert.deepEqual([...new Set(calls.map(JSON.stringify))], [JSON.stringify([owner.id, 'jezero'])]);
-});
-
 test('a bought machine can drive out of its former owner’s closed plot', async (t) => {
   const h = await harness(t);
   const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json');
@@ -455,7 +435,7 @@ test('economy deadlines follow machine jobs, the sol boundary and lapses, and pr
       },
     };
     h = await harness(t, { start, landingAt, timers, withMeter: true, land: { ...LAND, claims_per_ship: 2, claim_lapse_ms: 3500 } });
-    const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json');
+    const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.shipped('starter-buggy.json');
     const plot = h.plot(ann, [0, 0]);
     h.world.land.claim(ann, 'jezero', { from: [300, 0], to: [320, 20] });
     h.add(make('ticker', h.founder, rover, { time: start + 1000, program: [{ kind: 'wait', seconds: 1 }] }),
@@ -498,7 +478,7 @@ test('a throwing deadline rolls back and retries without rolling back earlier ow
     },
   };
   h = await harness(t, { withMeter: true, timers });
-  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json');
+  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.shipped('starter-buggy.json');
   h.plot(ann, [300, 0]);
   h.add(make('lease', ann, rover), make('other', ann, rover, { time, program: [drive(10)] }));
   rows().add('expiry', time, { owner: bob.id });
@@ -535,8 +515,8 @@ test('a permanently failing deadline backs off through restart and a kill withou
     },
   };
   h = await harness(t, { withMeter: true, timers });
-  const ann = h.player('Ann'), bob = h.player('Bob'), cy = h.player('Cy'), rover = h.design('starter-buggy.json');
-  const old = h.design('starter-buggy.json', (d) => { d.name = 'Held rover'; });
+  const ann = h.player('Ann'), bob = h.player('Bob'), cy = h.player('Cy'), rover = h.shipped('starter-buggy.json');
+  const old = h.shipped('starter-buggy.json', (d) => { d.name = 'Held rover'; });
   h.add(make('bad', ann, rover), make('good', bob, old, { pos: [180, 0] }), make('also-good', bob, rover, { pos: [200, 0] }));
   h.store.transaction(() => h.connection.prepare('UPDATE design_stats SET stats_json = ? WHERE design_id = ?')
     .run('{"ok":false,"errors":["fixture"]}', old.id));

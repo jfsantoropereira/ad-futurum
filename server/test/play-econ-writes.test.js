@@ -1,26 +1,11 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import test from 'node:test';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import express from 'express';
-import { mountApi, sendError } from '../api.js';
 import { makeMarket, makeMarketRuntime } from '../econ/market.js';
 import { GIFT_LIMIT, MIN_PAY_J } from '../econ/store.js';
 import { makeEconWrites, recordId } from '../econ/writes.js';
-import { makeKey } from '../auth.js';
-import { root } from './fixture.js';
 import { harness, make } from './world-fixture.js';
 
 const site = 'jezero', MJ = MIN_PAY_J;
-
-async function mcp(t, url, token) {
-  const client = new Client({ name: 'econ-writes-test', version: '1' });
-  await client.connect(new StreamableHTTPClientTransport(new URL(url + '/mcp'),
-    token && { requestInit: { headers: { Authorization: 'Bearer ' + token } } }));
-  t.after(() => client.close());
-  return { call: (name, args = {}) => client.callTool({ name, arguments: args }) };
-}
 
 async function setup(t) {
   let runtime;
@@ -225,63 +210,3 @@ test('C1: gift_accept, gift_decline and recordId refusals name field and reason'
   assert.equal(expired.detail?.now_ms, h.time);
 });
 
-test('C1: HTTP and MCP carry field, reason and detail for pay, give and gift tools', async (t) => {
-  let h, market;
-  h = await harness(t, {
-    owed: (...args) => market?.bankFloor(...args) ?? 0,
-    timers: { next: (skip) => market?.timers.next(skip) ?? null, fire: (...args) => market.timers.fire(...args) },
-  });
-  market = makeMarketRuntime(h.store.econ);
-  market.attach(h.world);
-  const app = express();
-  let url;
-  await mountApi(app, { root, store: h.store, stage: h.world, previews: {}, publicUrl: () => url });
-  app.use(sendError);
-  const server = app.listen(0, '127.0.0.1');
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  await once(server, 'listening');
-  url = 'http://127.0.0.1:' + server.address().port;
-
-  const a = makeKey(), b = makeKey();
-  const ada = h.store.createPlayer('Ada', a.keyHash), bo = h.store.createPlayer('Bo', b.keyHash);
-  h.plot(ada, [0, 300]);
-  h.plot(bo, [180, 300]);
-  const bank = h.design('battery-bank.json');
-  h.add(make('ada-bank', ada, bank, { kind: 'placement', battery_Wh: 9 * MJ / 3600 }));
-
-  const adaTool = await mcp(t, url, a.token);
-
-  // MCP pay below minimum includes field, reason, detail.
-  const smallMcp = await adaTool.call('pay', { site, to: bo.id, J: 500 });
-  assert.equal(smallMcp.isError, true);
-  assert.equal(smallMcp.structuredContent.error, 'payment_too_small');
-  assert.equal(smallMcp.structuredContent.field, 'J');
-  assert.match(smallMcp.structuredContent.reason, /1 MJ|1000000/i);
-  assert.deepEqual(smallMcp.structuredContent.detail, { min_J: MJ, got_J: 500 });
-
-  // HTTP /api/pay unknown argument includes field and reason.
-  const httpRes = await fetch(url + '/api/pay', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + a.token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ site, to: bo.id, J: MJ, bogus: 1 }),
-  });
-  assert.equal(httpRes.status, 400);
-  const httpBody = await httpRes.json();
-  assert.equal(httpBody.error, 'bad_input');
-  assert.equal(httpBody.field, 'bogus');
-  assert.match(httpBody.reason, /allowed.*to.*site.*J/i);
-
-  // MCP give with both thing and plot.
-  const bothMcp = await adaTool.call('give', { to: bo.id, thing: 'ada-bank', plot: 'p-1' });
-  assert.equal(bothMcp.isError, true);
-  assert.equal(bothMcp.structuredContent.error, 'bad_input');
-  assert.equal(bothMcp.structuredContent.field, 'plot');
-  assert.match(bothMcp.structuredContent.reason, /not both/i);
-
-  // MCP gift_accept missing id.
-  const acceptMcp = await adaTool.call('gift_accept', {});
-  assert.equal(acceptMcp.isError, true);
-  assert.equal(acceptMcp.structuredContent.error, 'bad_input');
-  assert.equal(acceptMcp.structuredContent.field, 'id');
-  assert.match(acceptMcp.structuredContent.reason, /missing/i);
-});

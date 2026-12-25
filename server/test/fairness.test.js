@@ -18,7 +18,7 @@ import { makeLimits, SIGNUP, wideGroup } from '../limits.js';
 import { makePreviews, PICTURE_WAIT_MS } from '../previews.js';
 import { makeReadBudget } from '../read-budget.js';
 import { openStore } from '../storage.js';
-import { fixture, PASSWORD, sample } from './fixture.js';
+import { fixture, PASSWORD, sampleAdf0 } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -255,7 +255,7 @@ test('an agent saving back to back keeps every save and every picture; a slow pi
   let finish;
   hold = new Promise((resolve) => { finish = resolve; });
   const waits = { ...PICTURE_WAIT_MS };
-  Object.assign(PICTURE_WAIT_MS, { http: 200, save: 200, tool: 200 });
+  Object.assign(PICTURE_WAIT_MS, { http: 40, save: 40, tool: 40 });
   t.after(() => { Object.assign(PICTURE_WAIT_MS, waits); finish(); });
   const { id } = await f.json('/api/designs', post({ design: box('Slow One', 9) }, token));
   const route = `/api/designs/${id}/preview.png?view=top`;
@@ -285,7 +285,7 @@ test('over HTTP and MCP a picture that left the queue is called not queued, neve
   const hold = new Promise((resolve) => { finish = resolve; });
   const f = await fixture(t, { ...proxied, preview: { draw: async () => { await hold; return png; } } });
   const waits = { ...PICTURE_WAIT_MS };
-  Object.assign(PICTURE_WAIT_MS, { http: 1500, save: 200, tool: 1500 });
+  Object.assign(PICTURE_WAIT_MS, { http: 1500, save: 200, tool: 50 });
   // (Released whatever happens: the server cannot close while a picture is held.)
   try {
   const { token } = await f.signup('Keen Agent');
@@ -305,6 +305,7 @@ test('over HTTP and MCP a picture that left the queue is called not queued, neve
   // The agent is told the same, with its own code; and asking again queues the picture, which is then drawn.
   const tool = await (await mcpPost(f, toolCall(1, 'design_preview', { id, view: 'back', w: 320 }), secret, ip)).json();
   assert.deepEqual(data(tool.result), { error: 'preview_rendering', retry_after_s: 2 });
+  PICTURE_WAIT_MS.tool = 1500;   // long enough to be pushed out while it waits
   const pushedOut = mcpPost(f, toolCall(2, 'design_preview', { id, view: 'iso', w: 960 }), secret, ip).then((res) => res.json());
   await pause(100);
   const other = await f.json('/api/designs', post({ design: box('More Views', 4) }, token));
@@ -694,7 +695,7 @@ test('an agent is told which field, which rule and how much room, and can delete
   await client.connect(new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), { requestInit: { headers: { Authorization: 'Bearer ' + owner.token } } }));
   t.after(() => client.close());
   const call = (name, args = {}) => client.callTool({ name, arguments: args });
-  const adf0Machine = { ...sample, kind: 'machine' };
+  const adf0Machine = { ...sampleAdf0, kind: 'machine' };
   const withId = { ...adf0Machine, name: 'x1', parts: adf0Machine.parts.map((part) => ({ ...part, id: 'wheel_left' })) };
   for (const name of ['design_validate', 'design_save']) {
     const refused = await call(name, { design: withId });
@@ -778,7 +779,8 @@ test('ground pages have their own count a minute; account streams are shared out
   t.after(() => { process.env.ADF_WORLD = 'off'; });
   const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
   // (This test asks faster than any browser does, so its budget has no ceilings a second: read-budget.test.js has those.)
-  const f = await fixture(t, { ...proxied, worldProviders: new Map([['jezero', flat], ['korolev', flat]]), readBudget: makeReadBudget({ ceiling: {} }) });
+  const f = await fixture(t, { ...proxied, worldProviders: new Map([['jezero', flat], ['korolev', flat]]), readBudget: makeReadBudget({ ceiling: {}, clock: () => 0 }) });
+  const minute = t.mock.method(Date, 'now', () => 1800000000000);   // reads are counted by the clock's minute
   const get = async (route, ip = '100.64.1.2') => { const res = await f.request(route, from(ip)); await res.arrayBuffer(); return res.status; };
   const tiles = '/api/sites/jezero/tiles?x=0&z=0&radius_m=64';
   for (let i = 0; i < 24; i++) assert.equal(await get(tiles), 200);
@@ -787,6 +789,7 @@ test('ground pages have their own count a minute; account streams are shared out
   assert.deepEqual([things.filter((status) => status === 200).length, things.at(-1)], [120, 429]);
   assert.equal(await get(tiles), 200, 'the ground still loads when the other reads of the minute are spent');
   assert.equal(await get('/api/sites/jezero/placements'), 200);
+  minute.mock.restore();
 
   const { token } = await f.signup('Streamer');
   const open = [];

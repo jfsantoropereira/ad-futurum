@@ -33,6 +33,10 @@ async function oldContent(t, windowDays = 7) {
   const current = JSON.parse(await readFile(path.join(content, 'feed-bin.json'), 'utf8'));
   const old = { ...current, kind: 'machine' };
   await writeFile(path.join(content, 'feed-bin.json'), JSON.stringify(old));
+  // A bin on the Korolev map, which ships without any.
+  const map = JSON.parse(await readFile(path.join(content, 'site-korolev.json'), 'utf8'));
+  map.placements.push({ key: 'feed-bin-1', file: 'feed-bin.json', pos: [1600, -340], rot_y: 0 });
+  await writeFile(path.join(content, 'site-korolev.json'), JSON.stringify(map));
   const oldId = designContent(old).id, newId = designContent(current).id;
   assert.notEqual(oldId, newId);
   let store = openStore(data, windowDays);
@@ -90,7 +94,7 @@ test('ships that carry the old Feed bin carry the corrected one after a start; l
   assert.ok(store.design(oldId, loader.id));
   assert.equal(store.loadable(oldId, loader.id), false);
   assert.equal(store.loadable(newId, loader.id), true);
-  // Korolev's own bins are placements of the corrected design (the world adopts it, as for any corrected seed).
+  // The bin on the map is a placement of the corrected design (the world adopts it, as for any corrected seed).
   const bins = store.placements('korolev').filter(({ name }) => name === 'Feed bin');
   assert.ok(bins.length > 0);
   assert.ok(bins.every(({ design_id }) => design_id === newId));

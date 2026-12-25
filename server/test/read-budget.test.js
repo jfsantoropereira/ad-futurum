@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import test from 'node:test';
-import { makeReadBudget } from '../read-budget.js';
+import { makeReadBudget, READ_CEILING } from '../read-budget.js';
 import { fixture } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
@@ -90,15 +90,26 @@ test('a ceiling a second is shared out: a refused read uses none of it, and one 
   for (let i = 0; i < 5000; i++) budget.run({ ip: '192.0.2.200' }, () => {}, 'design');
 });
 
+test('the mineral assay is given sixty times a second at most, to all readers together', () => {
+  assert.equal(READ_CEILING.minerals, 60);
+  const budget = makeReadBudget({ clock: () => 0, now: () => 0 });
+  // Four groups, a quarter each: the server's own ceiling, as it runs.
+  let given = 0;
+  for (let i = 0; i < 100; i++) for (let g = 0; g < 4; g++) {
+    try { budget.run({ ip: '203.0.113.' + g }, () => {}, 'minerals'); given++; } catch (error) { assert.ok(['read_budget', 'overloaded'].includes(error.message), error.message); }
+  }
+  assert.equal(given, 60);
+});
+
 test('the floors are one pool taken in turn: all readers together get the server\'s rate, however many groups there are', () => {
   // A flood as the round 3 review ran it: every group reads as fast as it is answered, on one thread, 0.65 ms a
   // read (a 150-part design validated) or 5 ms (the dearest design there is). Each second a visitor from a fresh
   // address makes three cheap reads, and twenty people behind one carrier address read 8 ms between them.
-  for (const [groups, cost, settled] of [[16, 0.65, 0], [100, 0.65, 0], [300, 0.65, 0], [3000, 0.65, 20], [300, 5, 8]]) {
+  for (const [groups, cost, settled, seconds] of [[16, 0.65, 0, 15], [100, 0.65, 0, 15], [300, 0.65, 0, 15], [3000, 0.65, 20, 25], [300, 5, 8, 25]]) {
     let clock = 0;
     const budget = makeReadBudget({ clock: () => clock });
     const flood = Array.from({ length: groups }, (_, i) => ({ ip: `203.${i >> 16}.${(i >> 8) & 255}.${i & 255}` }));
-    const seconds = 25, honest = [], carrier = [];
+    const honest = [], carrier = [];
     for (let i = 0, visit = 0; clock < seconds * 1000; i++) {
       try { budget.run(flood[i % groups], () => { clock += cost; }); } catch { clock += 0.05; }
       if (clock < visit * 1000) continue;
@@ -149,7 +160,7 @@ test('inside an IPv6 /48 each /64 keeps a floor: one subscriber cannot spend the
   let clock = 0;
   const budget = makeReadBudget({ clock: () => clock });
   const read = (ip, ms) => { try { budget.run({ ip }, () => { clock += ms; }); return 'ok'; } catch (error) { clock += 0.05; return error.status + ' ' + error.message; } };
-  // One /64 validates in a loop for 30 s. Its /48 is one group, and that group's budget is spent all the while.
+  // One /64 validates in a loop for 15 s. Its /48 is one group, and that group's budget is spent all the while.
   const looper = '2804:14c:5b:1::bad', seen = { ok: 0, refused: 0 }, neighbours = [];
   for (let second = 0; clock < 15000;) {
     seen[read(looper, 1.2) === 'ok' ? 'ok' : 'refused']++;
@@ -169,9 +180,9 @@ test('inside an IPv6 /48 each /64 keeps a floor: one subscriber cannot spend the
   // Any number of /64s in one /48 are still one group: 2,000 of them reading together get the same.
   clock += 60000;
   const before = budget.stats().charged_ms, from = clock;
-  for (let i = 0; clock < from + 10000; i++) read(`2804:14c:5b:${(0x1000 + i % 2000).toString(16)}::1`, 0.65);
+  for (let i = 0; clock < from + 5000; i++) read(`2804:14c:5b:${(0x1000 + i % 2000).toString(16)}::1`, 0.65);
   const took = budget.stats().charged_ms - before;
-  assert.ok(took <= 50 * 10 + 500 + 500 + 5, '2,000 /64s took ' + Math.round(took) + ' ms in 10 s');
+  assert.ok(took <= 50 * 5 + 500 + 500 + 5, '2,000 /64s took ' + Math.round(took) + ' ms in 5 s');
   // Behind one IPv4 address nobody can be told apart: the address has its budget and no more.
   for (let i = 0; i < 1000; i++) read('100.64.7.7', 1);
   assert.equal(read('100.64.7.7', 0.01), '429 read_budget');

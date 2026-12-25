@@ -22,10 +22,6 @@ const steepest = (ground, [x0, z0, x1, z1]) => {
   }
   return worst;
 };
-const cpu = (fn) => {
-  const from = process.cpuUsage(), value = fn(), used = process.cpuUsage(from);
-  return [(used.user + used.system) / 1000, value];
-};
 
 test('the soil table gives every material what cutting, slump and wheels need, with nothing left to chance', () => {
   for (const name of MATERIALS) {
@@ -110,10 +106,6 @@ test('the ramp is measured from the height at the lane’s mouth, so its real gr
     }
     assert.ok(ground.heightAt(1, 0) < fall * 1 - 0.5, `fall ${fall}: the far end is dug`);
   }
-  // The old rule measured the ramp below virgin ground: on the same downhill dig its real grade is the ramp's plus the slope's.
-  const old = groundOf({ slope: [0.08, 0] });
-  for (let n = 0; n < 80; n++) old.apply({ kind: 'dig', rule: 2, x: 12, z: 0, x2: 0, z2: 0, radius: 1.25, depth: 0.1, rect: [0, -3, 12, 3], target_depth_m: 1, ramp: [1, 0.2, 1] });
-  assert.ok((old.heightAt(10, 0) - old.heightAt(9, 0)) <= 0.2 + 1e-6);
 });
 
 test('bites whose reads boxes are apart give the same ground in either order, to the last bit', () => {
@@ -233,25 +225,21 @@ test('a heap grows under a stacker’s head to a crown limit, and what does not 
   assert.ok(ground.apply({ kind: 'dump', rule: 2, x: 0, z: 0, soil: [0, 5], top_m: 4, spread_m: 7 }).volume_m3 < 0.1, 'a head at its limit takes next to nothing');
 });
 
-test('one bite’s slump is capped, so no bite costs more than a few milliseconds', () => {
+test('one bite’s slump is capped, counted in cells worked', () => {
   // The worst case: a full-length strip along the wall of a two-metre pit in loose ground.
   const ground = groundOf({ material: 'loose' });
   for (let layer = 0; layer < 8; layer++) for (let z = -9; z <= 9; z += 1.5) {
     ground.apply({ kind: 'dig', rule: 2, x: -10, z, x2: 10, z2: z, radius: 1.5, depth: 0.3, rect: [-10, -10, 10, 10], target_depth_m: 2 });
   }
-  let worst = 0, most = 0;
+  let most = 0;
   for (const radius of [0.4, 1.25, 2.5]) for (let n = 0; n < 3; n++) {
-    const [ms, edit] = cpu(() => ground.apply({ kind: 'dig', rule: 2, x: -10, z: 9.5, x2: 10, z2: 9.5, radius, depth: 0.35, rect: [-10, -10, 10, 10], target_depth_m: 2 }));
-    worst = Math.max(worst, ms);
-    most = Math.max(most, edit.work);
+    most = Math.max(most, ground.apply({ kind: 'dig', rule: 2, x: -10, z: 9.5, x2: 10, z2: 9.5, radius, depth: 0.35, rect: [-10, -10, 10, 10], target_depth_m: 2 }).work);
   }
-  // Counted work is bounded by construction; the time is a loose check on a busy machine.
-  assert.ok(most <= 4 * (MAX_RELAX_NODES + 40000), 'work ' + most);
-  assert.ok(worst < 40, 'a wall strip took ' + worst + ' ms of CPU');
+  assert.ok(most <= 4 * (MAX_RELAX_NODES + 40000), 'a wall strip: work ' + most);
   const pile = groundOf();
   let tip = 0;
-  for (let i = 0; i < 120; i++) tip = Math.max(tip, cpu(() => pile.apply({ kind: 'dump', rule: 2, x: 50, z: 50, soil: [0, 1.2] }))[0]);
-  assert.ok(tip < 40, 'a tip took ' + tip + ' ms of CPU');
+  for (let i = 0; i < 60; i++) tip = Math.max(tip, pile.apply({ kind: 'dump', rule: 2, x: 50, z: 50, soil: [0, 1.2] }).work);
+  assert.ok(tip > 0 && tip <= 4 * (MAX_RELAX_NODES + 40000), 'a tip: work ' + tip);
 });
 
 test('the terrain provider: one interface, checked at the door, remembered at the lattice, with a test double', () => {

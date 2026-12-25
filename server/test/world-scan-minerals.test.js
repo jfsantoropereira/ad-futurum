@@ -5,14 +5,12 @@ import test from 'node:test';
 import express from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { MINERAL_KEYS, MINERALS, bulkDensityOf, normalizeFractions } from '../../shared/resources.js';
+import { MINERAL_KEYS, bulkDensityOf, normalizeFractions } from '../../shared/resources.js';
 import { createSiteMineralMap } from '../../shared/terrain/minerals.js';
 import { createGround } from '../../shared/ground.js';
 import { LATTICE_M, lattice, testTerrain } from '../../shared/sim/terrain.js';
 import { handleMcp } from '../mcp.js';
-import { READ_CEILING } from '../read-budget.js';
 import { mountWorldApi } from '../world-api.js';
-import { READ_TOOLS, toolsFor } from '../world-mode.js';
 import { makeScanner, scanGrid, SCAN } from '../world-scan.js';
 import { fixture, makeTestReadBudget } from './fixture.js';
 
@@ -98,14 +96,6 @@ test('the provider can carry the map, and the engine ground answers what the ass
   assert.equal(out.mineral_assay.zone, 'maaz_basalt_floor');
   assert.equal(out.cell_minerals.length, 9);
   for (const cell of out.cell_minerals) assert.ok(MINERAL_KEYS.includes(cell.dominant) && cell.bulk_density_kg_m3 > 900);
-});
-
-test('site_minerals is a read in founder and open mode, with its own ceiling, and the catalog keys are the minerals', () => {
-  assert.ok(READ_TOOLS.includes('site_minerals'));
-  assert.ok(toolsFor('founder').includes('site_minerals') && toolsFor('open').includes('site_minerals'));
-  assert.ok(!toolsFor('off').includes('site_minerals'));
-  assert.equal(READ_CEILING.minerals, 60);
-  assert.deepEqual(Object.keys(MINERALS), MINERAL_KEYS);
 });
 
 // A stage that records what it is asked.
@@ -215,10 +205,3 @@ test('MCP: site_minerals and terrain_scan show plain schemas and pass only what 
   ]);
 });
 
-test('the catalog lists the seven minerals', async (t) => {
-  const server = await fixture(t);
-  const catalog = await server.json('/api/catalog');
-  assert.deepEqual(Object.keys(catalog.minerals), MINERAL_KEYS);
-  assert.deepEqual(catalog.minerals.water_ice, JSON.parse(JSON.stringify(MINERALS.water_ice)));
-  for (const k of MINERAL_KEYS) assert.ok(catalog.minerals[k].formula && catalog.minerals[k].bulk_density > 0 && catalog.minerals[k].color);
-});

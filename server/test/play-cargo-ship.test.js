@@ -4,13 +4,20 @@ import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { makeGame } from '../game.js';
 import { seedSeason0 } from '../season0.js';
 import { openStore } from '../storage.js';
 import { root } from './fixture.js';
 
-async function fixture(t) {
+// One store with the stock designs for the whole file: each test makes its own player.
+let shared;
+const leave = [];
+before(async () => { shared = await seeded({ after: (hook) => leave.push(hook) }); });
+after(async () => { for (const hook of leave) await hook(); });
+const fixture = () => shared;
+
+async function seeded(t) {
   const parent = process.env.DATA_DIR ?? tmpdir();
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const dir = await mkdtemp(path.join(parent, 'adf-play-cargo-ship-'));
@@ -77,7 +84,7 @@ test('design_list rows carry what an agent picks a design by, and can_ship, in a
 });
 
 test('a cold design_list reads nothing per row beyond the row: capabilities and can_ship come from the stored summary (round 2, 11)', async (t) => {
-  const { store } = await fixture(t);
+  const { store } = await seeded(t);   // its own, since it counts what is read from it
   const calls = { designSummary: 0, designStatsJson: 0, design: 0, designStats: 0 };
   for (const key of ['designSummary', 'designStatsJson']) {
     const original = store[key].bind(store);

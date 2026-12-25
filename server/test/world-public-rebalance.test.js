@@ -124,7 +124,7 @@ test('2. Machine at >= 50% SoC cannot charge further on a PUBLIC reactor, but CA
 
   const reactor = h.design('reactor-unit.json');
   const bank = h.design('battery-bank.json');
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const full = buggy.stats.perf.battery_Wh;
 
   const things = [
@@ -196,7 +196,7 @@ test('3. Single player with 5 machines is capped at 2 kW, total PUBLIC output ac
   });
   h.store.transaction(() => h.store.putDesign(pub.id, smallPubReactor, true));
 
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const bank = h.design('battery-bank.json');
   const charge = [{ kind: 'charge', source: 'pub-reactor', to_fraction: PUBLIC.max_charge_fraction }];
 

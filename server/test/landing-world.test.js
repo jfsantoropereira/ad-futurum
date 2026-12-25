@@ -12,7 +12,7 @@ import { digest, EPOCH, forever, harness, make, sameDigest } from './world-fixtu
 
 test('a landing skips a piece with invalid stats and still lands the plot and other cargo', async (t) => {
   const h = await harness(t, { withMeter: true });
-  const owner = h.player('Alice'), buggy = h.design('starter-buggy.json'), bank = h.design('battery-bank.json');
+  const owner = h.player('Alice'), buggy = h.shipped('starter-buggy.json'), bank = h.design('battery-bank.json');
   h.connection.prepare('UPDATE design_stats SET stats_json = ? WHERE design_id = ? AND version = ?')
     .run('{"ok":false}', buggy.id, DESIGN_STATS_VERSION);
   const result = h.world.landShips({ time: h.time, landings: [{ ship_id: 'test', site: 'jezero', owner,
@@ -27,7 +27,7 @@ test('a landing skips a piece with invalid stats and still lands the plot and ot
 test('landShips makes each plot and its things, deployed at 30% charge, once', async (t) => {
   const h = await harness(t);
   const ship = h.design('starship.json'), bank = h.design('battery-bank.json'), solar = h.design('solar-array.json');
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const designs = new Map([ship, bank, solar, buggy].map((d) => [d.id, describeDesign(JSON.parse(d.json), d.stats)]));
   const alice = h.player('Alice'), bob = h.player('Bob');
   const plan = planLanding({
@@ -105,7 +105,7 @@ test('landing follows earlier and same-time jobs, even after restart', async (t)
   async function run(stepped, restart) {
     const time = EPOCH + 2000;
     const h = await harness(t, { landingAt: time });
-    const plan = landing(h, time), rover = h.design('starter-buggy.json');
+    const plan = landing(h, time), rover = h.shipped('starter-buggy.json');
     h.add(make('before', h.founder, rover, { time: time - 1000, program: [{ kind: 'wait', seconds: 1 }] }),
       make('tie', h.founder, rover, { time, program: [{ kind: 'wait', seconds: 1 }] }));
     if (stepped) await h.at(time - 1000);
@@ -228,7 +228,7 @@ test('a historical first landing cannot overtake newer committed work', async (t
   const h = await harness(t);
   const plan = landing(h, h.time);
   await h.at(h.time + 1000);
-  h.add(make('newer', h.founder, h.design('starter-buggy.json')));
+  h.add(make('newer', h.founder, h.shipped('starter-buggy.json')));
   assert.throws(() => h.world.landShips(plan), /landing_late/);
   assert.deepEqual(h.world.land.mine(plan.landings[0].owner).parcels, []);
 });
@@ -253,7 +253,7 @@ test('the landing job can replace a reservation behind the last world write', as
 
 test('a permanently failing landing releases its hold and both owners keep running', async (t) => {
   const time = EPOCH + 1000, h = await harness(t, { landingAt: time });
-  const plan = landing(h, time), player = h.player('Player'), rover = h.design('starter-buggy.json');
+  const plan = landing(h, time), player = h.player('Player'), rover = h.shipped('starter-buggy.json');
   h.plot(player, [200, 0]);
   const program = forever([{ kind: 'wait', seconds: 5 }]);
   h.add(make('exhibit', h.founder, rover, { program }), make('player', player, rover, { pos: [200, 0], program }));

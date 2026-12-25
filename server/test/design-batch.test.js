@@ -89,15 +89,6 @@ test('GET /api/designs/batch: batching, deduplication, auth/visibility, caching 
   assert.equal(bobBody.designs[priv.id], undefined);
 });
 
-test('GET /api/sites/:site/landed returns 404 when world is off', async (t) => {
-  const prev = process.env.ADF_WORLD;
-  process.env.ADF_WORLD = 'off';
-  t.after(() => { if (prev === undefined) delete process.env.ADF_WORLD; else process.env.ADF_WORLD = prev; });
-  const f = await fixture(t);
-  const body = await f.json('/api/sites/jezero/landed', {}, 404);
-  assert.equal(body.error, 'world_off');
-});
-
 test('GET /api/sites/:site/landed returns cached, gzipped, ETag-validated non-FOUNDER things in open world', { timeout: 30000 }, async (t) => {
   const prev = process.env.ADF_WORLD;
   process.env.ADF_WORLD = 'open';

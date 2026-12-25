@@ -5,11 +5,14 @@ import * as THREE from 'three';
 import { computeDesign, expandParts } from '../../shared/design.js';
 import { createGround } from '../../shared/ground.js';
 import { driveRates, machineModel } from '../../shared/sim/model.js';
-import { loadElevation } from '../../server/elevation.js';
 import { lattice, terrainProvider } from '../../shared/sim/terrain.js';
+import { createTerrainModel, loadSite } from '../../shared/terrain/index.js';
+import { fileReader } from '../../shared/terrain/node.js';
 
 const project = new URL('../../', import.meta.url);
 const clientRoot = process.env.ADF_RANGE_ROOT;
+// The shipped maps are bare. The course is on the works of the base that stood at Korolev: it has a graded road.
+const layouts = new URL('shared/terrain/fixtures/', project);
 const root = clientRoot ? new URL('./', pathToFileURL(clientRoot + '/')) : project;
 
 export function missingBrowserRange() {
@@ -37,28 +40,30 @@ export async function measureRange() {
     const fetch = globalThis.fetch;
     let terrain, base;
     try {
-      globalThis.fetch = async (path) => new Response(await readFile(new URL(
-        path.startsWith('/mars/') ? 'client/public' + path : path.slice(1), root)));
+      globalThis.fetch = async (path) => new Response(await readFile(path.endsWith('-layout.json')
+        ? new URL(path.split('/').at(-1), layouts)
+        : new URL(path.startsWith('/mars/') ? 'client/public' + path : path.slice(1), root)));
       terrain = await createTerrain('korolev');
       base = await loadBase('korolev', { terrain, session: { get: async () => null } });
     } finally {
       globalThis.fetch = fetch;
     }
 
-    const grids = fileURLToPath(new URL('client/public/mars', root));
-    // The server's own ground, read the one way the engine reads it.
-    const provider = terrainProvider((await loadElevation(fileURLToPath(project), grids, 'founder')).get('korolev'));
+    // The server's own ground, on the same files.
+    const grids = fileReader(fileURLToPath(new URL('client/public/mars', root))), works = fileReader(fileURLToPath(layouts));
+    const data = await loadSite('korolev', (name) => (name.endsWith('-layout.json') ? works : grids)(name));
+    const provider = terrainProvider(createTerrainModel('korolev', data).provider());
     const { virginHeightAt } = createGround(lattice(provider));
     const measurements = [];
     // The drive runs down the town's avenue, wherever the layout has put it: a graded road some 300 m long.
     // (The site's origin, where this course began, is natural ground under the ice cliff now.) It starts
     // 25 m in from the avenue's first end and heads for its last.
-    const avenue = (terrain.layout?.works || []).find((w) => w.t === 'road' && w.kind === 'avenue');
-    const [a, b] = avenue ? [avenue.pts[0], avenue.pts.at(-1)] : [[0, 0], [0, 1]], run = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    const avenue = terrain.layout.works.find((w) => w.t === 'road' && w.kind === 'avenue');
+    const [a, b] = [avenue.pts[0], avenue.pts.at(-1)], run = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
     const sx = a[0] + (b[0] - a[0]) * 25 / run, sz = a[1] + (b[1] - a[1]) * 25 / run, heading = Math.atan2(-(b[1] - a[1]), b[0] - a[0]);
     try {
       for (const file of ['pathfinder-rover', 'hauler', 'excavator', 'starter-digger', 'starter-buggy']) {
-        const design = JSON.parse(await readFile(new URL('content/season0/' + file + '.json', root)));
+        const design = JSON.parse(await readFile(new URL('server/test/fixtures/adf0/' + file + '.json', project)));
         const stats = computeDesign(design), model = machineModel(stats, design);
         const rates = driveRates(model, 0);
         const specs = prepareParts(expandParts(design), stats);

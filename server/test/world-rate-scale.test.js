@@ -158,7 +158,7 @@ test('mid-sol upgrade 1x -> 12x with mismatched powerTimes and active build keep
   const solar = makeSolar(h.store, ann, 12);
   const bank = h.design('battery-bank.json');
   const fab = h.design('fabricator.json');
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const pubReactor = makeReactor(h.store, pub, 40000);
   const product = makeProduct(h.store, ann, 0.4);
   h.close();

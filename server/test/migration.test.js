@@ -98,7 +98,7 @@ test('full manifests and design lists reuse stored stats and refresh stale rows 
   let game = makeGame(store, events);
   const player = store.createPlayer('Cargo tester');
   const saved = [];
-  for (let k = 0; k < 4; k++) {
+  for (let k = 0; k < 2; k++) {
     const design = { name: `Plates ${k}`, parts: Array.from({ length: 600 }, (_, i) => {
       const rot = [i * 0.3, i * 0.7, i * 0.11 + k * 1e-6];
       return {

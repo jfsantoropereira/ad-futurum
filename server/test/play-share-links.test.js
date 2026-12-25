@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fixture, sample, sampleAdf1 } from './fixture.js';
+import { fixture, sample } from './fixture.js';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
 const ADMIN_KEY = 'a'.repeat(32);
+const crate = (name) => ({ format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size: [1, 1, 1], material: 'aluminum' }] });
 
 function meta(html, attr, key) {
   const pattern = new RegExp(`<meta\\s+${attr}="${key}"\\s+content="([^"]*)"`, 'i');
@@ -13,10 +14,11 @@ function meta(html, attr, key) {
 test('GET /d/<id> serves Open Graph and Twitter tags, redirect, and public preview PNG for a published design', async (t) => {
   const api = await fixture(t, {
     publicUrl: 'https://adfuturum.space/',
+    env: { ...process.env, ADF_ADMIN_KEY: ADMIN_KEY },
     preview: { draw: async () => PNG },
   });
   const alice = await api.signup('Alice');
-  const design = { ...sampleAdf1, name: "Alice & Bob's Rover" };
+  const design = crate("Alice & Bob's Rover");
   const saved = await api.json('/api/designs', { method: 'POST', token: alice.token, body: { design } });
 
   // Draft design is not public: 404 with no detail, even when the owner sends credentials.
@@ -65,6 +67,19 @@ test('GET /d/<id> serves Open Graph and Twitter tags, redirect, and public previ
   const unpublished = await api.request(`/d/${saved.id}`);
   assert.equal(unpublished.status, 404);
   assert.equal(await unpublished.text(), 'Not found');
+
+  await t.test('404 with no detail for unknown, malformed, hidden, or suspended designs', async () => {
+    const answer = async (id) => { const res = await api.request('/d/' + id); return [res.status, await res.text()]; };
+    const moderate = async (route) => assert.equal((await api.request('/api/admin/' + route, { method: 'POST', token: ADMIN_KEY })).status, 204, route);
+    for (const id of ['000000000000', 'not-a-design-id', '%3Cscript%3Ealert(1)%3C%2Fscript%3E']) assert.deepEqual(await answer(id), [404, 'Not found'], id);
+    await api.json(`/api/designs/${saved.id}/publish`, { method: 'POST', token: alice.token });
+    await moderate(`designs/${saved.id}/hide`);
+    assert.deepEqual(await answer(saved.id), [404, 'Not found'], 'hidden');
+    await moderate(`designs/${saved.id}/unhide`);
+    assert.equal((await answer(saved.id))[0], 200, 'shown again');
+    await moderate(`accounts/${alice.player.id}/suspend`);
+    assert.deepEqual(await answer(saved.id), [404, 'Not found'], 'its owner is suspended');
+  });
 });
 
 test('GET /d/<id> serves seeded founder designs and falls back to local publicUrl', async (t) => {
@@ -80,40 +95,6 @@ test('GET /d/<id> serves seeded founder designs and falls back to local publicUr
   assert.equal(meta(html, 'property', 'og:title'), sample.name);
   assert.equal(meta(html, 'property', 'og:url'), `http://localhost:${port}/d/${rover.id}`);
   assert.equal(meta(html, 'property', 'og:image'), `http://localhost:${port}/api/designs/${rover.id}/preview.png?view=iso`);
-});
-
-test('GET /d/<id> answers 404 with no detail for unknown, malformed, hidden, or suspended designs', async (t) => {
-  const api = await fixture(t, {
-    publicUrl: 'https://adfuturum.space',
-    env: { ...process.env, ADF_ADMIN_KEY: ADMIN_KEY },
-    preview: { draw: async () => PNG },
-  });
-  const bob = await api.signup('Bob');
-  const saved = await api.json('/api/designs', { method: 'POST', token: bob.token, body: { design: { ...sampleAdf1, name: 'Bob Rover' } } });
-  await api.json(`/api/designs/${saved.id}/publish`, { method: 'POST', token: bob.token });
-
-  // Unknown and malformed ids return plain 404 without echoing input.
-  for (const bad of ['000000000000', 'not-a-design-id', '%3Cscript%3Ealert(1)%3C%2Fscript%3E']) {
-    const res = await api.request(`/d/${bad}`);
-    assert.equal(res.status, 404);
-    assert.equal(await res.text(), 'Not found');
-  }
-
-  // Hidden design returns 404 with no detail; unhiding restores 200.
-  assert.equal((await api.request(`/api/admin/designs/${saved.id}/hide`, { method: 'POST', token: ADMIN_KEY })).status, 204);
-  const hidden = await api.request(`/d/${saved.id}`);
-  assert.equal(hidden.status, 404);
-  assert.equal(await hidden.text(), 'Not found');
-
-  assert.equal((await api.request(`/api/admin/designs/${saved.id}/unhide`, { method: 'POST', token: ADMIN_KEY })).status, 204);
-  const restored = await api.request(`/d/${saved.id}`);
-  assert.equal(restored.status, 200);
-
-  // Suspended owner's published design returns 404 with no detail.
-  assert.equal((await api.request(`/api/admin/accounts/${bob.player.id}/suspend`, { method: 'POST', token: ADMIN_KEY })).status, 204);
-  const suspended = await api.request(`/d/${saved.id}`);
-  assert.equal(suspended.status, 404);
-  assert.equal(await suspended.text(), 'Not found');
 });
 
 test('share page renderer escapes HTML metacharacters in every interpolated value', async () => {

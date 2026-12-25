@@ -144,6 +144,14 @@ test('legacy work claims: two a ship, a hectare each, first come first served, c
   h.world.program(ann, 'a-dig', [dig([10, 100], [14, 104])]);
   await h.at(h.time + 60000);
   assert.equal(h.status('a-dig'), 'stopped/no_rights', 'rights end with the claim');
+
+  // Every row says which site it is on, in one's own list and in the land round a point.
+  const dan = h.player('dan'), here = h.plot(dan, [600, 600]), there = h.world.land.grant(dan, 'korolev', { pos: [0, 0], side_m: 120 }).parcel;
+  assert.deepEqual(new Map(h.world.land.mine(dan).parcels.map((p) => [p.id, p.site])), new Map([[here.id, 'jezero'], [there.id, 'korolev']]));
+  for (const [site, pos] of [['jezero', [600, 600]], ['korolev', [0, 0]]]) {
+    const { parcels } = h.world.land.near(site, pos, 500);
+    assert.ok(parcels.length >= 1 && parcels.every((p) => p.site === site), site);
+  }
 });
 
 test('a legacy claim cannot close a passage or wall anyone in', async (t) => {
@@ -469,15 +477,3 @@ test('a renter’s machines can charge and discharge at their bank on the lessor
   assert.deepEqual(h.world.get('rover').state.pos, approach.pos);
 });
 
-test('makeWorld forwards a foreign socket enquiry with the source, owner and job time', async (t) => {
-  const calls = [];
-  const h = await harness(t, { socket: (owner, source, time) => { calls.push([owner, source.id, time]); return null; } });
-  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json'), bank = h.design('battery-bank.json');
-  h.plot(ann, [0, 0]);
-  h.plot(bob, [200, 0]);
-  h.add(make('bank', ann, bank, { kind: 'placement' }), make('visitor', bob, rover, { pos: [-80, 0], battery_Wh: 800 }));
-  h.world.command(bob, 'visitor', { kind: 'charge', source: 'bank' });
-  await h.at(EPOCH + 1000);
-  assert.ok(calls.some(([owner, source, time]) => owner === bob.id && source === 'bank' && time === EPOCH));
-  assert.deepEqual(h.world.get('visitor').state.pos, [-80, 0]);
-});

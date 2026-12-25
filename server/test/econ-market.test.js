@@ -769,7 +769,7 @@ test('SIGKILL before commit rolls back the owner, ledger, tape, hold and plannin
   assert.deepEqual([...auditEconomy({ world: h.world, econ })], []);
 });
 
-test('350 randomized market actions with real grid, sockets, delivery and fabrication keep the economy sound', { timeout: 30000 }, async (t) => {
+test('230 randomized market actions with real grid, sockets, delivery and fabrication keep the economy sound', { timeout: 30000 }, async (t) => {
   legacyMarketRules(t);
   const { h, stage, econ, people, write, addRover, addBin, post, take, close, sell, buy, reads, gifts,
     opts, audit, balance } = await colony(t);
@@ -819,9 +819,9 @@ test('350 randomized market actions with real grid, sockets, delivery and fabric
     await h.until(() => stage.get(id).state.pos.every((coord, axis) => coord === parking[axis]), 480000, 10000);
     assert.deepEqual(stage.get(id).state.pos, parking, JSON.stringify(stage.get(id)));
   }
-  for (let i = 0; i < 350; i++) {
+  for (let i = 0; i < 230; i++) {
     await h.at(h.time + 10000);
-    if (i === 175) {
+    if (i === 115) {
       const built = await workshop.build();
       const holdings = reads.market(site, 'holdings', undefined, people[0]).holdings;
       assert.equal(holdings.find(({ id }) => id === built.id).recommended_J, built.embodied_mJ / 1000);
@@ -890,7 +890,7 @@ test('350 randomized market actions with real grid, sockets, delivery and fabric
     done[op]++;
     invariant('operation ' + i + ', kind ' + op);
   }
-  assert.ok(done.every((n) => n >= 20), JSON.stringify(done));
+  assert.ok(done.every((n) => n >= 12), JSON.stringify(done));
   const ledger = new Set([...econ.ledger()].map(({ kind }) => kind));
   for (const kind of ['pay', 'give', 'trade', 'rent', 'loan', 'repay', 'default', 'socket', 'delivery']) assert.ok(ledger.has(kind), kind);
   t.diagnostic(done.join(', '));

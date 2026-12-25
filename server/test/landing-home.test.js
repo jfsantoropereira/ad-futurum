@@ -9,14 +9,14 @@ import { loadTerrainModel } from '../../shared/terrain/node.js';
 import { describeDesign, loadSpots, loadTowards, planLanding } from '../landing.js';
 import { harness } from './world-fixture.js';
 
-// Jezero spots whose plots face east (2, iohollow's), north (1), south (27) and west (33).
-const SPOTS = [2, 1, 27, 33];
+// Jezero spots whose plots face east (2, iohollow's), south (1), north (27) and west (16).
+const SPOTS = [2, 1, 27, 16];
 
 test('a landed Pup charges at and discharges into its own bank from where it landed, on every facing', { timeout: 900000 }, async (t) => {
   const ground = (await loadTerrainModel('jezero')).provider();
   const h = await harness(t, { provider: ground });
   const files = ['starship', 'battery-bank', 'fold-array', 'starter-buggy'];
-  const d = Object.fromEntries(files.map((file) => [file, h.design(file + '.json')]));
+  const d = Object.fromEntries(files.map((file) => [file, h.shipped(file + '.json')]));
   const designs = new Map(Object.values(d).map((x) => [x.id, describeDesign(JSON.parse(x.json), x.stats)]));
   const owners = SPOTS.map((i) => h.player('Home ' + i));
   const spots = loadSpots().jezero;

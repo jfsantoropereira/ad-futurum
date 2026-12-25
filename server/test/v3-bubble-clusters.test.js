@@ -2,11 +2,8 @@
 // bubble's poses (409 blocked) and the bridge waking bubbles that stalled.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 
 import { makeKey } from '../auth.js';
@@ -20,9 +17,8 @@ import { attachPhysicsBridge, close as closeOrch2 } from '../v3/orch2-physics.js
 import { BUBBLE_CLUSTERING, parkedProxy } from '../../shared/v3/worker-protocol.js';
 import '../v3/mount.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
+import { PYTHON, pythonWorker } from './python-worker.js';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const PYTHON = process.env.ADF_TEST_PYTHON || '/srv/workspaces/personal/scratch/adf-v3-worker-venv/bin/python';
 
 const flush = async (n = 6) => {
   for (let i = 0; i < n; i++) await yieldTurn();
@@ -649,6 +645,7 @@ test('real world: a rover driven into a vault is refused, recovers, then its ste
 
 test('live MuJoCo: two rovers that wake near each other share one bubble with a parked proxy, and collide head-on', {
   skip: existsSync(PYTHON) ? false : `no MuJoCo Python at ${PYTHON} (set ADF_TEST_PYTHON)`,
+  timeout: 120000,
 }, async (t) => {
   const { stage, patches } = makeClusterStage({ a: [-5, 0], b: [5, 0], parked: [0, 9] });
   // A flat 33 x 33 patch, so the worker builds a real heightfield.
@@ -661,21 +658,7 @@ test('live MuJoCo: two rovers that wake near each other share one bubble with a 
     const snap = base(id);
     return { ...snap, state: { ...snap.state, heading: id === 'b' ? 180 : 0 } };
   };
-  const child = spawn(PYTHON, [path.join(REPO_ROOT, 'physics-worker', 'server.py'), '--host', '127.0.0.1', '--port', '0', '--token', 'cl-tok'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  t.after(() => { try { child.kill('SIGTERM'); } catch { /* gone */ } });
-  const info = await new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => reject(new Error(`worker startup timeout: ${buf}`)), 15000);
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) { clearTimeout(timer); resolve(JSON.parse(buf.slice(0, nl))); }
-    });
-    child.stderr.on('data', (chunk) => { buf += chunk.toString('utf8'); });
-    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`worker exited (${code}): ${buf}`)); });
-  });
+  const info = await pythonWorker(t, 'cl-tok');
   const bridge = createPhysicsBridge({
     stage, env: { ADF_PHYSICS_TOKEN: 'cl-tok', ADF_PHYSICS_WORKERS: `ws://127.0.0.1:${info.port}/worker` },
     idleTimeoutMs: 0, wakeSweepMs: 0,
@@ -704,8 +687,8 @@ test('live MuJoCo: two rovers that wake near each other share one bubble with a 
     if (byId.a && byId.b) track.push([byId.a[0], byId.b[0]]);
   });
   const manual = { throttle: 1, steer: 0, arm_pitch: 1.1, scoop_pitch: 0 };
-  await bridge.setControlMode('a', 'manual_drive', { manual });
-  await bridge.setControlMode('b', 'manual_drive', { manual });
+  // Both at once: on a busy host the first would otherwise get a head start and hit the other standing.
+  await Promise.all(['a', 'b'].map((id) => bridge.setControlMode(id, 'manual_drive', { manual })));
   const deadline = Date.now() + 60_000;
   while (track.length < 14 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
   assert.ok(track.length >= 14, `got ${track.length} receipts`);

@@ -5,7 +5,6 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { hashPassword, makeKey, verifyPassword } from '../auth.js';
@@ -21,6 +20,8 @@ const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].t
 const box = (name, size = [1, 1, 1]) => ({ format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material: 'aluminum' }] });
 const post = (body, token) => ({ method: 'POST', body, token });
 const db = (f) => new DatabaseSync(path.join(f.dir, 'data', 'adf.db'));
+// Sign-ups are counted by the clock's minute: hold the clock at the start of the next one.
+const holdMinute = (t) => { const at = (Math.floor(Date.now() / 60000) + 1) * 60000; t.mock.method(Date, 'now', () => at); };
 const median = (values) => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];
 
 test('sign-up, sign-in and the same answer for wrong passwords and unknown names', async (t) => {
@@ -48,32 +49,26 @@ test('sign-up, sign-in and the same answer for wrong passwords and unknown names
   assert.deepEqual(await wrong.json(), await unknown.json());
   assert.deepEqual(await (await f.request('/api/auth/signin', post({ name: 'x', password: 1 }))).json(), { error: 'bad_input' });
 
-  // Same work either way: one scrypt run against a real hash or a dummy one.
-  const time = async (name) => {
-    const started = performance.now();
+  // Same work either way: one scrypt run against a real hash or a dummy one. Counted in CPU time, scrypt's
+  // threads included (the server runs in this process), so that other programs on the host do not matter.
+  const cost = async (name) => {
+    const started = process.cpuUsage();
     assert.equal((await f.request('/api/auth/signin', post({ name, password: 'not the password' }))).status, 401);
-    return performance.now() - started;
+    const { user, system } = process.cpuUsage(started);
+    return user + system;
   };
   const pilots = ['Alice Pilot', 'Second Pilot', 'Third Pilot'];
   await f.signup(pilots[1]);
   await f.signup(pilots[2]);
-  async function comparable(sample) {
-    const real = [], missing = [];
-    for (let i = 0; i < 9; i++) {
-      const order = i % 2 ? [true, false] : [false, true];
-      for (const exists of order) (exists ? real : missing).push(await sample(exists, i));
-    }
-    const ratio = median(real) / median(missing);
-    assert.ok(ratio > 0.4 && ratio < 2.5, `timing ratio ${ratio}`);
+  const real = [], missing = [];
+  await cost('Ghost');   // makes the dummy hash
+  for (let i = 0; i < 5; i++) {
+    real.push(await cost(pilots[i % pilots.length]));
+    missing.push(await cost(`Ghost ${i}`));
   }
-  await comparable((exists, i) => time(exists ? pilots[i % pilots.length] : `Ghost ${i}`));
+  const ratio = median(real) / median(missing);
+  assert.ok(ratio > 0.4 && ratio < 2.5, `cost ratio ${ratio}`);
   const record = await hashPassword('reference pw');
-  const unit = async (stored) => {
-    const started = performance.now();
-    await verifyPassword('wrong guess here', stored);
-    return performance.now() - started;
-  };
-  await comparable((exists) => unit(exists ? record : null));
   assert.equal((await verifyPassword('reference pw', null)).ok, false);
   assert.equal((await verifyPassword('reference pw', record)).ok, true);
   // Parameters are stored with the hash; weaker ones verify and ask to be rewritten.
@@ -85,6 +80,8 @@ test('sign-up, sign-in and the same answer for wrong passwords and unknown names
 test('password guessing locks a name for a while, then the right password works', async (t) => {
   const f = await fixture(t);
   await f.signup('Locked Out');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   const attempt = (name, password) => f.request('/api/auth/signin', post({ name, password }));
   for (const name of ['Locked Out', 'Not A Player']) {
     for (let i = 0; i < 4; i++) assert.equal((await attempt(name, 'wrong password ' + i)).status, 401);
@@ -94,7 +91,7 @@ test('password guessing locks a name for a while, then the right password works'
     assert.deepEqual(await locked.json(), { error: 'locked' });
     assert.equal(locked.headers.get('Retry-After'), '1');
   }
-  await delay(1100);
+  now += 1100;
   assert.equal((await attempt('Locked Out', PASSWORD)).status, 200);
   // Success clears the count for that address.
   for (let i = 0; i < 4; i++) assert.equal((await attempt('Locked Out', 'wrong again ' + i)).status, 401);
@@ -163,6 +160,7 @@ test('client addresses come from the socket unless a local proxy is configured',
   const direct = await fixture(t, { env: {} });
   const proxy = await fixture(t, { env: { ADF_TRUST_PROXY: 'loopback' } });
   const route = '/api/auth/signup';
+  holdMinute(t);
   const short = (i, header) => ({ ...post({ name: `Pilot ${i}`, password: 'short' }), headers: { 'X-Forwarded-For': header } });
   await Promise.all(Array.from({ length: 30 }, (_, i) => direct.json(route, short(i, `192.0.2.${i + 1}`), 400)));
   await direct.json(route, short(30, '192.0.2.31'), 429);
@@ -200,8 +198,9 @@ test('sessions slide, expire, are listed and revoked, and a password change ends
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 0);
 
   // At most 20 sessions per account: the least recently used go first.
-  const tokens = [];
-  for (let i = 0; i < 21; i++) tokens.push((await f.json('/api/auth/signin', post({ name: 'Session Pilot', password: PASSWORD }))).token);
+  const store = openStore(path.join(f.dir, 'data'), 7), tokens = [];
+  try { for (let i = 0; i < 20; i++) tokens.push(store.createSession(first.player.id, '', Date.now() - 60000 + i).token); } finally { store.close(); }
+  tokens.push((await f.json('/api/auth/signin', post({ name: 'Session Pilot', password: PASSWORD }))).token);
   await f.json('/api/me', { token: tokens[0] }, 401);
   await f.json('/api/me', { token: tokens[20] });
 
@@ -330,6 +329,8 @@ test('a legacy callsign key keeps working and claims its account once', async (t
 
 test('the event stream takes a one-use ticket and never a long-lived token in the URL', async (t) => {
   const f = await fixture(t);
+  // (No admin key is set here: the admin counters are not there at all.)
+  await f.json('/api/admin/stats', { headers: { Authorization: 'Bearer anything' } }, 404);
   const { token } = await f.signup('Streamer');
   await f.json('/api/events/ticket', { method: 'POST' }, 401);
   const { ticket, expires_at } = await f.json('/api/events/ticket', post(undefined, token));
@@ -489,13 +490,6 @@ async function providerFixture(t) {
   return { f, fake, start, callback, finish, signInWith, link };
 }
 
-test('the provider list has every provider off with an empty credentials environment', async (t) => {
-  const f = await fixture(t, { env: {} });
-  assert.deepEqual((await f.json('/api/auth/providers')).providers, [
-    { id: 'x', name: 'X', on: false }, { id: 'github', name: 'GitHub', on: false }, { id: 'google', name: 'Google', on: false },
-  ]);
-});
-
 test('providers are off without credentials and on with them', async (t) => {
   const { f, start } = await providerFixture(t);
   const { providers } = await f.json('/api/auth/providers');
@@ -611,6 +605,7 @@ test('pending provider state expires oldest-first within an address group', asyn
 
 test('only a provider finish making a new account uses the shared sign-up budget', async (t) => {
   const { f, fake, start, callback, finish } = await providerFixture(t);
+  holdMinute(t);
   const flow = await start('fake');
   const { auth } = await callback(fake.consent(flow.location, { id: 10 }).back, flow.cookie);
   for (let i = 0; i < 30; i++) {
@@ -662,11 +657,6 @@ test('every account has three ships from the start, and linking a provider adds 
   assert.deepEqual(stats.totals.ships, { 'password:1': 2, 'password:2': 2, 'password:3': 2, 'fake:1': 2, 'fake:2': 2, 'fake:3': 2 });
   assert.equal(stats.hours.length >= 1, true);
   assert.equal(stats.hours.reduce((n, h) => n + (h.accounts.password ?? 0), 0), 2);
-});
-
-test('admin counters are off without a key', async (t) => {
-  const f = await fixture(t);
-  await f.json('/api/admin/stats', { headers: { Authorization: 'Bearer anything' } }, 404);
 });
 
 test('each ship has its own destination, manifest, version and events', async (t) => {

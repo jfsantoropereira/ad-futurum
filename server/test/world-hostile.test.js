@@ -78,8 +78,9 @@ test('200 owners at the program cap flood commands and ask for hopeless routes o
   await delay(200);
   const honest = owners.at(-1);
   for (let j = 0; j < 5; j++) h.world.command(honest, 'm-200-' + j, go([40, 1805 + j * 5]));
-  const start = Date.now();
-  while ((late.length < 5 || noPath < 100) && Date.now() - start < 10000) await delay(50);
+  // Bounded by the scheduler's own turns: a busy host takes longer over the same number. (About 350 are enough.)
+  const from = turns.length;
+  while ((late.length < 5 || noPath < 100) && turns.length - from < 1500) await delay(50);
   const cpu = turns.toSorted((a, b) => a - b), p99 = cpu[Math.floor(0.99 * cpu.length)], max = cpu.at(-1);
   const median = (cpu[Math.floor((cpu.length - 1) / 2)] + cpu[Math.floor(cpu.length / 2)]) / 2;
   t.diagnostic(`200 × 16 machines, 1,600 flood attempts: ${refused} throttled, ${accepted} accepted, ${noPath} no-path results. ${cpu.length} turns, median ${median.toFixed(2)} ms CPU, p99 ${p99?.toFixed(2)} ms CPU, max ${max?.toFixed(2)} ms CPU. Honest max delay ${Math.max(...late)} ms.`);

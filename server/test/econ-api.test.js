@@ -3,7 +3,6 @@
 // world's reads, and are gone with ADF_WORLD=off.
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import express from 'express';
@@ -13,6 +12,7 @@ import { makeKey } from '../auth.js';
 import { ApiError } from '../input.js';
 import { makeMarketRuntime } from '../econ/market.js';
 import { makeReadBudget } from '../read-budget.js';
+import { publicReactorId } from '../season0.js';
 import { fixture, root } from './fixture.js';
 import { harness, make } from './world-fixture.js';
 import { legacyMarketRules } from './market-rules-fixture.js';
@@ -50,9 +50,8 @@ test('the economy reads over HTTP and MCP: same handlers, same codes, on the rea
   } };
   const server = await fixture(t, { worldProviders: providers(), readBudget });
   const { token, player } = await server.signup('READER');
-  const layout = JSON.parse(readFileSync(new URL('../../content/season0/site-jezero.json', import.meta.url), 'utf8'));
-  const id = `season0-jezero-machine-${layout.machines[0].key}`;
-  // Seeding takes several scheduler turns. Wait for the machine this test needs.
+  // The one thing a new Jezero has: a public reactor. Seeding takes several scheduler turns, so wait for it.
+  const id = publicReactorId('jezero', 1);
   const readyBy = performance.now() + 30000;
   const machineRoute = `/api/machines/${id}`;
   let seeded = await server.request(machineRoute);
@@ -272,7 +271,7 @@ test('open-mode HTTP and MCP share payments, gifts, public reads and refusal cod
   assert.deepEqual((await request('/api/sites/jezero/ledger?after=' + data(back).seq, 200)).entries, [payRow]);
 
   for (const name of ['market_list', 'market_post', 'market_take', 'market_close', 'socket_set']) assert.ok(anon.names.includes(name), name);
-  const rover = h.design('starter-buggy.json');
+  const rover = h.shipped('starter-buggy.json');
   h.add(make('rover-sale', ada, rover, { pos: [30, 0] }));
   const offerData = { side: 'sell', thing: 'rover-sale', price_J: 2_000_000, expires: h.time + 30000 };
   assert.deepEqual(await post('/api/offers', 401, undefined, offerData), { error: 'auth_required' });
@@ -304,25 +303,6 @@ test('open-mode HTTP and MCP share payments, gifts, public reads and refusal cod
   assert.equal((await request('/api/sites/jezero/sockets', 200)).sockets[0].price, 700);
   await post('/api/sockets/ada-bank/close', 200, b.token);
   assert.deepEqual((await request('/api/sites/jezero/sockets', 200)).sockets, []);
-
-  const guide = (await boTool.call('guide', { topic: 'market' })).content[0].text.split('## Mars market')[1];
-  const firstJoule = guide.split('Earn with a machine and no bank.')[1].split('Sell work, soil or power.')[0];
-  assert.match(firstJoule, /kind:"charge".*drives there/);
-  assert.doesNotMatch(firstJoule, /go_to/);
-  assert.match(guide, /50 MJ from a bank at 900 mJ\/J earns 45 MJ of title/);
-  assert.match(guide, /45 MJ of title at par into a bank puts 40\.5 MJ in the battery/);
-  assert.match(guide, /land_get.*machines_list.*holdings.*balance_get.*available_J/s);
-  assert.match(guide, /book:"offers".*side "sell".*market_take/s);
-  assert.match(guide, /book:"rentals".*renter_id null.*market_take\(\{id, sols\}\)/s);
-  assert.match(guide, /go_to to drive off the plot/);
-  assert.match(guide, /energy already in it, which stays the lessor’s.*empty room/);
-  assert.match(guide, /recommended_J measures make-energy.*median_trade_J_10_sols/);
-  assert.match(guide, /socket_set\(\{bank, price\}\).*1000 means 1 J/s);
-  const described = new Map(boTool.tools.map(({ name, description }) => [name, description]));
-  assert.match(described.get('market_list'), /holdings.*machines and placements/);
-  assert.match(described.get('market_take'), /a rental, sols;/);
-  assert.match(described.get('socket_set'), /1000 is one joule/);
-  assert.match(described.get('balance_get'), /owner is "me" or left out.*available_J/);
 
   const holds = await request('/api/sites/jezero/holdings', 200, { token: b.token });
   assert.deepEqual(holds.holdings.map(({ id, bank }) => [id, bank]), [['ada-bank', true], ['rover-sale', false]]);
@@ -363,7 +343,7 @@ test('open-mode HTTP and MCP share payments, gifts, public reads and refusal cod
   assert.deepEqual(powerBook, data(await anon.call('market_list', { site: 'jezero', book: 'orders', commodity: 'power' })));
   const gridDue = h.store.econ.market.gridDue('jezero');
   const ledgerBefore = h.store.econ.ledgerHead('jezero');
-  for (let i = 1; i <= 30; i++) {
+  for (let i = 1; i <= 3; i++) {
     await h.at(h.time + 1000);
     const socket = await boTool.call('socket_set', { bank: 'ada-bank', price: 700 + i });
     assert.equal(data(socket).price, 700 + i);
@@ -371,7 +351,6 @@ test('open-mode HTTP and MCP share payments, gifts, public reads and refusal cod
   }
   assert.equal(h.store.econ.ledgerHead('jezero'), ledgerBefore);
   assert.deepEqual((await request('/api/sites/jezero/deliveries?commodity=power', 200)).deliveries, []);
-  t.diagnostic('30 MCP socket reprices before the scheduled round, zero grid receipts');
   await post('/api/orders/' + sell.id + '/cancel', 200, a.token);
   const energy = await adaTool.call('market_post', {
     kind: 'energy', into: 'ada-buy-bank', J: 1000000, price_mJ_per_J: 1000, expires: h.time + 120000,

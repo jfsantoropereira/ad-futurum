@@ -7,10 +7,12 @@ import test from 'node:test';
 import { loadElevation } from '../elevation.js';
 import { MCP_WRITES } from '../mcp.js';
 import { guideFor, toolsFor, worldMode } from '../world-mode.js';
-import { fixture, sampleAdf1 } from './fixture.js';
-import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { fixture, root, sample } from './fixture.js';
+import { designFile } from './world-fixture.js';
+import { copyFile, cp, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 
+const crate = { format: 'adf/0', name: 'Crate', kind: 'structure', parts: [{ type: 'box', size: [1, 1, 1], material: 'aluminum' }] };
 const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
 const providers = () => new Map([['jezero', flat], ['korolev', flat]]);
 const ADMIN = 'k'.repeat(40);
@@ -75,28 +77,44 @@ test('ADF_WORLD=off: no engine, no terrain grids read, and everything else works
   const server = await fixture(t, { elevationDir: '/nonexistent/grids', env: { ...process.env, ADF_ADMIN_KEY: ADMIN } });
   const { token } = await server.signup('OFFMODE');
   assert.equal((await server.json('/api/world')).season, 1);
-  assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } })).id, 'string');
-  for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/scan?x=0&z=0', '/api/machines', '/api/land',
+  assert.ok(Array.isArray((await server.json('/api/sites/jezero/placements')).placements));
+  assert.equal((await server.json('/api/me', { token })).player.name, 'OFFMODE');
+  assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: crate } })).id, 'string');
+  for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/changes', '/api/sites/jezero/scan?x=0&z=0',
+    '/api/sites/jezero/tiles?x=0&z=0', '/api/sites/jezero/things?x=0&z=0', '/api/sites/jezero/land', '/api/sites/jezero/landed', '/api/machines', '/api/machines/abc', '/api/land',
     '/api/admin/world/machines', '/api/admin/world/status']) {
     assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
   }
   assert.deepEqual(await server.json('/api/admin/world/machines/x/program', { method: 'PUT', headers: { Authorization: 'Bearer ' + ADMIN }, body: { steps: [] } }, 404), { error: 'world_off' });
-  const { client, names } = await mcp(server.url(), token);
+  for (const [route, body] of [['/api/machines/abc/command', { kind: 'go_to', pos: [0, 0] }], ['/api/sites/jezero/claims', {}]]) {
+    assert.deepEqual(await server.json(route, { method: 'POST', token, body }, 404), { error: 'world_off' }, route);
+  }
+  const { client, names, call } = await mcp(server.url(), token);
   t.after(() => client.close());
   for (const name of [...READS, ...ORDERS]) assert.ok(!names.includes(name), name + ' is not offered');
+  assert.ok(!(await call('guide', { topic: 'all' })).text.includes('# Mars world'), 'the guide leaves the engine out');
   assert.ok(!client.getInstructions().includes('machine') || !/machine_|site_snapshot|terrain_scan/.test(client.getInstructions()));
 });
 
 test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and no request from a player changes the world', { timeout: 60000 }, async (t) => {
   // The default: ADF_WORLD is not set.
   delete process.env.ADF_WORLD;
-  const server = await fixture(t, { worldProviders: providers(), env: { ...process.env, ADF_ADMIN_KEY: ADMIN } });
+  const server = await fixture(t, { manual: true, worldProviders: providers(), env: { ...process.env, ADF_ADMIN_KEY: ADMIN } });
+  // The shipped maps have no exhibit. This server's Jezero has one FOUNDER machine with a program.
+  const testRoot = path.join(server.dir, 'root'), start = [3000, 3000];
+  for (const folder of ['content', 'docs']) await cp(path.join(root, folder), path.join(testRoot, folder), { recursive: true });
+  const seeds = path.join(testRoot, 'content/season0');
+  await copyFile(designFile('hauler.json'), path.join(seeds, 'hauler.json'));
+  const map = JSON.parse(await readFile(path.join(seeds, 'site-jezero.json'), 'utf8'));
+  map.machines.push({ key: 'hauler-1', file: 'hauler.json', pos: start, name: 'Hauler 1', program: [{ kind: 'wait', seconds: 60 }] });
+  await writeFile(path.join(seeds, 'site-jezero.json'), JSON.stringify(map));
+  await server.start({ root: testRoot });
   const admin = { Authorization: 'Bearer ' + ADMIN };
   const status = () => server.json('/api/admin/world/status', { headers: admin });
   const { token } = await server.signup('WATCHER');
   // Wait for all layout machines before stopping their programs.
   for (const site of ['jezero', 'korolev']) {
-    const layout = JSON.parse(readFileSync(new URL(`../../content/season0/site-${site}.json`, import.meta.url)));
+    const layout = JSON.parse(await readFile(path.join(seeds, `site-${site}.json`), 'utf8'));
     const machines = async () => {
       const found = [];
       for (let after = '', page; after !== null; after = page.after) {
@@ -121,9 +139,8 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
   assert.equal(before.mode, 'founder');
 
   // Reads, with no account at all.
-  // (Round the first thing the layout places: the base no longer stands on the site's origin.)
-  const [baseX, baseZ] = JSON.parse(readFileSync(new URL('../../content/season0/site-jezero.json', import.meta.url), 'utf8')).placements[0].pos;
-  const snapshot = await server.json(`/api/sites/jezero/snapshot?x=${baseX}&z=${baseZ}&radius_m=128`);
+  // (Round the machine: there is nothing at the site's origin.)
+  const snapshot = await server.json(`/api/sites/jezero/snapshot?x=${start[0]}&z=${start[1]}&radius_m=128`);
   assert.ok(snapshot.epoch && snapshot.terrain.bounds && Array.isArray(snapshot.things) && snapshot.ground);
   assert.ok(snapshot.things.length > 0 && snapshot.things.every((row) => row.owner.name === 'FOUNDER'), 'the base is FOUNDER’s');
   const thing = snapshot.things[0];
@@ -196,9 +213,9 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
 test('founder mode: streams are counted against the read limit and capped per address group with their own codes', { timeout: 60000 }, async (t) => {
   delete process.env.ADF_WORLD;
   const server = await fixture(t, { worldProviders: providers() });
-  // Stay clear of a minute boundary: the read budget is per clock minute.
-  const second = new Date().getSeconds();
-  if (second > 40) await new Promise((resolve) => setTimeout(resolve, (61 - second) * 1000));
+  // Reads are counted by the clock's minute: hold the clock inside one.
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  t.mock.method(Date, 'now', () => minute);
   const open = () => fetch(server.url() + '/api/sites/jezero/events?since=0&x=0&z=0&radius_m=128');
   const held = [];
   t.after(() => Promise.all(held.map((response) => response.body.cancel().catch(() => {}))));
@@ -219,13 +236,13 @@ test('founder mode: streams are counted against the read limit and capped per ad
   assert.ok(limited >= 10, limited + ' connects were refused by the read limit');
 });
 
-test('open mode: the tools that give orders are offered, and the limit on reads holds at any second of the minute', { timeout: 90000 }, async (t) => {
+test('open mode: the tools that give orders are offered, and reads are limited', { timeout: 90000 }, async (t) => {
   process.env.ADF_WORLD = 'open';
   process.env.ADF_DEV_PLACE = '1';
   t.after(() => { delete process.env.ADF_WORLD; delete process.env.ADF_DEV_PLACE; });
   const server = await fixture(t, { worldProviders: providers() });
-  const { token } = await server.signup('OPENMODE');
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } });
+  const { token, player } = await server.signup('OPENMODE');
+  const design = server.putDesign(player.id, sample);
   const placed = await server.json('/api/sites/jezero/test-placement', { method: 'POST', token, body: { design_id: design.id, pos: [3000, 3000], plot: { pos: [3000, 3000] } } }, 201);
   const run = await server.json(`/api/machines/${placed.thing.id}/command`, { method: 'POST', token, body: { kind: 'go_to', pos: [3010, 3000] } });
   assert.equal(run.thing.status, 'waiting');
@@ -242,9 +259,9 @@ test('open mode: the tools that give orders are offered, and the limit on reads 
   const stream = await fetch(server.url() + '/api/sites/jezero/events?since=0&x=0&z=0&radius_m=1024', { signal: AbortSignal.timeout(3000) });
   assert.equal(stream.status, 200);
   await stream.body.cancel().catch(() => {});
-  // 120 reads a minute per address group. If the minute is about to turn, wait for the next one first.
-  const second = new Date().getSeconds();
-  if (second > 45) await new Promise((resolve) => setTimeout(resolve, (61 - second) * 1000));
+  // 120 reads a minute per address group, by the clock: hold it inside one minute.
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  t.mock.method(Date, 'now', () => minute);
   let limited = 0;
   await Promise.all(Array.from({ length: 150 }, () => server.request('/api/sites/jezero/changes?since=0').then((r) => { limited += r.status === 429; })));
   assert.ok(limited >= 20 && limited <= 150, limited + ' of 150 refused');
