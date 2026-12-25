@@ -324,6 +324,22 @@ for (const known of [true, false]) {
   });
 }
 
+test('a machine given work beside one whose worker has just fallen silent does not wait for that worker', async (t) => {
+  // Silent, but not yet noticed: the two are to share a bubble, and the silent worker never answers the request to stop.
+  const s = await started(t, { workers: 2, near: true, heartbeatTimeoutMs: 1500 }), lost = s.workers.find((w) => w.bubbles.size);
+  lost.mute = true;
+  await sleep(50);
+  s.world.program(s.owners[0], 'near', [{ kind: 'go_to', pos: [40, -1988] }]);
+  const works = async (within) => { const from = s.charged('near'), end = Date.now() + within; while (s.charged('near') <= from) { assert.ok(Date.now() < end, 'it stands still'); await sleep(10); } };
+  await works(12_000);
+  assert.deepEqual(s.bridge.getBubbleForMachine('near').machines, ['near']);
+  await works(3000);
+  lost.mute = false;
+  await s.working(12_000); // (the stand-in lost what it was asked while silent, and a request is given 8 s)
+  await works(3000);
+  s.sound();
+});
+
 test('a machine taken away while its bubble opens is not opened elsewhere until that bubble is known to have stopped', async (t) => {
   const s = await site(t, { workers: 2 });
   for (const w of s.workers) { Object.assign(w, { openMs: 200, stops: 'listening' }); await w.listen(); s.bridge.registerWorker({ url: w.url }); }

@@ -1560,6 +1560,9 @@ export function createPhysicsBridge({
         b.resync = true;
         if (b.status === 'active') await hibernateBubble(b.bubble_id);
       }
+      // One of them may be on a worker that has just fallen silent. Its machines have to wait for that worker, so
+      // nothing is moved: the others are down for a moment and start again by themselves.
+      if (all.some((b) => isHeld(b.machines, b.bubble_id))) throw outOfReach();
       if (closed || bubbles.get(target.bubble_id) !== target) throw new Error('merge_target_gone');
       await drainChains(all.map((b) => b.chain_id));
       const ownedBy = new Set(all.map((b) => b.bubble_id));
