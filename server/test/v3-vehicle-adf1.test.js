@@ -279,6 +279,53 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   });
   assert.equal(v1McpSave.isError, undefined, JSON.stringify(v1McpSave));
   assert.equal(data(v1McpSave).stats.ok, true);
+
+  await t.test('the catalog lists the adf/1 suspension, equality, and tire fields', async () => {
+    const catalog = await f.json('/api/catalog');
+    assert.deepEqual(catalog.adf1.equality_types, ['connect', 'joint', 'weld']);
+    assert.deepEqual(catalog.adf1.suspension_joint_fields, ['joint_stiffness', 'springref', 'joint_damping', 'armature']);
+    assert.deepEqual(catalog.adf1.wheel_tire_fields, ['friction', 'tire_stiffness', 'tire_damping']);
+    assert.equal(catalog.adf1.vehicle_format_required, 'adf/1');
+    assert.deepEqual(catalog.adf1.default_wheel_friction, [0.85, 0.02, 0.015]);
+  });
+
+  await t.test('guide({topic:"design"}) documents mandatory adf/1 vehicles, suspension fields, and 4 valid templates', async () => {
+
+    const reply = await client.callTool({ name: 'guide', arguments: { topic: 'design' } });
+    assert.equal(reply.isError, undefined);
+    const text = reply.content[0].text;
+
+    for (const expected of [
+      'adf/1',
+      'joint_stiffness',
+      'springref',
+      'joint_damping',
+      'armature',
+      'equality',
+      'tire_stiffness',
+      'tire_damping',
+      'Rocker-bogie',
+      'Trailing-arm',
+      'Ackermann',
+      'Articulated excavator',
+    ]) {
+      assert.ok(text.includes(expected), `guide({topic:"design"}) missing "${expected}"`);
+    }
+
+    // Extract every fenced JSON block in the guide and validate all adf/1 vehicle templates.
+    const blocks = [...text.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => m[1]);
+    const adf1Templates = [];
+    for (const raw of blocks) {
+      const parsed = JSON.parse(raw);
+      if (parsed.format === 'adf/1') adf1Templates.push(parsed);
+    }
+    assert.equal(adf1Templates.length, 4, `expected 4 adf/1 JSON templates, found ${adf1Templates.length}`);
+    for (const template of adf1Templates) {
+      await buildAdf1(template);
+      const result = await validateIncomingDesignAsync(template);
+      assert.equal(result.stats.ok, true, `template "${template.name}" failed validation: ${result.stats.errors.join('; ')}`);
+    }
+  });
 });
 
 test('pre-existing SQLite adf/0 vehicles remain grandfathered and seeded Season 0 rovers are proved adf/1', async (t) => {
@@ -330,53 +377,3 @@ test('pre-existing SQLite adf/0 vehicles remain grandfathered and seeded Season 
   assert.ok(player);
 });
 
-test('GET /api/catalog exposes Stage 2 adf/1 suspension, equality, and tire metadata', async (t) => {
-  const f = await fixture(t, { env: {} });
-  const catalog = await f.json('/api/catalog');
-  assert.deepEqual(catalog.adf1.equality_types, ['connect', 'joint', 'weld']);
-  assert.deepEqual(catalog.adf1.suspension_joint_fields, ['joint_stiffness', 'springref', 'joint_damping', 'armature']);
-  assert.deepEqual(catalog.adf1.wheel_tire_fields, ['friction', 'tire_stiffness', 'tire_damping']);
-  assert.equal(catalog.adf1.vehicle_format_required, 'adf/1');
-  assert.deepEqual(catalog.adf1.default_wheel_friction, [0.85, 0.02, 0.015]);
-});
-
-test('guide({topic:"design"}) documents mandatory adf/1 vehicles, suspension fields, and 4 valid templates', async (t) => {
-  const f = await fixture(t, { env: {} });
-  const { token } = await f.signup('Guide Reader');
-  const client = await connectMcp(t, f, token);
-
-  const reply = await client.callTool({ name: 'guide', arguments: { topic: 'design' } });
-  assert.equal(reply.isError, undefined);
-  const text = reply.content[0].text;
-
-  for (const expected of [
-    'adf/1',
-    'joint_stiffness',
-    'springref',
-    'joint_damping',
-    'armature',
-    'equality',
-    'tire_stiffness',
-    'tire_damping',
-    'Rocker-bogie',
-    'Trailing-arm',
-    'Ackermann',
-    'Articulated excavator',
-  ]) {
-    assert.ok(text.includes(expected), `guide({topic:"design"}) missing "${expected}"`);
-  }
-
-  // Extract every fenced JSON block in the guide and validate all adf/1 vehicle templates.
-  const blocks = [...text.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => m[1]);
-  const adf1Templates = [];
-  for (const raw of blocks) {
-    const parsed = JSON.parse(raw);
-    if (parsed.format === 'adf/1') adf1Templates.push(parsed);
-  }
-  assert.equal(adf1Templates.length, 4, `expected 4 adf/1 JSON templates, found ${adf1Templates.length}`);
-  for (const template of adf1Templates) {
-    await buildAdf1(template);
-    const result = await validateIncomingDesignAsync(template);
-    assert.equal(result.stats.ok, true, `template "${template.name}" failed validation: ${result.stats.errors.join('; ')}`);
-  }
-});

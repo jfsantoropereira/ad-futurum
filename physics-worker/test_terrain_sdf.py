@@ -676,17 +676,19 @@ class TestSiteTerrainSdf(unittest.TestCase):
             sdf_masked_columns=cfg["sdf_masked_columns"], chunk_world_m=W,
         )
         bundle = build_bubble_model([], t)
-        for x, z in ((7.94, 2.0), (7.98, -3.0), (2.0, 7.94), (-1.0, 7.9), (7.94, 7.94), (-7.94, 1.0)):
-            for r in (0.05, 0.1):
-                with self.subTest(x=x, z=z, r=r):
-                    ball = f'<body name="ball" pos="{x} {-z} {r + 0.3}"><joint type="slide" axis="0 0 1"/><geom type="sphere" size="{r}" mass="1"/></body>'
-                    model = mujoco.MjModel.from_xml_string(bundle.xml.replace("</worldbody>", ball + "\n  </worldbody>"))
-                    model.hfield_data[:] = t.normalized_hfield_data()
-                    data = mujoco.MjData(model)
-                    for _ in range(2000):
-                        mujoco.mj_step(model, data)
-                    bottom = (r + 0.3) + float(data.qpos[0]) - r
-                    self.assertAlmostEqual(bottom, bowl_height(x, z), delta=0.02)
+        places = ((7.94, 2.0), (7.98, -3.0), (2.0, 7.94), (-1.0, 7.9), (7.94, 7.94), (-7.94, 1.0))
+        drops = [(x, z, r) for x, z in places for r in (0.05, 0.1)]
+        # All in one model, each on its own slide. Their contact masks let them meet the ground, not each other.
+        balls = "".join(f'<body pos="{x} {-z} {r + 0.3}"><joint type="slide" axis="0 0 1"/>'
+                        f'<geom type="sphere" size="{r}" mass="1" contype="1" conaffinity="0"/></body>\n' for x, z, r in drops)
+        model = mujoco.MjModel.from_xml_string(bundle.xml.replace("</worldbody>", balls + "  </worldbody>"))
+        model.hfield_data[:] = t.normalized_hfield_data()
+        data = mujoco.MjData(model)
+        while data.time < 2.0:  # a 0.3 m fall takes 0.4 s
+            mujoco.mj_step(model, data)
+        for i, (x, z, r) in enumerate(drops):
+            with self.subTest(x=x, z=z, r=r):
+                self.assertAlmostEqual(0.3 + float(data.qpos[i]), bowl_height(x, z), delta=0.02)
 
     def test_dig_in_owned_column_uses_up_ground_like_heightfield(self) -> None:
         """Bites in SDF-owned columns lower a tracked ground, so repeated bites go deeper or take nothing."""

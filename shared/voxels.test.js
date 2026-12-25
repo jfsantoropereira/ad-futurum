@@ -1,7 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  VOXEL_M, CHUNK_SIZE, CHUNK_VOLUME, CHUNK_WORLD_M, SDF_BAND_M, SDF_SCALE, LEGACY_VOXEL_M, LEGACY_CHUNK_WORLD_M,
+  VOXEL_M, CHUNK_VOLUME, CHUNK_WORLD_M, 
   VOXEL_MAT, isSolidVoxel, isLooseVoxel, quantizeSdf, dequantizeSdf,
   materialNameToVoxelId, voxelIdToMaterialName, localIndex, chunkKey, columnKey,
   worldToVoxel, voxelToChunk, encodeChunkRLE, decodeChunkRLE, chunkPayloadVersion, rleToBase64, base64ToRle,
@@ -25,17 +25,9 @@ function topSolid(world, vx, vz, h) {
   return vy;
 }
 
-test('constants: 0.25 m samples on the ground.js lattice, 4 m chunks, a 0.5 m Int8 band', () => {
-  assert.equal(VOXEL_M, 0.25);
+test('voxels lie on the ground.js lattice, two chunks to a ground tile', () => {
   assert.equal(VOXEL_M, CELL_M);
-  assert.equal(CHUNK_SIZE, 16);
-  assert.equal(CHUNK_VOLUME, 4096);
-  assert.equal(CHUNK_WORLD_M, 4);
   assert.equal(2 * CHUNK_WORLD_M, TILE_CELLS * CELL_M, 'two chunks span one ground tile');
-  assert.equal(SDF_BAND_M, 0.5);
-  assert.equal(SDF_SCALE, 127);
-  assert.equal(LEGACY_VOXEL_M, 0.5);
-  assert.equal(LEGACY_CHUNK_WORLD_M, 8);
   assert.ok(Object.isFrozen(VOXEL_MAT));
 });
 

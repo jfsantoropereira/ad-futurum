@@ -198,8 +198,9 @@ test('sessions slide, expire, are listed and revoked, and a password change ends
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 0);
 
   // At most 20 sessions per account: the least recently used go first.
-  const tokens = [];
-  for (let i = 0; i < 21; i++) tokens.push((await f.json('/api/auth/signin', post({ name: 'Session Pilot', password: PASSWORD }))).token);
+  const store = openStore(path.join(f.dir, 'data'), 7), tokens = [];
+  try { for (let i = 0; i < 20; i++) tokens.push(store.createSession(first.player.id, '', Date.now() - 60000 + i).token); } finally { store.close(); }
+  tokens.push((await f.json('/api/auth/signin', post({ name: 'Session Pilot', password: PASSWORD }))).token);
   await f.json('/api/me', { token: tokens[0] }, 401);
   await f.json('/api/me', { token: tokens[20] });
 
@@ -328,6 +329,8 @@ test('a legacy callsign key keeps working and claims its account once', async (t
 
 test('the event stream takes a one-use ticket and never a long-lived token in the URL', async (t) => {
   const f = await fixture(t);
+  // (No admin key is set here: the admin counters are not there at all.)
+  await f.json('/api/admin/stats', { headers: { Authorization: 'Bearer anything' } }, 404);
   const { token } = await f.signup('Streamer');
   await f.json('/api/events/ticket', { method: 'POST' }, 401);
   const { ticket, expires_at } = await f.json('/api/events/ticket', post(undefined, token));
@@ -661,11 +664,6 @@ test('every account has three ships from the start, and linking a provider adds 
   assert.deepEqual(stats.totals.ships, { 'password:1': 2, 'password:2': 2, 'password:3': 2, 'fake:1': 2, 'fake:2': 2, 'fake:3': 2 });
   assert.equal(stats.hours.length >= 1, true);
   assert.equal(stats.hours.reduce((n, h) => n + (h.accounts.password ?? 0), 0), 2);
-});
-
-test('admin counters are off without a key', async (t) => {
-  const f = await fixture(t);
-  await f.json('/api/admin/stats', { headers: { Authorization: 'Bearer anything' } }, 404);
 });
 
 test('each ship has its own destination, manifest, version and events', async (t) => {

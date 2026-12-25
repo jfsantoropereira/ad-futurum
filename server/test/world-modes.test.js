@@ -78,7 +78,8 @@ test('ADF_WORLD=off: no engine, no terrain grids read, and everything else works
   const { token } = await server.signup('OFFMODE');
   assert.equal((await server.json('/api/world')).season, 1);
   assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: crate } })).id, 'string');
-  for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/scan?x=0&z=0', '/api/machines', '/api/land',
+  for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/changes', '/api/sites/jezero/scan?x=0&z=0',
+    '/api/sites/jezero/tiles?x=0&z=0', '/api/sites/jezero/things?x=0&z=0', '/api/sites/jezero/land', '/api/sites/jezero/landed', '/api/machines', '/api/machines/abc', '/api/land',
     '/api/admin/world/machines', '/api/admin/world/status']) {
     assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
   }
@@ -206,9 +207,9 @@ test('founder mode: everyone may watch, nobody but FOUNDER gives an order, and n
 test('founder mode: streams are counted against the read limit and capped per address group with their own codes', { timeout: 60000 }, async (t) => {
   delete process.env.ADF_WORLD;
   const server = await fixture(t, { worldProviders: providers() });
-  // Stay clear of a minute boundary: the read budget is per clock minute.
-  const second = new Date().getSeconds();
-  if (second > 40) await new Promise((resolve) => setTimeout(resolve, (61 - second) * 1000));
+  // Reads are counted by the clock's minute: hold the clock inside one.
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  t.mock.method(Date, 'now', () => minute);
   const open = () => fetch(server.url() + '/api/sites/jezero/events?since=0&x=0&z=0&radius_m=128');
   const held = [];
   t.after(() => Promise.all(held.map((response) => response.body.cancel().catch(() => {}))));
@@ -229,7 +230,7 @@ test('founder mode: streams are counted against the read limit and capped per ad
   assert.ok(limited >= 10, limited + ' connects were refused by the read limit');
 });
 
-test('open mode: the tools that give orders are offered, and the limit on reads holds at any second of the minute', { timeout: 90000 }, async (t) => {
+test('open mode: the tools that give orders are offered, and reads are limited', { timeout: 90000 }, async (t) => {
   process.env.ADF_WORLD = 'open';
   process.env.ADF_DEV_PLACE = '1';
   t.after(() => { delete process.env.ADF_WORLD; delete process.env.ADF_DEV_PLACE; });
@@ -252,9 +253,9 @@ test('open mode: the tools that give orders are offered, and the limit on reads 
   const stream = await fetch(server.url() + '/api/sites/jezero/events?since=0&x=0&z=0&radius_m=1024', { signal: AbortSignal.timeout(3000) });
   assert.equal(stream.status, 200);
   await stream.body.cancel().catch(() => {});
-  // 120 reads a minute per address group. If the minute is about to turn, wait for the next one first.
-  const second = new Date().getSeconds();
-  if (second > 45) await new Promise((resolve) => setTimeout(resolve, (61 - second) * 1000));
+  // 120 reads a minute per address group, by the clock: hold it inside one minute.
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  t.mock.method(Date, 'now', () => minute);
   let limited = 0;
   await Promise.all(Array.from({ length: 150 }, () => server.request('/api/sites/jezero/changes?since=0').then((r) => { limited += r.status === 429; })));
   assert.ok(limited >= 20 && limited <= 150, limited + ' of 150 refused');

@@ -86,7 +86,16 @@ test('one step, small steps, random steps, restarts and reads give the same even
   const rnd = random(12345);
   const variants = {
     '1 s steps': async (h) => { for (let at = EPOCH; at < END; at += 1000) await h.at(at); await h.at(END); },
-    'random steps': async (h) => { let at = EPOCH; while (at < END) await h.at(at = Math.min(END, at + 1 + Math.floor(rnd() * 9000))); },
+    'random steps, with reads after each': async (h, { ids }) => {
+      let at = EPOCH;
+      while (at < END) {
+        await h.at(at = Math.min(END, at + 1 + Math.floor(rnd() * 9000)));
+        for (const id of ids) h.world.get(id);
+        h.world.snapshot('jezero', true);
+        h.world.scan('jezero', [6, 0], 9, 1);
+        h.world.tiles('jezero', [6, 0], 3);
+      }
+    },
     'random steps with restarts': async (h) => {
       let at = EPOCH;
       while (at < END) {
@@ -94,16 +103,6 @@ test('one step, small steps, random steps, restarts and reads give the same even
         h.close();
         await h.open();
       }
-    },
-    'reads after every step': async (h, { ids }) => {
-      for (let at = EPOCH; at < END; at += 2000) {
-        await h.at(at);
-        for (const id of ids) h.world.get(id);
-        h.world.snapshot('jezero', true);
-        h.world.scan('jezero', [6, 0], 9, 1);
-        h.world.tiles('jezero', [6, 0], 3);
-      }
-      await h.at(END);
     },
     'a 59 s outage': async (h) => { await h.at(EPOCH + 400000); h.close(); await h.open(EPOCH + 459000); await h.at(END); },
   };

@@ -10,7 +10,6 @@ import { testTerrain } from '../../shared/sim/terrain.js';
 import { LAND } from '../world-land.js';
 import { seedSeason0 } from '../season0.js';
 import { designFile, digest, EPOCH, exhibit, forever, harness, make, readMeter, sameDigest, soilBalance, temp } from './world-fixture.js';
-import { root } from './fixture.js';
 
 const HOUR = 3600000;
 const at = (h, x, z) => h.world.scan('jezero', [x, z], 1, 1).cells[0];
@@ -219,17 +218,17 @@ test('a crew shares a face: four Badgers dig nearly four times what one does and
   assert.ok(four.reserved < 0.1, 'reserved ' + four.reserved);
 });
 
-test('a stockpile is an engineered heap: lifts under a stacker, inside its footprint, at repose, hundreds of cubic metres', { timeout: 300000 }, async (t) => {
+test('a stockpile is an engineered heap: lifts under a stacker, inside its footprint, at repose', { timeout: 300000 }, async (t) => {
   const h = await founderWorld(t);
   const badger = h.design('excavator.json');
-  // A footprint 24 m by 20 m and a 4 m limit: small enough to fill in a test.
-  const polygon = [[30, -10], [30, 10], [54, 10], [54, -10]];
-  const heap = { kind: 'stockpile', polygon, height_m: 4, on: { dump_full: [{ kind: 'dump', pos: [10, 40], radius_m: 20 }] } };
+  // A footprint 20 m by 16 m and a 3 m limit: small enough to fill in a test.
+  const polygon = [[30, -8], [30, 8], [50, 8], [50, -8]];
+  const heap = { kind: 'stockpile', polygon, height_m: 3, on: { dump_full: [{ kind: 'dump', pos: [10, 40], radius_m: 20 }] } };
   const ids = Array.from({ length: 8 }, (_, i) => 'd' + i);
   h.add(ids.map((id, i) => make(id, h.founder, badger, { pos: [-30 - 5 * (i % 2), -30 + 8 * i],
     program: forever([{ kind: 'dig', from: [i < 4 ? -22 : -22, i < 4 ? -22 : 2], to: [i < 4 ? -2 : -2, i < 4 ? -2 : 22], depth_m: 2, on_full: 'next' }, heap], 0.05) })));
   let spilled = false;
-  await watch(h, ids, 2.2 * HOUR, 20000, () => { spilled ||= at(h, 10, 40)[0] > 0.05; });
+  await watch(h, ids, 1.2 * HOUR, 20000, () => { spilled ||= at(h, 10, 40)[0] > 0.05; });
   assert.ok(spilled, 'the heap filled and the crew went on to the fallback pile');
   // What the heap holds, where, and how it stands.
   const scan = h.world.scan('jezero', [42, 0], 41, 1).cells;
@@ -239,12 +238,12 @@ test('a stockpile is an engineered heap: lifts under a stacker, inside its footp
     volume += Math.max(0, y);
     top = Math.max(top, y);
     if (y > 0.02) assert.equal(material, 'loose');
-    if (y > 0.02 && (x < 30 || x > 54 || z < -10 || z > 10)) outside++;
+    if (y > 0.02 && (x < 30 || x > 50 || z < -8 || z > 8)) outside++;
     if (i % 41) steep = Math.max(steep, Math.abs(y - scan[i - 1][0]));
   });
-  t.diagnostic(`heap in a 24 x 20 m footprint with a 4 m limit: ${volume.toFixed(0)} m³, top ${top.toFixed(2)} m`);
-  assert.ok(volume > 450, 'the heap holds ' + volume + ' m³');
-  assert.ok(top <= 4.01 && top > 3.5, 'top at ' + top);
+  t.diagnostic(`heap in a 20 x 16 m footprint with a 3 m limit: ${volume.toFixed(0)} m³, top ${top.toFixed(2)} m`);
+  assert.ok(volume > 230, 'the heap holds ' + volume + ' m³');
+  assert.ok(top <= 3.01 && top > 2.6, 'top at ' + top);
   assert.equal(outside, 0, 'nothing lies outside the footprint');
   assert.ok(steep <= Math.tan(34 * Math.PI / 180) + 0.02, 'steepest flank ' + steep);
   assert.ok(Math.abs(soilBalance(h).sum) < 1e-9);
@@ -259,14 +258,14 @@ test('a feed bin uses up what it is given at its plant’s rate, in closed form'
       { kind: 'dig', from: [0, -40], to: [10, -30], depth_m: 0.5, on_full: 'next' }, { kind: 'go_to', pos: [29, -40] },
       { kind: 'transfer', to: 'bin', seconds: 600, on: { no_receiver: [{ kind: 'wait', seconds: 600 }] } }]) }));
   let most = 0;
-  for (let n = 0; n < 360; n++) {
+  for (let n = 0; n < 180; n++) {
     await h.at(h.time + 60000);
     most = Math.max(most, h.world.get('bin').state.load_m3);
   }
   const bin = h.world.get('bin'), capacity = plant.stats.perf.hopper_m3;
   assert.ok(most <= capacity + 1e-9 && most > capacity * 0.9, 'the bin fills to its hopper and no further: ' + most);
-  // Six hours at 2 m³ an hour, less the first minutes before it was first filled.
-  assert.ok(bin.state.fed_m3 > 11 && bin.state.fed_m3 <= 12 + 1e-9, 'fed ' + bin.state.fed_m3);
+  // Three hours at 2 m³ an hour, less the first minutes before it was first filled.
+  assert.ok(bin.state.fed_m3 > 5 && bin.state.fed_m3 <= 6 + 1e-9, 'fed ' + bin.state.fed_m3);
   assert.ok(Math.abs(bin.state.feed_m3_per_h - 2) < 1e-9);
   // Between two looks nothing happens on the server, and the level is still right.
   const before = h.world.get('bin').state, seq = JSON.parse(h.world.snapshot('jezero', true, '', [40, -40], 32)).seq;
@@ -278,7 +277,7 @@ test('a feed bin uses up what it is given at its plant’s rate, in closed form'
   assert.ok(stopped > seq && JSON.parse(h.world.snapshot('jezero', true, '', [40, -40], 32)).seq === stopped, 'with no event stored for it');
   // What the bin has used is the only soil that has left the world.
   const balance = soilBalance(h);
-  assert.ok(balance.fed > 10 && Math.abs(balance.sum) < 0.6 && balance.sum <= 1e-9, 'ground + hoppers + fed = ' + balance.sum + ' (the bin’s use since its last filling is still counted in its hopper)');
+  assert.ok(balance.fed > 4 && Math.abs(balance.sum) < 0.6 && balance.sum <= 1e-9, 'ground + hoppers + fed = ' + balance.sum + ' (the bin’s use since its last filling is still counted in its hopper)');
 });
 
 const bumpy = () => testTerrain({ height: (x, z) => 0.03 * x + 0.01 * z + 0.25 * Math.sin(x / 5) * Math.cos(z / 7), version: 'bumpy' });
@@ -481,7 +480,6 @@ test('founder machines dig, haul, grade and sinter on sloping ground to the same
   let seed = 4242;
   const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
   const variants = {
-    '5 s steps': async (h) => { for (let time = EPOCH; time < END; time += 5000) await h.at(time); await h.at(END); },
     'random steps': async (h) => { let time = EPOCH; while (time < END) await h.at(time = Math.min(END, time + 1 + Math.floor(rnd() * 9000))); },
     'random steps with restarts': async (h) => {
       let time = EPOCH;

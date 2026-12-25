@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { meshSdfChunk, VOXEL_COLORS, AO_CURVE } from './terrain/sdf-mesher.js';
+import { meshSdfChunk, VOXEL_COLORS } from './terrain/sdf-mesher.js';
 import { createVoxelWorld, CHUNK_WORLD_M, VOXEL_M, VOXEL_MAT } from './voxels.js';
 
 const flatAt = (h, material = 'regolith') => createVoxelWorld(() => h, { materialAt: () => material });
@@ -82,8 +82,7 @@ function complexWorld() {
   return world;
 }
 
-test('compatibility exports: AO curve and palettes', () => {
-  assert.deepEqual([...AO_CURVE], [0.5, 0.68, 0.84, 1]);
+test('the palettes give every material a colour in range', () => {
   for (const palette of [VOXEL_COLORS.equatorial, VOXEL_COLORS.polar]) {
     assert.equal(palette.length, 16);
     for (const rgb of palette) for (const c of rgb) assert.ok(c >= 0 && c <= 1);

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import { makeGame } from '../game.js';
 import { designContent, makeDesign } from '../input.js';
 import { computeDesign } from '../../shared/design.js';
@@ -15,7 +15,14 @@ import { openStore } from '../storage.js';
 import { PALLET, STARSHIP } from '../../shared/constants.js';
 import { root } from './fixture.js';
 
-async function fixture(t) {
+// One store with the stock designs for the whole file: each test makes its own player.
+let shared;
+const leave = [];
+before(async () => { shared = await seeded({ after: (hook) => leave.push(hook) }); });
+after(async () => { for (const hook of leave) await hook(); });
+const fixture = () => shared;
+
+async function seeded(t) {
   const parent = process.env.DATA_DIR ?? tmpdir();
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const dir = await mkdtemp(path.join(parent, 'adf-play-cargo-'));

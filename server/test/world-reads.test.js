@@ -316,12 +316,12 @@ test('a regional reader of a long change log is found its events from memory, an
 });
 
 test('a founder fleet with works on the ground: every public read is bounded in bytes and in cost', { timeout: 300000 }, async (t) => {
-  // Thirty work cells of ten machines on one site: quarry crews tipping at heaps, a grader, haulers.
+  // Twelve work cells of ten machines on one site: quarry crews tipping at heaps, a grader, haulers.
   const h = await harness(t, { mode: 'founder', feeds: new Map(), areas: exhibit() });
   const badger = h.design('excavator.json'), mule = h.design('hauler.json'), sprout = h.design('starter-digger.json');
   const things = [];
-  for (let cell = 0; cell < 30; cell++) {
-    const cx = 150 * (cell % 6), cz = 150 * Math.floor(cell / 6), at = (x, z) => [cx + x, cz + z];
+  for (let cell = 0; cell < 12; cell++) {
+    const cx = 150 * (cell % 4), cz = 150 * Math.floor(cell / 4), at = (x, z) => [cx + x, cz + z];
     const heap = { kind: 'stockpile', polygon: [at(40, -20), at(40, 20), at(80, 20), at(80, -20)], height_m: 6 };
     const quarry = forever([{ kind: 'dig', from: at(-10, -10), to: at(10, 10), depth_m: 2, on_full: 'next' }, heap], 0.05);
     for (let k = 0; k < 6; k++) things.push(make(`c${cell}-q${k}`, h.founder, k < 4 ? badger : sprout, { pos: at(-22 - 6 * (k % 2), -18 + 7 * k), program: quarry }));
@@ -329,20 +329,14 @@ test('a founder fleet with works on the ground: every public read is bounded in 
       on: { full: [heap], no_soil: [{ kind: 'dig', from: at(-30, -60), to: at(-14, -44), depth_m: 1, on_full: 'next' }] } }]) }));
     for (let k = 0; k < 3; k++) things.push(make(`c${cell}-m${k}`, h.founder, mule, { pos: at(10 * k, 40), program: forever([{ kind: 'go_to', pos: at(60, 40 + 4 * k) }, { kind: 'go_to', pos: at(10 * k, 40) }]) }));
   }
-  assert.equal(things.length, 300);
+  assert.equal(things.length, 120);
   for (let i = 0; i < things.length; i += 100) h.add(things.slice(i, i + 100));
   // Half an hour of work puts cuts, heaps and graded strips on the ground of every cell.
-  const turns = [];
   h.close();
   await h.open();
-  for (let at = 1; at <= 60; at++) {
-    const before = process.threadCpuUsage();
-    await h.at(EPOCH + at * 30000);
-    void before;
-  }
-  void turns;
+  for (let at = 1; at <= 60; at++) await h.at(EPOCH + at * 30000);
   const status = h.world.admin.status().sites.jezero;
-  assert.ok(status.tiles > 400, 'tiles on the ground: ' + status.tiles);
+  assert.ok(status.tiles > 160, 'tiles on the ground: ' + status.tiles);
   const worst = {};
   const cost = (kind, fn) => {
     const [ms, value] = thread(fn);
@@ -350,8 +344,8 @@ test('a founder fleet with works on the ground: every public read is bounded in 
     return value;
   };
   let biggestPage = 0, biggestTiles = 0, pages = 0;
-  for (let cell = 0; cell < 30; cell += 3) for (const [dx, dz] of [[0, 0], [60, 0], [0, -40]]) {
-    const pos = [150 * (cell % 6) + dx, 150 * Math.floor(cell / 6) + dz];
+  for (let cell = 0; cell < 12; cell++) for (const [dx, dz] of [[0, 0], [60, 0], [0, -40]]) {
+    const pos = [150 * (cell % 4) + dx, 150 * Math.floor(cell / 4) + dz];
     // A snapshot page that has to be built (each centre is asked once), and the rest of its things.
     const text = cost('snapshot', () => h.world.snapshot('jezero', false, '', pos, 128));
     biggestPage = Math.max(biggestPage, text.length);

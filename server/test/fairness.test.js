@@ -255,7 +255,7 @@ test('an agent saving back to back keeps every save and every picture; a slow pi
   let finish;
   hold = new Promise((resolve) => { finish = resolve; });
   const waits = { ...PICTURE_WAIT_MS };
-  Object.assign(PICTURE_WAIT_MS, { http: 200, save: 200, tool: 200 });
+  Object.assign(PICTURE_WAIT_MS, { http: 40, save: 40, tool: 40 });
   t.after(() => { Object.assign(PICTURE_WAIT_MS, waits); finish(); });
   const { id } = await f.json('/api/designs', post({ design: box('Slow One', 9) }, token));
   const route = `/api/designs/${id}/preview.png?view=top`;
@@ -285,7 +285,7 @@ test('over HTTP and MCP a picture that left the queue is called not queued, neve
   const hold = new Promise((resolve) => { finish = resolve; });
   const f = await fixture(t, { ...proxied, preview: { draw: async () => { await hold; return png; } } });
   const waits = { ...PICTURE_WAIT_MS };
-  Object.assign(PICTURE_WAIT_MS, { http: 1500, save: 200, tool: 1500 });
+  Object.assign(PICTURE_WAIT_MS, { http: 1500, save: 200, tool: 50 });
   // (Released whatever happens: the server cannot close while a picture is held.)
   try {
   const { token } = await f.signup('Keen Agent');
@@ -305,6 +305,7 @@ test('over HTTP and MCP a picture that left the queue is called not queued, neve
   // The agent is told the same, with its own code; and asking again queues the picture, which is then drawn.
   const tool = await (await mcpPost(f, toolCall(1, 'design_preview', { id, view: 'back', w: 320 }), secret, ip)).json();
   assert.deepEqual(data(tool.result), { error: 'preview_rendering', retry_after_s: 2 });
+  PICTURE_WAIT_MS.tool = 1500;   // long enough to be pushed out while it waits
   const pushedOut = mcpPost(f, toolCall(2, 'design_preview', { id, view: 'iso', w: 960 }), secret, ip).then((res) => res.json());
   await pause(100);
   const other = await f.json('/api/designs', post({ design: box('More Views', 4) }, token));

@@ -64,7 +64,7 @@ for (const site of ['jezero', 'korolev']) {
     const b = await fresh(site, { layout: false });
     for (let i = 0; i < 3000; i++) b.heightAt(((i * 7919) % 30000) - 15000 + 0.25 * (i % 4), ((i * 104729) % 30000) - 15000);
     for (let i = 0; i < 300; i++) b.materialAt(((i * 4099) % 9000) - 4500, ((i * 8191) % 9000) - 4500);
-    b.obstacles(-3000, -3000, 3000, 3000);
+    b.obstacles(-2200, -2200, 2200, 2200);   // more tiles than the model remembers (4,096)
     assert.equal(probe(b).digest, first.digest);
     assert.equal(b.version, a.version);
     assert.match(a.version, /^tm\d+-[0-9a-f]{32}$/);
@@ -260,17 +260,21 @@ for (const site of ['jezero', 'korolev']) {
       }
     }
     assert.ok(n > 5000);
-    // Across every work, two centimetres at a time: no step. (A wall is at most the quarry's face, two in one; a step would be its whole height at once.)
+    // Across every work, a quarter metre at a time and two centimetres where the ground is not nearly level: no step. (A wall is at most the quarry's face, two in one; a step would be its whole height at once.)
     let worst = 0;
     for (const w of layout.works) {
       const pts = w.poly || w.pts || (w.c ? [w.c] : w.cones);
       for (const p of [pts[0], pts[pts.length - 1]]) for (let k = 0; k < 3; k++) {
         const an = k * 1.0472 + 0.2, dx = Math.cos(an), dz = Math.sin(an);
-        let prev = H(p[0] - dx * 24 + 0.13, p[1] - dz * 24 + 0.07, 0.25);
-        for (let s = -24 + 0.02; s <= 24; s += 0.02) { const h = H(p[0] + dx * s + 0.13, p[1] + dz * s + 0.07, 0.25), d = Math.abs(h - prev); if (d > worst) worst = d; prev = h; }
+        const height = (s) => H(p[0] + dx * s + 0.13, p[1] + dz * s + 0.07, 0.25);
+        for (let s = -24, from = height(s); s < 24; s += 0.25) {
+          const to = height(s + 0.25);
+          if (Math.abs(to - from) > 0.02) for (let i = 1, prev = from; i <= 13; i++) { const h = height(s + 0.25 * i / 13); worst = Math.max(worst, Math.abs(h - prev)); prev = h; }
+          from = to;
+        }
       }
     }
-    assert.ok(worst < 0.12, `a step of ${worst} m in 2 cm`);
+    assert.ok(worst > 0 && worst < 0.12, `a step of ${worst} m in 2 cm`);
     // A fill bank against open ground is no steeper than loose soil lies (looked for beside the first floor).
     assert.ok(FILL_SLOPE > 0.6 && FILL_SLOPE < 0.7);
   });

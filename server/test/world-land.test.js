@@ -144,6 +144,14 @@ test('legacy work claims: two a ship, a hectare each, first come first served, c
   h.world.program(ann, 'a-dig', [dig([10, 100], [14, 104])]);
   await h.at(h.time + 60000);
   assert.equal(h.status('a-dig'), 'stopped/no_rights', 'rights end with the claim');
+
+  // Every row says which site it is on, in one's own list and in the land round a point.
+  const dan = h.player('dan'), here = h.plot(dan, [600, 600]), there = h.world.land.grant(dan, 'korolev', { pos: [0, 0], side_m: 120 }).parcel;
+  assert.deepEqual(new Map(h.world.land.mine(dan).parcels.map((p) => [p.id, p.site])), new Map([[here.id, 'jezero'], [there.id, 'korolev']]));
+  for (const [site, pos] of [['jezero', [600, 600]], ['korolev', [0, 0]]]) {
+    const { parcels } = h.world.land.near(site, pos, 500);
+    assert.ok(parcels.length >= 1 && parcels.every((p) => p.site === site), site);
+  }
 });
 
 test('a legacy claim cannot close a passage or wall anyone in', async (t) => {

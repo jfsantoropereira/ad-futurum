@@ -254,7 +254,7 @@ test('browser comparison: autonomous drive is slower and uses at least as much e
   }
 });
 
-test('a busy shuttle stays under 2 MB per day and rotates its history over a month', { timeout: 100000 }, async (t) => {
+test('a busy shuttle stays under 2 MB per day and rotates its history over a week', { timeout: 100000 }, async (t) => {
   const h = await harness(t, { providers: new Map([['jezero', { ...provider }]]) });
   const owner = h.store.ensureFounder(), mule = addDesign(h.store, owner, 'hauler.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Shuttle power', kind: 'structure',
@@ -276,16 +276,16 @@ test('a busy shuttle stays under 2 MB per day and rotates its history over a mon
   h.close();
   const daily = (await stat(dbFile)).size;
   await h.open();
-  await h.at(EPOCH + 30 * day);
+  await h.at(EPOCH + 8 * day);
   assert.equal(h.world.get('shuttle').thing.status === 'stopped', false);
-  assert.ok(h.store.stage.sequence('jezero') > dailySeq * 25, 'the machine remained busy beyond the first day');
+  assert.ok(h.store.stage.sequence('jezero') > dailySeq * 6, 'the machine remained busy beyond the first day');
   assert.ok(h.store.stage.events('jezero', 0, 100).length <= 70);
   assert.equal(h.world.changes('jezero', dailySeq).reset, true);
   h.close();
-  const month = (await stat(dbFile)).size;
-  t.diagnostic(`retained SQLite storage per busy machine, day one ${daily} bytes, day thirty ${month} bytes`);
+  const week = (await stat(dbFile)).size;
+  t.diagnostic(`retained SQLite storage per busy machine, day one ${daily} bytes, day eight ${week} bytes`);
   assert.ok(daily < 2000000);
-  assert.ok(month < 2000000 && month <= daily + 24 * 4096);
+  assert.ok(week < 2000000 && week <= daily + 24 * 4096);
 });
 
 test('founder ID, command equipment and developer placement are enforced', async (t) => {

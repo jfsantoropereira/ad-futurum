@@ -159,29 +159,20 @@ test('D1: power market_take and redeem links state sent/received sides and trans
   for (const r of fabReceipts) assert.equal(r.transfer_efficiency, 1);
 
   check();
-});
 
-test('D1: energyTerms and settleEnergy include transfer_efficiency beside credit_mJ_per_J', async (t) => {
+  // The terms themselves, as an order stores them, and the receipt of a machine's sale.
   const terms = energyTerms({ bank: 'buyer-bank', J: 10 * MJ, price_mJ_per_J: 900, expires: 10_000 }, 0, true);
-  assert.equal(terms.credit_mJ_per_J, 900);
-  assert.equal(terms.transfer_efficiency, 0.9);
-
-  const fabTerms = energyTerms({ bank: 'buyer-fab', J: 10 * MJ, price_mJ_per_J: 900, expires: 10_000 }, 0, false);
-  assert.equal(fabTerms.credit_mJ_per_J, undefined);
-
-  const { h, seller, buyer, addBank, post, tape } = await setupColony(t);
-  addBank('buyer-bank', buyer, 50 * MJ, [200, 0]);
+  assert.deepEqual([terms.credit_mJ_per_J, terms.transfer_efficiency], [900, 0.9]);
+  assert.equal(energyTerms({ bank: 'buyer-fab', J: 10 * MJ, price_mJ_per_J: 900, expires: 10_000 }, 0, false).credit_mJ_per_J, undefined);
   const order = post(buyer, { kind: 'energy', into: 'buyer-bank', J: 10 * MJ, price_mJ_per_J: 900 });
-  const stored = h.store.econ.market.get(order.id);
-  assert.equal(stored.terms.credit_mJ_per_J, 900);
-  assert.equal(stored.terms.transfer_efficiency, 0.9);
-
+  const stored = h.store.econ.market.get(order.id).terms;
+  assert.deepEqual([stored.credit_mJ_per_J, stored.transfer_efficiency], [900, 0.9]);
   settleEnergy(h.store.econ, {
     tag: { kind: 'energy', id: order.id, seller: seller.id, buyer: buyer.id, price: 900 },
     site, time: h.time + 1000, giver_id: 'rover-1', giver_owner: seller.id,
     bank: 'buyer-bank', bank_owner: buyer.id, given_mJ: 1_000_000, delivered_mJ: 900_000,
   });
   const receipt = tape().find((r) => r.kind === 'energy' && r.order_id === order.id);
-  assert.equal(receipt.credit_mJ_per_J, 900);
-  assert.equal(receipt.transfer_efficiency, 0.9);
+  assert.deepEqual([receipt.credit_mJ_per_J, receipt.transfer_efficiency], [900, 0.9]);
 });
+

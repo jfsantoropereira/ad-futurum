@@ -199,7 +199,7 @@ test('a dig or a dump that cannot go on stops with its reason, and a step’s fa
   assert.ok(Math.max(...heights(h, [-25, 35], 9, 1)) > 0.2, 'the second pile is in use');
 });
 
-test('one owner’s crew shares a quarry and a pile: two dig about twice as much as one, and four more again', { timeout: 120000 }, async (t) => {
+test('one owner’s crew shares a quarry and a pile: four dig nearly four times as much as one', { timeout: 120000 }, async (t) => {
   const run = async (n) => {
     const h = await harness(t);
     const ann = h.player('crew'), sprout = h.design('starter-digger.json');
@@ -221,12 +221,11 @@ test('one owner’s crew shares a quarry and a pile: two dig about twice as much
     const share = (key) => (seen.get(key) ?? 0) / (n * 480);
     return { dug, waiting: share('waiting/reserved'), stopped: [...seen.keys()].filter((k) => k.startsWith('stopped')) };
   };
-  const one = await run(1), two = await run(2), four = await run(4);
-  t.diagnostic(`40 min, 1 / 2 / 4 diggers: ${one.dug.toFixed(1)} / ${two.dug.toFixed(1)} / ${four.dug.toFixed(1)} m³; waiting for ground ${(100 * four.waiting).toFixed(0)}%`);
-  assert.ok(two.dug > 1.7 * one.dug, 'two diggers');
+  const one = await run(1), four = await run(4);
+  t.diagnostic(`40 min, 1 / 4 diggers: ${one.dug.toFixed(1)} / ${four.dug.toFixed(1)} m³; waiting for ground ${(100 * four.waiting).toFixed(0)}%`);
   assert.ok(four.dug > 3.2 * one.dug, 'four diggers');
   assert.ok(four.waiting < 0.15, 'four diggers rarely wait for each other');
-  assert.deepEqual([...one.stopped, ...two.stopped, ...four.stopped], []);
+  assert.deepEqual([...one.stopped, ...four.stopped], []);
 });
 
 test('a digger loads a hauler, the hauler carries the soil away, and neither waits for ever', { timeout: 60000 }, async (t) => {

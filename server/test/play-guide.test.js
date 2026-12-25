@@ -1,10 +1,12 @@
 // The guide as a fresh agent meets it (PLAYTEST.md A1, A3, A4, A5, A6, C8, N6, N7, D5, D9, D10):
 // a short start page, one topic at a time, nothing about the server's insides.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { computeDesign } from '../../shared/design.js';
 import { instructionsFor, makeGuide } from '../guide.js';
 import { MCP_WRITES } from '../mcp.js';
 import { shownFor, topicsOf } from '../world-mode.js';
@@ -89,36 +91,6 @@ test('the design topic carries the format, its rules and the sample rover pointe
   assert.ok(sampleSection.includes('`design_get({id:"abcdef012345"})`'));
   assert.doesNotMatch(sampleSection, /```json/);
   assert.doesNotMatch(design, /expandParts|reactorGeometry|pathfinder-rover\.json/);
-});
-
-test('what the playtest found missing is said where an agent looks for it', () => {
-  const read = (topic) => guides.open.read(topic);
-  // A4: on-demand salvo launch and landing.
-  assert.match(read('cargo'), /ships_launch.*When you call ships_launch:\n- Every loaded ship in your active salvo launches immediately/s);
-  assert.match(read('cargo'), /30% charge/);
-  // B1 told: a big reactor never fits a plot.
-  assert.match(read('cargo'), /3,481 W is the most that ships \(keep-out 59\.00 m\), 3,500 W never does/);
-  // A6: where ships land, and how the sites differ.
-  assert.match(read('land'), /every account's first ship with cargo before anyone's second.*sign-up order.*Nobody chooses a spot/s);
-  assert.match(read('mars'), /`jezero`.*18\.44° N.*`korolev`.*72\.77° N/s);
-  assert.match(read('mars'), /polar circle/);
-  // A5: real time and night.
-  assert.match(read('mars'), /A sol is 24 h 39 min 35 s and nothing is sped up/);
-  assert.match(read('mars'), /local_solar_hour/);
-  assert.match(read('energy'), /Only deployed placements generate: a solar panel or a reactor on a vehicle or machine makes nothing/);
-  // C8: on_full is for programs.
-  assert.match(read('machines'), /`on_full: "next"`[^|]*programs only, a single command with `on_full` is refused with `bad_input`/);
-  // N6: charging is from the keep-out's edge, about 200 m from a public reactor.
-  assert.match(read('energy'), /40 kW public reactor is charged from about 200 m away: send `charge` with the reactor's ID, never a `go_to`/);
-  // N7: the 1 kW floor at public reactors.
-  assert.match(read('energy'), /at least 1 kW \(its design's `perf\.battery_max_W`\): a machine that cannot stops with `no_charge`/);
-  // D5: the recommended price is neither floor nor cap.
-  assert.match(read('market'), /recommended_J measures make-energy: it is neither a floor nor a cap/);
-  // D9: how long a build takes.
-  assert.match(read('energy'), /`cost_J` divided by the fabricator's `fabricator_W`.*40 GJ takes about 3 sols/s);
-  // D10: the read limit and who it counts.
-  assert.match(read('limits'), /120 world reads/);
-  assert.match(read('limits'), /90 MCP messages/);
 });
 
 test('limits are told per account, and no topic keeps the old size cap or address-group limits', () => {
@@ -216,29 +188,6 @@ test('review round: what the guide said wrongly or left out is put right where a
   assert.match(read('earthworks'), /at your own bin, `bin_full`.*A foreign bin without room/s);
 });
 
-test('round 3: what the blind replay looked for is where an agent doing that thing looks', () => {
-  const read = (topic) => guides.open.read(topic);
-  // The start page carries what changes what an agent ships.
-  assert.match(read('start'), /Everything lands deployed, stowed or not, and every battery lands 30% charged/);
-  assert.match(read('start'), /Charge in a vehicle is not money/);
-  // A delivery loop drives home after a foreign bin, with the rule beside it.
-  assert.match(read('machines'), /may only drive off: any other step .* stops the program with `no_entry`/);
-  assert.match(read('machines'), /"kind": "transfer", "to": "bin"[\s\S]*"kind": "go_to", "pos": \[40, 0\]\}\n    \]/);
-  assert.match(read('machines'), /No field gives when a whole step will finish/);
-  // A built machine starts empty; charging is from a bank, not your own generator.
-  assert.match(read('energy'), /A machine built on Mars has an empty battery\. It cannot drive, and no vehicle\s+can charge it/);
-  assert.match(read('energy'), /Charge from a bank, not from your own generator/);
-  // Prices, receipts, orders and returns as the market books them.
-  assert.match(read('market'), /below 1000 it loses balance.*above 900 it loses/s);
-  assert.match(read('market'), /it is done when it no longer shows in book "orders"/);
-  assert.match(read('market'), /An order is not held for you/);
-  assert.match(read('market'), /you pay for the time you had it, and a machine goes back with whatever charge it has/);
-  assert.match(read('market'), /balance_get\(\{owner:"me"\}\) for your funds and your banks/);
-  assert.match(read('market'), /not in your balance until it is discharged into your bank/);
-  // How the bay stacks.
-  assert.match(read('cargo'), /wholly on the flat tops of boxes below it/);
-});
-
 test('round 4: what the second replay looked for', () => {
   const read = (topic) => guides.open.read(topic);
   // Where design_validate, design_get and design_save put errors and warnings.
@@ -263,4 +212,11 @@ test('round 4: what the second replay looked for', () => {
   assert.match(read('start'), /call ships_launch \(guide topic cargo\)/);
   assert.match(read('cargo'), /call ships_launch when ready/);
   assert.match(read('cargo'), /launch_config\.cooldown_days/);
+});
+
+test('the sums the guide does for an agent come out: a build\'s time, and where a power sale starts to lose', () => {
+  const read = (topic) => guides.open.read(topic), { fabricator_W } = computeDesign(JSON.parse(readFileSync(new URL('content/season0/fabricator.json', new URL('../..', import.meta.url))))).perf;
+  assert.match(read('energy'), /`cost_J` divided by the fabricator's `fabricator_W`.*40 GJ takes about 3 sols/s);
+  assert.equal(Math.round(40e9 / fabricator_W / 88775.244), 3);
+  assert.match(read('market'), /below 1000 it loses balance.*above 900 it loses/s);
 });

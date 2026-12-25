@@ -16,7 +16,8 @@ import { makeWorld } from '../world.js';
 import { addDesign, flat, forever, make } from './world-fixture.js';
 import { root } from './fixture.js';
 
-const HOUR = 3600000, START = Date.UTC(2027, 0, 5, 12), CLOSE = START + 2 * HOUR;
+// (An hour of the test is forty minutes: more than the half hour the engine plans ahead, so the exhibit shows it goes on.)
+const HOUR = 2400000, START = Date.UTC(2027, 0, 5, 12), CLOSE = START + 2 * HOUR;
 const providers = new Map([['jezero', flat], ['korolev', flat]]);
 const quiet = { log() {}, error() {} };
 

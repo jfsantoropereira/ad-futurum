@@ -385,6 +385,7 @@ test('proving ground end to end: course, gate, rigid failure, suspended pass, ed
   const rigid = await call('design_prove', { design: rigidBox() });
   assert.equal(rigid.passed, false, JSON.stringify(rigid.checks));
   assert.equal(rigid.can_ship, false);
+  assert.equal((await call('design_save', { design: rigidBox() })).id, rigid.design_id, 'proving a draft proves the design it is saved as');
   assert.ok(rigid.failures.length > 0, 'a failing run says why');
   assert.equal(srv.store.getDesignProof(rigid.design_id, PROVING_COURSE_VERSION).passed, false);
 

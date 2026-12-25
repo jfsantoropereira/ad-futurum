@@ -122,7 +122,7 @@ test('a 200 m³ pile and a two-metre pit stay at repose and conserve soil', () =
   const pile = createGround(() => 0);
   const pit = createGround(() => 0);
   let removed = 0;
-  for (let i = 0; i < 400; i++) assert.equal(pile.dump(0, 0, 0.5), 0);
+  for (let i = 0; i < 200; i++) assert.equal(pile.dump(0, 0, 1), 0);
   for (let i = 0; i < 200; i++) {
     removed += pit.apply({ kind: 'dig', x: 0, z: 0, radius: 1.5, depth: 0.35,
       cap_m3: 0.5, target_depth_m: 2 }).volume_m3;

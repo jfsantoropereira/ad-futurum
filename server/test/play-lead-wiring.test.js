@@ -24,45 +24,30 @@ test('site_energy and machine_energy take owner "me" over HTTP and MCP, and refu
   assert.deepEqual(JSON.parse(viaMcp.content[0].text).sols, mine.sols);
   const anonymous = await call('site_energy', { site: 'jezero', owner: 'me' });
   assert.equal(anonymous.structuredContent.error, 'auth_required');
-});
 
-test('a stale token on a public economy read gets the public answer; "me" still needs a real sign-in', { timeout: 60000 }, async (t) => {
-  delete process.env.ADF_WORLD;
-  t.after(() => { process.env.ADF_WORLD = 'off'; });
-  const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
-  const f = await fixture(t, { env: { ADF_WORLD: 'open' }, worldProviders: new Map([['jezero', flat], ['korolev', flat]]) });
-  const stale = 'adfs_' + 'x'.repeat(43);
-  for (const route of ['/api/sites/jezero/balances', '/api/sites/jezero/ledger', '/api/sites/jezero/energy', '/api/sites/jezero/gifts']) {
-    assert.equal((await f.request(route, { token: stale })).status, 200, route);
-  }
-  for (const route of ['/api/balances/me', '/api/sites/jezero/energy?owner=me']) {
-    assert.equal((await f.request(route, { token: stale })).status, 401, route);
-  }
-});
+  await t.test('a stale token on a public economy read gets the public answer; "me" still needs a real sign-in', async () => {
+    const stale = 'adfs_' + 'x'.repeat(43);
+    for (const [route, status] of [['balances', 200], ['ledger', 200], ['energy', 200], ['gifts', 200], ['energy?owner=me', 401]]) {
+      assert.equal((await f.request('/api/sites/jezero/' + route, { token: stale })).status, status, route);
+    }
+    assert.equal((await f.request('/api/balances/me', { token: stale })).status, 401);
+  });
 
-test('a load refusal reaches an MCP agent with its reason and numbers; design_save says when a design cannot ship', { timeout: 120000 }, async (t) => {
-  const f = await fixture(t);
-  const me = await f.signup('Loader Me');
-  const key = (await f.json('/api/auth/keys', { method: 'POST', body: {}, token: me.token }, 201)).secret;
-  const call = async (name, args) => (await (await f.request('/mcp', { method: 'POST', token: key,
-    headers: { Accept: 'application/json, text/event-stream' },
-    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } })).json()).result;
-  const list = JSON.parse((await call('design_list', { published: true, limit: 100 })).content[0].text);
-  const reactor = list.designs.find((row) => row.name === 'Reactor unit');
-  assert.ok(reactor, 'the stock reactor is listed');
-  assert.equal(reactor.can_ship, false);
-  const refused = await call('manifest_add', { design_id: reactor.id });
-  assert.ok(refused.isError);
-  assert.equal(refused.structuredContent.error, 'plot_full');
-  assert.match(refused.structuredContent.reason, /can never ship/);
-  assert.equal(refused.structuredContent.detail.max_keep_out_m, 59);
-  assert.match(refused.content[0].text, /^plot_full: design_id: .*can never ship/);
-  // A design wider than the bay: the save's own text says it cannot ship.
-  const slab = { format: 'adf/0', name: 'Wide slab', kind: 'structure', parts: [{ type: 'box', material: 'aluminum', size: [9, 0.2, 9] }] };
-  const saved = await call('design_save', { design: slab });
-  assert.ok(!saved.isError, saved.content[0].text);
-  assert.equal(saved.structuredContent.can_ship, false);
-  assert.match(saved.content[0].text, /^Cannot ship: /m);
+  await t.test('a load change answers compactly over MCP', async () => {
+    const list = JSON.parse((await call('design_list', { published: true, limit: 100 }, key)).content[0].text);
+    const piece = list.designs.filter((row) => row.can_ship).sort((a, b) => a.mass_kg - b.mass_kg)[0];
+    const added = JSON.parse((await call('manifest_add', { design_id: piece.id, count: 2 }, key)).content[0].text);
+    assert.equal(added.placements, undefined, 'where each piece sits is left to manifest_get');
+    assert.equal(added.placements_count, 2);
+    assert.deepEqual(Object.keys(added.ship).sort(), ['number', 'site']);
+    assert.ok(added.items.length === 1 && added.plot, 'what is aboard and the room left are still told');
+    const full = JSON.parse((await call('manifest_get', {}, key)).content[0].text);
+    assert.equal(full.placements.length, 2);
+    assert.equal(full.ship.payload_kg, 100000);
+    // The browser's route answers as before.
+    const http = await f.json('/api/manifest', { token: me.token });
+    assert.equal(http.placements.length, 2);
+  });
 });
 
 test('site_things and site_changes give an agent compact rows unless it asks for full ones; a world refusal over HTTP says what it concerns', { timeout: 120000 }, async (t) => {
@@ -178,31 +163,6 @@ test('balance_get lists the caller\'s own banks, and nobody else\'s', { timeout:
   // With no owner given a signed-in caller gets their own; unsigned, the argument is named.
   assert.deepEqual(reads.balance(undefined, ada), reads.balance('me', ada));
   assert.throws(() => reads.balance(undefined), (error) => error.message === 'bad_input' && error.field === 'owner');
-});
-
-test('a load change answers compactly over MCP', { timeout: 120000 }, async (t) => {
-  delete process.env.ADF_WORLD;
-  t.after(() => { process.env.ADF_WORLD = 'off'; });
-  const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
-  const f = await fixture(t, { env: { ADF_WORLD: 'open' }, worldProviders: new Map([['jezero', flat], ['korolev', flat]]) });
-  const me = await f.signup('Compact Me');
-  const key = (await f.json('/api/auth/keys', { method: 'POST', body: {}, token: me.token }, 201)).secret;
-  const call = async (name, args) => (await (await f.request('/mcp', { method: 'POST', token: key,
-    headers: { Accept: 'application/json, text/event-stream' },
-    body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } })).json()).result;
-  const list = JSON.parse((await call('design_list', { published: true, limit: 100 })).content[0].text);
-  const piece = list.designs.filter((row) => row.can_ship).sort((a, b) => a.mass_kg - b.mass_kg)[0];
-  const added = JSON.parse((await call('manifest_add', { design_id: piece.id, count: 2 })).content[0].text);
-  assert.equal(added.placements, undefined, 'where each piece sits is left to manifest_get');
-  assert.equal(added.placements_count, 2);
-  assert.deepEqual(Object.keys(added.ship).sort(), ['number', 'site']);
-  assert.ok(added.items.length === 1 && added.plot, 'what is aboard and the room left are still told');
-  const full = JSON.parse((await call('manifest_get', {})).content[0].text);
-  assert.equal(full.placements.length, 2);
-  assert.equal(full.ship.payload_kg, 100000);
-  // The browser's route answers as before.
-  const http = await f.json('/api/manifest', { token: me.token });
-  assert.equal(http.placements.length, 2);
 });
 
 test('market_list without a book, or with one that does not exist, names the argument and the books there are', async (t) => {

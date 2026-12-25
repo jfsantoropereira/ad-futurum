@@ -77,4 +77,11 @@ test('over MCP: manifest_add refusals carry the code and failures, and the same 
     assert.equal(data.reason, http.reason);
     assert.deepEqual(data.detail, http.detail);
   });
+  assert.match(rejected.content[0].text, /^plot_full: design_id: .*can never ship/);
+  assert.equal(data.detail.max_keep_out_m, 59);
+  // A design wider than the bay: the save's own text says it cannot ship.
+  const slab = { format: 'adf/0', name: 'Wide slab', kind: 'structure', parts: [{ type: 'box', material: 'aluminum', size: [9, 0.2, 9] }] };
+  const saved = await client.callTool({ name: 'design_save', arguments: { design: slab } });
+  assert.equal(saved.structuredContent.can_ship, false);
+  assert.match(saved.content[0].text, /^Cannot ship: /m);
 });

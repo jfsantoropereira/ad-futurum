@@ -598,19 +598,14 @@ async function propellantChain(t, { ore, ore_kg, ore_mJ, extract }) {
   return { methane_kg, refine_mJ, tailings_kg, methane_mJ: sab_after.thing.stock_mJ.methane };
 }
 
-test('full propellant chain from water_ice: CO2 capture, ice melt, electrolysis, Sabatier, water recycled', async (t) => {
-  const ice = await propellantChain(t, { ore: 'water_ice', ore_kg: 5, ore_mJ: 250000, extract: 'extract_water_ice' });
-  assert.ok(ice.methane_mJ > 0);
-  // About 126 MJ of electricity per kg CH4 from ice, most of it electrolysis.
-  const MJ_per_kg = ice.refine_mJ / 1e9 / ice.methane_kg;
-  assert.ok(MJ_per_kg > 110 && MJ_per_kg < 140, `${MJ_per_kg} MJ/kg CH4`);
-});
-
-test('full propellant chain from clay_phyllosilicate costs far more per kg CH4 than ice and leaves tailings', async (t) => {
+test('the full propellant chain (CO2 capture, water, electrolysis, Sabatier, water recycled) from clay_phyllosilicate costs far more per kg CH4 than ice and leaves tailings', async (t) => {
   const clay = await propellantChain(t, { ore: 'clay_phyllosilicate', ore_kg: 20, ore_mJ: 900000, extract: 'extract_water_clay' });
   const ice = await propellantChain(t, { ore: 'water_ice', ore_kg: 5, ore_mJ: 250000, extract: 'extract_water_ice' });
   assert.ok(near(clay.methane_kg, ice.methane_kg));
+  // About 126 MJ of electricity per kg CH4 from ice, most of it electrolysis.
+  assert.ok(ice.methane_mJ > 0);
   const clayMJ = clay.refine_mJ / 1e9 / clay.methane_kg, iceMJ = ice.refine_mJ / 1e9 / ice.methane_kg;
+  assert.ok(iceMJ > 110 && iceMJ < 140, `${iceMJ} MJ/kg CH4 from ice`);
   assert.ok(clayMJ > 1.5 * iceMJ, `clay ${clayMJ} vs ice ${iceMJ} MJ per kg CH4`);
   // 1.2 kg of water from clay leaves 13.8 kg of tailings; from ice, under 0.08 kg.
   assert.ok(near(clay.tailings_kg, 1.2 / 0.08 * 0.92) && clay.tailings_kg > 100 * ice.tailings_kg);

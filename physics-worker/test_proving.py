@@ -37,9 +37,6 @@ import proving as P  # noqa: E402
 import test_suspension as ts  # noqa: E402
 from bubble import PhysicsBubble  # noqa: E402
 
-# All four Stage 2 templates in docs/DESIGN_FORMAT.md must pass the real proving course.
-KNOWN_TEMPLATE_DEFECTS: dict[str, list[str]] = {}
-
 _NODE_COURSE = r"""
 import { writeFileSync } from 'node:fs';
 const [root, out] = process.argv.slice(2);
@@ -205,7 +202,6 @@ class TestProvingEngine(unittest.TestCase):
     def test_c_stage2_templates_on_the_course(self) -> None:
         self.assertEqual(sorted(self.templates), sorted(["Rocker Bogie V3", "Trailing Arm Scout", "Ackermann Hauler", "Articulated Excavator"]))
         print()
-        stale = []
         for name, design in self.templates.items():
             lp = self.lp.get(name)
             r = self.run_course(design, lp)
@@ -216,23 +212,11 @@ class TestProvingEngine(unittest.TestCase):
             self.assertEqual(r["checks"]["dig_bank"]["applicable"], name == "Articulated Excavator")
             self.assertTrue(r["checks"]["slopes_handling"]["ramp_15_passed"], name)
             self.assertFalse(r["checks"]["slopes_handling"]["tipped"], name)
-            expected = KNOWN_TEMPLATE_DEFECTS.get(name) if lp else None
-            if expected is None:
-                if lp or name not in KNOWN_TEMPLATE_DEFECTS:
-                    self.assertTrue(r["passed"], f"{name}: {r['failures']}")
-                continue
-            if r["passed"]:
-                stale.append(name)
-                continue
-            for want in expected:
-                self.assertTrue(any(want in f for f in r["failures"]), f"{name}: expected a failure about {want!r}, got {r['failures']}")
-        self.assertEqual(stale, [], f"templates now pass: drop them from KNOWN_TEMPLATE_DEFECTS: {stale}")
+            self.assertTrue(r["passed"], f"{name}: {r['failures']}")
+            if name == "Articulated Excavator":
+                self._digger_engaged_both_banks(r)
 
-    def test_d_digger_engages_both_banks(self) -> None:
-        exc = self.templates["Articulated Excavator"]
-        r = self.run_course(exc, self.lp.get(exc["name"]))
-        print("\n[d]", _row(exc["name"], r))
-        self.assertTrue(r["passed"], r["failures"])
+    def _digger_engaged_both_banks(self, r: dict[str, Any]) -> None:
         dg = r["checks"]["dig_bank"]
         self.assertTrue(dg["applicable"])
         self.assertTrue(dg["passed"], dg["failures"])

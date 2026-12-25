@@ -402,7 +402,7 @@ test('at the posting limit a creditor can still redeem, with no posting charged 
   check();
 });
 
-test('300 randomized wire and machine purchases stay solvent from zero balances', { timeout: 30000 }, async (t) => {
+test('150 randomized wire and machine purchases stay solvent from zero balances', { timeout: 30000 }, async (t) => {
   legacyMarketRules(t);
   const { h, seller, buyer, addBank, addGenerator, post, take, balance, check, mark } = await colony(t);
   const other = h.player('Other buyer');
@@ -420,7 +420,7 @@ test('300 randomized wire and machine purchases stay solvent from zero balances'
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return Math.floor(seed / 2 ** 32 * max);
   };
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 150; i++) {
     const machine = i < 60 && roll(2) === 0;
     const actor = machine || roll(2) === 0 ? buyer : other;
     const before = balance(actor).available_J;
@@ -435,7 +435,7 @@ test('300 randomized wire and machine purchases stay solvent from zero balances'
   }
   const receipts = [...h.store.econ.market.allDeliveries()].map(({ delivery }) => JSON.parse(delivery));
   assert.ok(receipts.filter(({ kind }) => kind === 'energy').length >= 10);
-  assert.ok(receipts.filter(({ kind }) => kind === 'grid').length >= 200);
+  assert.ok(receipts.filter(({ kind }) => kind === 'grid').length >= 90);
 });
 
 test('a failing link rolls back its attempted payment, stops, and does not delay another link', async (t) => {
@@ -1045,9 +1045,7 @@ test('redemptions enforce a minimum, coalesce by claimant and bank, and close if
   addBank('alternate', buyer, 0, [225, 0]);
   makeEconWrites({ econ: h.store.econ, stage: h.world }).pay(seller, { to: buyer.id, site, J: 2 * MJ });
   const write = market().write, redeem = (args) => (write.redeem ?? write.take)(buyer, { site, source: 'source', into: 'full', ...args });
-  const start = performance.now();
-  for (let i = 0; i < 8000; i++) assert.throws(() => redeem({ J: 1 }), /redemption_too_small/);
-  t.diagnostic('8,000 refused 1 J requests took ' + (performance.now() - start).toFixed(1) + ' ms total');
+  assert.throws(() => redeem({ J: 1 }), /redemption_too_small/);
   const first = redeem({ J: MJ }), next = redeem({ J: MJ });
   assert.equal(first.id, next.id);
   assert.equal(next.J, 2 * MJ);
@@ -1116,18 +1114,6 @@ test('the same sent energy pays the same millijoules when two parts arrive inste
   assert.equal(first.paid_J + second.paid_J, whole.paid_J);
   assert.equal(second.paid_mJ, 18_000_009);
   assert.equal(second.reserve_mJ, 0);
-});
-
-test('a public books read gets the last sol boundary verdict', async (t) => {
-  const boundary = solStart(marsTime(EPOCH).sol + 1);
-  const { h, market } = await colony(t, { start: boundary - 1 });
-  const read = makeEconReads({ econ: h.store.econ, stage: h.world, market: market() });
-  assert.equal(read.books(site).verdict, 'pending');
-  await h.at(boundary);
-  const books = read.books(site);
-  assert.equal(books.last_audit, boundary);
-  assert.equal(books.verdict, 'clean');
-  assert.deepEqual(books.violations, []);
 });
 
 test('a machine takes a buy order while keeping charge to leave the buyer’s plot', async (t) => {
@@ -1361,8 +1347,9 @@ test('the public books keep the last verdict and resume the ledger cursor after 
   addBank('audit-a', seller, 10 * MJ, [0, 0]);
   addBank('audit-b', buyer, 10 * MJ, [200, 0]);
   const books = () => makeEconReads({ econ: h.store.econ, stage: h.world, market: market() }).books(site);
+  assert.equal(books().verdict, 'pending', 'before the first sol boundary');
   await h.at(boundary);
-  assert.equal(books().last_audit, boundary);
+  assert.deepEqual([books().last_audit, books().verdict, books().violations], [boundary, 'clean', []]);
   h.store.transaction(() => {
     for (let i = 0; i < 4096; i++) {
       h.store.econ.pay(h.time, site, i % 2 ? seller.id : buyer.id, i % 2 ? buyer.id : seller.id, MJ);

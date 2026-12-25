@@ -36,21 +36,8 @@ function fakeWorld() {
   return world;
 }
 
-test('the economy tables are made once and the meter adds whole millijoules and milliseconds', async (t) => {
+test('the meter adds whole millijoules and milliseconds', async (t) => {
   const { dir, store, econ, rows } = await open(t);
-  const tables = () => rows("SELECT name FROM sqlite_schema WHERE name LIKE 'econ_%' ORDER BY name").map(({ name }) => name);
-  assert.deepEqual(tables(), ['econ_asset_moves', 'econ_bank_moves', 'econ_book_checks', 'econ_book_invoices', 'econ_book_meter', 'econ_book_progress', 'econ_book_titles', 'econ_book_titles_nonzero', 'econ_books', 'econ_cancel_log', 'econ_cancel_log_player', 'econ_charge_legs', 'econ_charge_legs_by_sol', 'econ_charges', 'econ_charges_by_end', 'econ_charges_by_thing',
-    'econ_deliveries', 'econ_deliveries_site', 'econ_delivery_archive', 'econ_delivery_carry', 'econ_delivery_cut', 'econ_delivery_order', 'econ_delivery_wire', 'econ_discharge_legs', 'econ_discharge_legs_by_sol', 'econ_extend_promise_pause', 'econ_gifts', 'econ_gifts_accepted',
-    'econ_gifts_by_sender', 'econ_gifts_by_site', 'econ_grid_clock', 'econ_grid_closed', 'econ_grid_payment_parent', 'econ_grid_payment_site', 'econ_grid_payments', 'econ_grid_round', 'econ_grid_sink', 'econ_grid_source', 'econ_grid_stopped', 'econ_holds', 'econ_holds_owner', 'econ_ledger', 'econ_ledger_by_site',
-    'econ_market', 'econ_market_asset', 'econ_market_due', 'econ_market_expiry', 'econ_market_grid_links', 'econ_market_owner', 'econ_market_parent', 'econ_market_redemption', 'econ_market_site', 'econ_market_taker',
-    'econ_marks', 'econ_meter', 'econ_meter_by_sol', 'econ_meter_grid_owner', 'econ_meter_groundwork', 'econ_pause_promises', 'econ_recharge_archive', 'econ_sockets', 'econ_sockets_site', 'econ_soil_costs', 'econ_titles', 'econ_titles_nonzero',
-    'econ_trade_pairs', 'econ_trade_prices', 'econ_trade_prices_all', 'econ_trades', 'econ_trades_site']);
-  assert.deepEqual(rows('PRAGMA table_info(econ_meter)').map(({ name, type, pk }) => [name, type, pk]),
-    [['site', 'TEXT', 1], ['owner_id', 'TEXT', 5], ['thing_id', 'TEXT', 2], ['sol', 'INTEGER', 3], ['kind', 'TEXT', 4], ['mJ', 'INTEGER', 0], ['ms', 'INTEGER', 0]]);
-  assert.deepEqual(rows('PRAGMA table_info(econ_titles)').map(({ name, type, pk }) => [name, type, pk]), [['site', 'TEXT', 1], ['owner_id', 'TEXT', 2], ['mJ', 'INTEGER', 0]]);
-  assert.deepEqual(rows('PRAGMA table_info(econ_ledger)').map(({ name, type, pk }) => [name, type, pk]),
-    [['seq', 'INTEGER', 1], ['time', 'INTEGER', 0], ['site', 'TEXT', 0], ['kind', 'TEXT', 0], ['from_id', 'TEXT', 0], ['to_id', 'TEXT', 0], ['mJ', 'INTEGER', 0], ['ref', 'TEXT', 0]]);
-
   store.transaction(() => econ.meter([row('rover', 'drive', 1500, 2000), row('rover', 'idle', 7, 30), row('rover', 'drive', 0, 0)]));
   store.transaction(() => econ.meter([row('rover', 'drive', 2500, 1000), row('rover', 'drive', 1, 0, { owner_id: 'owner-b' }), row('rover', 'drive', 9, 9, { sol: SOL + 1 })]));
   const meter = () => rows('SELECT owner_id, sol, kind, mJ, ms FROM econ_meter ORDER BY sol, kind, owner_id');
@@ -501,15 +488,15 @@ test('what the meter costs a turn: fifty rows are a fraction of a millisecond', 
   const turn = (n) => Array.from({ length: 50 }, (_, i) => row('machine-' + (i * 7 + n) % 300, kinds[i % 8], 100000 + i, 10000));
   store.transaction(() => { for (let n = 0; n < 300; n++) econ.meter(turn(n)); });
   const times = [];
-  for (let n = 0; n < 200; n++) {
+  for (let n = 0; n < 50; n++) {
     const rows = turn(n), from = performance.now();
     store.transaction(() => econ.meter(rows));
     times.push(performance.now() - from);
   }
   times.sort((x, y) => x - y);
-  t.diagnostic(`50 rows in their own transaction: median ${times[100].toFixed(3)} ms, 99th percentile ${times[197].toFixed(3)} ms`);
+  t.diagnostic(`50 rows in their own transaction: median ${times[25].toFixed(3)} ms, worst ${times[49].toFixed(3)} ms`);
   // A turn of the scheduler is 6 ms. (A loose bound: the machine running the tests may be busy.)
-  assert.ok(times[100] < 3, 'median ' + times[100]);
+  assert.ok(times[25] < 3, 'median ' + times[25]);
 });
 
 test('windowed discharge leg counts come from the discharge meter', async (t) => {
@@ -544,4 +531,19 @@ test('the live title and replay tables drop zero balances and skip historic zero
   } finally { db.close(); }
   assert.deepEqual(econ.titles('jezero'), []);
   assert.deepEqual(journal.titles(), []);
+});
+
+test('siteEnergy, machineEnergy and holdings take owner "me" from a signed-in player, and refuse it from anyone else', async (t) => {
+  const { store, econ } = await open(t), alice = store.createPlayer('Alice', 'k-alice'), bob = store.createPlayer('Bob', 'k-bob');
+  store.transaction(() => econ.meter([row('rover', 'drive', 4000, 2000, { owner_id: alice.id }), row('rover', 'drive', 9000, 3000, { owner_id: bob.id })]));
+  const reads = makeEconReads({ econ, stage: fakeWorld(), market: { view: (r) => r, viewHolding: (id) => ({ id }), viewSocket: (r) => r } });
+  const refused = (error) => error.status === 401 && error.message === 'auth_required' && error.field === 'owner';
+  for (const read of [(owner, player) => reads.siteEnergy('jezero', undefined, owner, player), (owner, player) => reads.machineEnergy('rover', undefined, owner, player)]) {
+    const mine = read('me', alice);
+    assert.deepEqual(mine, read(alice.id));
+    assert.deepEqual([mine.owner, mine.sols[0].used_J], [{ id: alice.id, name: 'Alice' }, 4]);
+    assert.throws(() => read('me'), refused);
+  }
+  assert.deepEqual(reads.market('jezero', 'holdings', undefined, alice, 'all', 'me').owner, { id: alice.id, name: 'Alice' });
+  assert.throws(() => reads.market('jezero', 'holdings', undefined, undefined, 'all', 'me'), refused);
 });

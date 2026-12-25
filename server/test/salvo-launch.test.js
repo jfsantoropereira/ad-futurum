@@ -45,25 +45,6 @@ async function waitUntil(fn, timeoutMs = 8000, stepMs = 50) {
   throw new Error('waitUntil timed out');
 }
 
-test('empty salvo launch is refused with 400 nothing_to_launch over HTTP and MCP', async (t) => {
-  const f = await fixture(t, { env: { ADF_ADMIN_KEY: ADMIN_KEY } });
-  const { token } = await f.signup('Empty Pilot');
-
-  const httpRes = await f.json('/api/ships/launch', { method: 'POST', token }, 400);
-  assert.equal(httpRes.error, 'nothing_to_launch');
-
-  const client = new Client({ name: 'salvo-test', version: '1.0.0' });
-  const transport = new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), {
-    requestInit: { headers: { Authorization: `Bearer ${token}` } },
-  });
-  t.after(() => client.close());
-  await client.connect(transport);
-
-  const mcpRes = await client.callTool({ name: 'ships_launch', arguments: {} });
-  assert.equal(mcpRes.isError, true);
-  assert.equal(mcpRes.structuredContent.error, 'nothing_to_launch');
-});
-
 test('HTTP & MCP salvo launch lock manifests, retire unused ships, expose non-colliding world transits, and enforce cooldown + live admin config', async (t) => {
   const f = await fixture(t, {
     env: {
@@ -78,10 +59,24 @@ test('HTTP & MCP salvo launch lock manifests, retire unused ships, expose non-co
   assert.equal((await f.request('/api/admin/launch-config', { token: 'wrong-key' })).status, 401);
   const initialCfg = await f.json('/api/admin/launch-config', { token: ADMIN_KEY });
   assert.deepEqual(initialCfg, { cooldown_days: 7, transit_seconds: 300 });
+  // Nothing but a number is a setting, and a refused change changes nothing.
+  for (const bad of [{ cooldown_days: null }, { cooldown_days: '' }, { cooldown_days: '   ' }, { cooldown_days: false }, { cooldown_days: true },
+    { transit_seconds: null }, { transit_seconds: '' }, { transit_seconds: false }]) {
+    await f.json('/api/admin/launch-config', { method: 'PATCH', token: ADMIN_KEY, body: bad }, 400);
+  }
+  assert.deepEqual(await f.json('/api/admin/launch-config', { token: ADMIN_KEY }), initialCfg);
 
   // Player 1 launches via HTTP; Player 2 launches via MCP.
   const p1 = await f.signup('Salvo Alpha');
   const p2 = await f.signup('Salvo Beta');
+  const client = new Client({ name: 'salvo-beta', version: '1.0.0' });
+  t.after(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), { requestInit: { headers: { Authorization: `Bearer ${p2.token}` } } }));
+  // With nothing aboard there is nothing to launch, by either way in.
+  assert.equal((await f.json('/api/ships/launch', { method: 'POST', token: p1.token }, 400)).error, 'nothing_to_launch');
+  const empty = await client.callTool({ name: 'ships_launch', arguments: {} });
+  assert.deepEqual([empty.isError, empty.structuredContent.error], [true, 'nothing_to_launch']);
+
   const saved1 = await f.json('/api/designs', { method: 'POST', token: p1.token, body: { design: bankDesign() } });
   const saved2 = await f.json('/api/designs', { method: 'POST', token: p2.token, body: { design: bankDesign() } });
 
@@ -130,13 +125,6 @@ test('HTTP & MCP salvo launch lock manifests, retire unused ships, expose non-co
   assert.equal(typeof relaunch.next_salvo_at_ms, 'number');
 
   // Launch Beta via MCP ships_launch.
-  const client = new Client({ name: 'salvo-beta', version: '1.0.0' });
-  const transport = new StreamableHTTPClientTransport(new URL(f.url() + '/mcp'), {
-    requestInit: { headers: { Authorization: `Bearer ${p2.token}` } },
-  });
-  t.after(() => client.close());
-  await client.connect(transport);
-
   const mcpLaunch = await client.callTool({ name: 'ships_launch', arguments: {} });
   assert.equal(mcpLaunch.isError, undefined);
   const launch2 = JSON.parse(mcpLaunch.content[0].text);
@@ -441,62 +429,6 @@ test('window-landed or legacy 3-landed account enters cooldown and receives salv
   assert.ok(second.ships[0].ship_id, 'the ships list gives ship_id for ?watch routing');
   const manifest = await s.game.manifest(p, 1);
   assert.deepEqual([manifest.version, manifest.ship.salvo, manifest.ship.id], [0, 2, second.ships[0].ship_id]);
-});
-
-test('target_pos matches landed Starship placement coordinates and launch-config rejects null/empty/boolean', async (t) => {
-  const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
-  const f = await fixture(t, {
-    env: {
-      ADF_WORLD: 'open',
-      ADF_LANDING: 'on',
-      ADF_ADMIN_KEY: ADMIN_KEY,
-      ADF_TRANSIT_SECONDS: '1',
-      ADF_LAUNCH_COOLDOWN_DAYS: '7',
-    },
-    worldProviders: new Map([['jezero', flat], ['korolev', flat]]),
-  });
-
-  // Strict validation on PATCH /api/admin/launch-config
-  for (const bad of [
-    { cooldown_days: null },
-    { cooldown_days: '' },
-    { cooldown_days: '   ' },
-    { cooldown_days: false },
-    { cooldown_days: true },
-    { transit_seconds: null },
-    { transit_seconds: '' },
-    { transit_seconds: false },
-  ]) {
-    await f.json('/api/admin/launch-config', { method: 'PATCH', token: ADMIN_KEY, body: bad }, 400);
-  }
-  const cfg = await f.json('/api/admin/launch-config', { token: ADMIN_KEY });
-  assert.deepEqual(cfg, { cooldown_days: 7, transit_seconds: 1 });
-
-  // Launch a ship and verify target_pos matches actual landed Starship placement within < 0.01 m.
-  const p = await f.signup('Precision EDL');
-  const d = await f.json('/api/designs', { method: 'POST', token: p.token, body: { design: bankDesign() } });
-  await f.json('/api/manifest/items', { method: 'POST', token: p.token, body: { ship: 1, design_id: d.id, add: 1 } });
-
-  const launched = await f.json('/api/ships/launch', { method: 'POST', token: p.token });
-  const targetPos = launched.launched[0].target_pos;
-  const shipId = launched.launched[0].ship_id;
-  assert.ok(Array.isArray(targetPos) && targetPos.length === 2);
-
-  const world = await f.json('/api/world');
-  const worldTransit = world.transits.find((tr) => tr.ship_id === shipId);
-  assert.deepEqual(worldTransit.target_pos, targetPos);
-
-  const landed = await waitUntil(async () => {
-    const res = await f.json('/api/ships', { token: p.token });
-    return res.ships[0].landed ? res.ships[0] : null;
-  }, 8000);
-  const [cx, cz] = landed.landing_plot.centre;
-  const { things } = await f.json(`/api/sites/jezero/things?x=${cx}&z=${cz}&radius_m=100`);
-  const starshipThing = things.find(({ thing }) => thing.id === `land-${shipId}-ship`);
-  assert.ok(starshipThing, 'landed Starship placement exists in world');
-  const [sx, sz] = starshipThing.thing.state.pos;
-  const dist = Math.hypot(sx - targetPos[0], sz - targetPos[1]);
-  assert.ok(dist < 0.01, `target_pos ${JSON.stringify(targetPos)} should match landed Starship pos ${JSON.stringify([sx, sz])} (dist=${dist})`);
 });
 
 test('shortening transit_seconds preserves earlier ship announced spot and target_pos', async (t) => {

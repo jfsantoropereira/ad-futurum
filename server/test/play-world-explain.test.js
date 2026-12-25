@@ -245,12 +245,13 @@ test('throttled: a command refused for planning says how long until the share co
 });
 
 test('land_get: the limits say why there are no claims when claims are off', async (t) => {
-  const { LAND } = await import('../world-land.js');
+  const { LAND, landLimits } = await import('../world-land.js');
   const h = await harness(t, { land: { ...LAND, claims_per_ship: 0 } });
   const { limits } = h.world.land.near(site, [0, 0], 100);
   assert.equal(limits.claims_per_ship, 0);
   assert.match(limits.claims_note, /claims are off/i);
   for (const key of ['plot_side_m', 'claim_area_m2', 'claim_lapse_ms', 'gap_m']) assert.ok(Object.hasOwn(limits, key), key);
+  assert.ok(!Object.hasOwn(landLimits({ ...LAND, claims_per_ship: 2 }), 'claims_note'), 'no note when claims are on');
 });
 
 test('N4: land_get gives a plot\'s ship number as well as the order its ships landed in', async (t) => {
