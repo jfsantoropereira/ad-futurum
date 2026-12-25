@@ -7,11 +7,12 @@ import test from 'node:test';
 import { loadElevation } from '../elevation.js';
 import { MCP_WRITES } from '../mcp.js';
 import { guideFor, toolsFor, worldMode } from '../world-mode.js';
-import { fixture, root, sample, sampleAdf1 } from './fixture.js';
+import { fixture, root, sample } from './fixture.js';
 import { designFile } from './world-fixture.js';
 import { copyFile, cp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+const crate = { format: 'adf/0', name: 'Crate', kind: 'structure', parts: [{ type: 'box', size: [1, 1, 1], material: 'aluminum' }] };
 const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
 const providers = () => new Map([['jezero', flat], ['korolev', flat]]);
 const ADMIN = 'k'.repeat(40);
@@ -76,7 +77,7 @@ test('ADF_WORLD=off: no engine, no terrain grids read, and everything else works
   const server = await fixture(t, { elevationDir: '/nonexistent/grids', env: { ...process.env, ADF_ADMIN_KEY: ADMIN } });
   const { token } = await server.signup('OFFMODE');
   assert.equal((await server.json('/api/world')).season, 1);
-  assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } })).id, 'string');
+  assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: crate } })).id, 'string');
   for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/scan?x=0&z=0', '/api/machines', '/api/land',
     '/api/admin/world/machines', '/api/admin/world/status']) {
     assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
@@ -233,8 +234,8 @@ test('open mode: the tools that give orders are offered, and the limit on reads 
   process.env.ADF_DEV_PLACE = '1';
   t.after(() => { delete process.env.ADF_WORLD; delete process.env.ADF_DEV_PLACE; });
   const server = await fixture(t, { worldProviders: providers() });
-  const { token } = await server.signup('OPENMODE');
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sample } });
+  const { token, player } = await server.signup('OPENMODE');
+  const design = server.putDesign(player.id, sample);
   const placed = await server.json('/api/sites/jezero/test-placement', { method: 'POST', token, body: { design_id: design.id, pos: [3000, 3000], plot: { pos: [3000, 3000] } } }, 201);
   const run = await server.json(`/api/machines/${placed.thing.id}/command`, { method: 'POST', token, body: { kind: 'go_to', pos: [3010, 3000] } });
   assert.equal(run.thing.status, 'waiting');

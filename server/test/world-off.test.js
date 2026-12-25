@@ -47,8 +47,8 @@ test('with the engine on: land over HTTP and MCP, the development plot, and limi
   t.after(() => { delete process.env.ADF_DEV_PLACE; delete process.env.ADF_WORLD; });
   const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
   const server = await fixture(t, { worldProviders: new Map([['jezero', flat], ['korolev', flat]]) });
-  const { token } = await server.signup('LANDER'), other = await server.signup('NEIGHBOUR');
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: { ...sample, kind: 'machine' } } });
+  const { token, player } = await server.signup('LANDER'), other = await server.signup('NEIGHBOUR');
+  const design = server.putDesign(player.id, sample);
   // Nobody has land until a ship lands. The development route grants a test plot, with or without a thing on it.
   assert.deepEqual(await server.json('/api/sites/jezero/claims', { method: 'POST', token, body: { from: [3000, 3000], to: [3050, 3050] } }, 404), { error: 'not_found' });
   const placed = await server.json('/api/sites/jezero/test-placement', { method: 'POST', token, body: { design_id: design.id, pos: [3000, 3000], plot: { pos: [3000, 3000] } } }, 201);

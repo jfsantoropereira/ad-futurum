@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn } from 'node:child_process';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import express from 'express';
 import WebSocket, { WebSocketServer } from 'ws';
 import * as THREE from 'three';
@@ -31,9 +28,8 @@ import {
 } from '../../shared/v3/worker-protocol.js';
 import { CadWorkerPool } from '../../shared/cad/pool.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
+import { pythonWorker } from './python-worker.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 async function makeWorldWithBooks(t) {
   const h = await harness(t, { start: EPOCH });
@@ -462,35 +458,7 @@ test('live Python MuJoCo 4.1 worker -> Node PhysicsBridge -> world.v3.settleMach
   skip: !process.env.ADF_TEST_PYTHON ? 'set ADF_TEST_PYTHON to run live MuJoCo worker integration test' : false,
 }, async (t) => {
   const { clock, store, world, books } = await makeWorldWithBooks(t);
-  const pyBin = process.env.ADF_TEST_PYTHON;
-  const workerScript = path.join(REPO_ROOT, 'physics-worker', 'server.py');
-
-  const child = spawn(pyBin, [workerScript, '--host', '127.0.0.1', '--port', '0', '--token', 'e2e-tok'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  t.after(() => {
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
-  });
-
-  const startedInfo = await new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => reject(new Error('Python worker startup timeout')), 8000);
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) {
-        clearTimeout(timer);
-        resolve(JSON.parse(buf.slice(0, nl)));
-      }
-    });
-    child.stderr.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-    });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Python worker exited early (${code}): ${buf}`));
-    });
-  });
+  const startedInfo = await pythonWorker(t, 'e2e-tok');
 
   const thermalSamples = [];
   const bridge = createPhysicsBridge({

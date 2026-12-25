@@ -137,7 +137,7 @@ test('the live scheduler dates new plans when it runs and replays a committed pl
       const exited = once(child, 'exit');
       let committed;
       try {
-        const [line] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10000) });
+        const [line] = await Promise.race([once(child.stdout, 'data'), exited]);
         committed = JSON.parse(line);
         assert.equal(committed.start, later);
       } finally {
@@ -200,10 +200,13 @@ test('SIGKILL at random moments leaves the same events, things, ground and meter
     let last = EPOCH;
     const clocks = [];
     for (let k = 0; k < 6 && last < end - 60000; k++) {
-      const proc = spawn(process.execPath, [child, h.dir, String(last + 500), String(end - 61000)], { stdio: 'ignore' });
-      await new Promise((resolve) => setTimeout(resolve, 150 + rnd() * 500));
+      const proc = spawn(process.execPath, [child, h.dir, String(last + 500), String(end - 61000), '--announce'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const exited = once(proc, 'exit');
+      // From its first step on, so that every kill meets a world that is writing.
+      assert.match(String((await Promise.race([once(proc.stdout, 'data'), exited]))[0]), /stepping/);
+      await new Promise((resolve) => setTimeout(resolve, rnd() * 250));
       proc.kill('SIGKILL');
-      await once(proc, 'exit');
+      await exited;
       const db = new DatabaseSync(path.join(h.dir, 'adf.db'), { readOnly: true });
       last = Math.min(end, db.prepare('SELECT time FROM world_runtime').get()?.time ?? last);
       db.close();

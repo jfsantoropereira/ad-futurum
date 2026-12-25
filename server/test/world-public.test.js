@@ -333,9 +333,9 @@ test('a kill in the middle of a turn that meters a public charge and a discharge
   const child = new URL('./world-child.mjs', import.meta.url);
   const pid = spawn(process.execPath, [child.pathname, killed.dir, String(EPOCH), String(end), '--mid-meter'], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => { if (pid.exitCode === null && pid.signalCode === null) pid.kill('SIGKILL'); });
-  const [line] = await once(pid.stdout, 'data', { signal: AbortSignal.timeout(12000) });
-  assert.match(String(line), /in meter transaction/);
   const exited = once(pid, 'exit');
+  const [line] = await Promise.race([once(pid.stdout, 'data'), exited]);
+  assert.match(String(line), /in meter transaction/);
   pid.kill('SIGKILL');
   await exited;
   sameDigest(before, digest(killed.dir), 'the uncommitted turn');

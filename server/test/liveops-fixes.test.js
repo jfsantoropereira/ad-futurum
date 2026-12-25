@@ -13,6 +13,7 @@ import { makeDesign } from '../input.js';
 import { openStore } from '../storage.js';
 import { makeWorldThermal } from '../world-thermal.js';
 import { makeWorld } from '../world.js';
+import { buildAdf1 } from './fixture.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -250,6 +251,7 @@ test('Task 3a: design_validate emits non-blocking earth_only_parts warning only 
 
   // Async path (adf/1) also includes the warning without blocking validation.
   const adf1Earth = makeAdf1ReactorDesign('ADF1 Earth Reactor', 'steel');
+  await buildAdf1(adf1Earth);
   const adf1Res = await validateIncomingDesignAsync(adf1Earth);
   assert.equal(adf1Res.stats.ok, true, JSON.stringify(adf1Res.stats.errors));
   assert.ok(
@@ -293,6 +295,7 @@ test('Task 3b: design_validate emits non-blocking reactor thermal throttling war
 
   // adf/1 reactor on compact aluminum chassis also emits the reactor throttling warning.
   const hotAdf1 = makeAdf1ReactorDesign('Under-Cooled ADF1 Reactor', 'aluminum');
+  await buildAdf1(hotAdf1);
   const hotAdf1Res = await validateIncomingDesignAsync(hotAdf1);
   assert.equal(hotAdf1Res.stats.ok, true, JSON.stringify(hotAdf1Res.stats.errors));
   assert.ok(

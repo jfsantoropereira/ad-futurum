@@ -8,7 +8,6 @@
 //    it), an edit that resets can_ship, adf/0 and non-vehicle adf/1 grandfathering, a live
 //    session driven over the pose and ctrl sockets and torn down, and clean books.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,11 +23,11 @@ import { createPhysicsBridge } from '../physics-bridge.js';
 import { auditEconomy } from '../econ/audit.js';
 import { openStore } from '../storage.js';
 import { PROVING_COURSE_VERSION } from '../../shared/terrain/proving-ground.js';
-import { makeTestReadBudget, PASSWORD } from './fixture.js';
+import { buildAdf1, makeTestReadBudget, PASSWORD } from './fixture.js';
+import { PYTHON, pythonWorker } from './python-worker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const PYTHON = process.env.ADF_TEST_PYTHON || '/srv/workspaces/personal/scratch/adf-v3-worker-venv/bin/python';
 const LIVE_SKIP = existsSync(PYTHON) ? false : `no MuJoCo Python at ${PYTHON} (set ADF_TEST_PYTHON)`;
 const TOKEN = 'proving-e2e-tok';
 
@@ -139,35 +138,6 @@ async function scratchDir(t) {
   return dir;
 }
 
-async function spawnWorker(t) {
-  const child = spawn(PYTHON, [path.join(REPO_ROOT, 'physics-worker', 'server.py'),
-    '--host', '127.0.0.1', '--port', '0', '--token', TOKEN], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-  // Its own process group, ended whole: a worker's pool processes must not outlive the test
-  // (and hold its pipes open).
-  t.after(() => {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
-    child.stdout.destroy();
-    child.stderr.destroy();
-  });
-  return new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => reject(new Error('Python worker startup timeout: ' + buf)), 20000);
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) {
-        clearTimeout(timer);
-        resolve(JSON.parse(buf.slice(0, nl)));
-      }
-    });
-    child.stderr.on('data', (chunk) => { buf += chunk.toString('utf8'); });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Python worker exited early (${code}): ${buf}`));
-    });
-  });
-}
-
 function waitFor(check, ms, what) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
@@ -187,7 +157,7 @@ function waitFor(check, ms, what) {
 
 /** One live server with a real worker; `call` is an MCP client of a fresh account. */
 async function liveServer(t) {
-  const worker = await spawnWorker(t);
+  const worker = await pythonWorker(t, TOKEN);
   const dir = await scratchDir(t);
   const prev = { ADF_WORLD: process.env.ADF_WORLD, ADF_THERMAL_AUTO: process.env.ADF_THERMAL_AUTO };
   process.env.ADF_WORLD = 'open';
@@ -383,6 +353,7 @@ test('proving ground end to end: course, gate, rigid failure, suspended pass, ed
 
   // A new adf/1 vehicle validates and saves, but cannot ship until proved.
   const scout = suspendedRover();
+  for (const design of [scout, suspendedRover('Proving Rocker', 20), ADF1_STRUCTURE, ADF1_FLYER]) await buildAdf1(design);
   const validated = await call('design_validate', { design: scout });
   assert.equal(validated.ok, true);
   assert.equal(validated.can_ship, false);

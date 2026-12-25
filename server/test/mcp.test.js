@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { computeDesign } from '../../shared/design.js';
 import { MCP_BATCH } from '../input.js';
-import { fixture, sample, sampleAdf1 } from './fixture.js';
+import { buildAdf1, fixture, sample, sampleAdf1 } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -20,7 +21,7 @@ const initialize = rpc('initialize', { protocolVersion: '2025-11-25', capabiliti
 test('the SDK uses the MCP link alone to act as the player until the key is revoked', async (t) => {
   const f = await fixture(t, { env: {} });
   const { player, token } = await f.signup('SDK Link Pilot');
-  const design = await f.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } });
+  const design = await f.json('/api/designs', { method: 'POST', token, body: { design: { format: 'adf/0', name: 'Crate', kind: 'structure', parts: [{ type: 'box', size: [1, 1, 1], material: 'aluminum' }] } } });
   const { key, mcp: { link } } = await f.json('/api/auth/keys', { method: 'POST', token, body: {} }, 201);
   const client = new Client({ name: 'link-test', version: '1' });
   t.after(() => client.close());
@@ -195,6 +196,7 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
   assert.match(descriptions.get('manifest_add'), /invalid_design.*design_validate.*manifest_remove.*ship_landed/);
   assert.ok(guide.includes(sample.name));
   assert.ok(data(await call('catalog')).materials.aluminum);
+  await buildAdf1(sampleAdf1);
   const validated = await call('design_validate', { design: sampleAdf1 });
   const { can_ship, cannot_ship, keep_out_m, ...validatedStats } = data(validated);
   assert.equal(can_ship, false);
@@ -214,15 +216,14 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
   assert.ok(saved.content[0].text.includes(sampleAdf1.name));
   assert.match(saved.content[0].text, /Drive budget .* W\. Empty on level loose soil, .* km on a full battery\./);
 
-  const previews = await Promise.all(['iso', 'side'].map(async (view) => {
+  await Promise.all(['iso', 'side'].map(async (view) => {
     const index = saved.content.findIndex(({ type, text }) => type === 'text' && text === view);
-    const response = await f.request(`/api/designs/${id}/preview.png?view=${view}`, { token });
-    if (index === -1) {
-      assert.ok(saved.content.some(({ text }) => text?.startsWith(`${view} picture `)));
-      if (response.status !== 200) {
-        assert.ok([503, 504].includes(response.status));
-        return false;
-      }
+    // This is the one test that draws in the real browser. The save says so if a picture was not ready in time; asking again gets it.
+    if (index === -1) assert.ok(saved.content.some(({ text }) => text?.startsWith(`${view} picture `)));
+    let response;
+    while ((response = await f.request(`/api/designs/${id}/preview.png?view=${view}`, { token })).status !== 200) {
+      assert.ok([202, 503, 504].includes(response.status), 'preview answered ' + response.status);
+      await pause(200);
     }
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'image/png');
@@ -236,11 +237,8 @@ test('stateless HTTP MCP client designs, renders and packs the sample rover', { 
       assert.equal(image.mimeType, 'image/png');
       assert.deepEqual(Buffer.from(image.data, 'base64'), png);
     }
-    return true;
   }));
-  if (previews.some(Boolean)) {
-    assert.equal((await call('design_preview', { id, view: 'top', w: 390, h: 260 })).content[0].type, 'image');
-  }
+  assert.equal((await call('design_preview', { id, view: 'iso' })).content[0].type, 'image');
 
   const active = data(await call('design_list', { owner: 'me', limit: 1 }));
   assert.equal(active.designs[0].id, id);

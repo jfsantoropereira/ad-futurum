@@ -15,13 +15,14 @@ const row = (thing_id, kind, mJ, ms = 1000, more = {}) => ({ site: 'jezero', own
 const code = (status, message) => (error) => error.status === status && error.message === message;
 
 async function open(t) {
+  let store, peek;
+  // Before temp(), whose own hook deletes the folder: the store must have let go of it by then.
+  t.after(() => { peek?.close(); try { store?.close(); } catch { /* a test that closed it itself */ } });
   const dir = await temp(t, 'adf-econ-test-');
-  const store = openStore(dir, 7);
-  t.after(() => { try { store.close(); } catch { /* a test that closed it itself */ } });
+  store = openStore(dir, 7);
   const file = path.join(dir, 'adf.db');
   // Another connection, to look at what is stored and to see whether anything was written.
-  const peek = new DatabaseSync(file, { readOnly: true });
-  t.after(() => peek.close());
+  peek = new DatabaseSync(file, { readOnly: true });
   const rows = (query, ...args) => peek.prepare(query).all(...args).map((r) => ({ ...r }));
   return { dir, store, econ: store.econ, rows, version: () => peek.prepare('PRAGMA data_version').get().data_version };
 }

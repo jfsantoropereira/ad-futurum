@@ -1,7 +1,7 @@
 // Verification suite for the Stage-1-powered Mars Proving Ground
 // (shared/terrain/proving-ground.js, docs/V35_CONTRACT.md 1.1 & 3.1).
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import {
   PROVING_COURSE_VERSION,
   PROVING_GRAVITY_MS2,
@@ -12,6 +12,9 @@ import {
 } from './proving-ground.js';
 import { VOXEL_MAT } from '../voxels.js';
 import { stoneRadius } from './stones.js';
+
+// Slumping stops after 60 ms of real time, finished or not. The clock stands still here, so that every slope is finished.
+beforeEach((t) => { t.mock.method(performance, 'now', () => 0); });
 
 const DEG = 180 / Math.PI;
 

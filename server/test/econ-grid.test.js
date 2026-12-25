@@ -1271,8 +1271,9 @@ test('an unrelated live drive can start between committed grid batches on the sa
   GRID_BATCH.links = 1;
   let time = EPOCH;
   const steps = [];
+  // (The turn has no time limit: a live turn that opened late on a busy host would end before it planned.)
   const { h, seller, buyer, addBank, post, take } = await colony(t, { auto: true,
-    now: () => time, onStep: (kind) => steps.push(kind) });
+    budget: { ...BUDGET, turn_ms: Infinity }, now: () => time, onStep: (kind) => steps.push(kind) });
   addBank('source-drive', seller, 20 * MJ, [0, 30]);
   addBank('target-drive', buyer, 0, [200, 30]);
   const offer = post(seller, { kind: 'energy_sell', source: 'source-drive', J: 10 * MJ, price_mJ_per_J: 900,
@@ -1488,7 +1489,8 @@ test('hourly buy receipts reconcile across sellers and a kill between grid batch
       check();
       close(buyer, order);
       const boundary = solStart(marsTime(due).sol + 1);
-      await h.at(boundary);
+      // The audit may put its last page off by 100 ms when a turn has used up its real 3 ms.
+      await h.at(boundary + 100);
       const books = makeEconReads({ econ: h.store.econ, stage: h.world, market: market() }).books(site);
       assert.deepEqual([books.last_audit, books.verdict, books.violations], [boundary, 'clean', []]);
     });

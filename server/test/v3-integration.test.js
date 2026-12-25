@@ -143,6 +143,7 @@ test('V3 pipeline registers all 4 stages and evaluates rover + flyer + exports a
   const roverEval = await evaluateAdf1WithCad(makeSixLinkRoverAdf1(), {
     includeStep: true,
     includeMeshes: true,
+    timeoutMs: 120000,   // the kernel's cold start counts against the 5 s default
   });
   assert.equal(roverEval.ok, true, `rover errors: ${JSON.stringify(roverEval.errors)}`);
   assert.equal(roverEval.stats.v3.links_physics.length, 6);
@@ -196,6 +197,7 @@ print(json.dumps({"nbody": int(m.nbody), "njnt": int(m.njnt), "nu": int(m.nu), "
   const flyerEval = await evaluateAdf1WithCad(makeInterSiteFlyerAdf1(), {
     includeStep: false,
     includeMeshes: false,
+    timeoutMs: 120000,
   });
   assert.equal(flyerEval.ok, true, `flyer errors: ${JSON.stringify(flyerEval.errors)}`);
   assert.ok(flyerEval.stats.v3.links_physics.length === 1);

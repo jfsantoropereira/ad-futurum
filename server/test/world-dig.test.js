@@ -57,7 +57,7 @@ test('SIGKILL in the middle of an escape cut replays its ground, soil and meter 
         h.dir, String(h.time), String(leg.t1 + 41), '--mid-escape'], { stdio: ['ignore', 'pipe', 'inherit'] });
       const exited = once(pid, 'exit');
       try {
-        const [line] = await once(pid.stdout, 'data', { signal: AbortSignal.timeout(12000) });
+        const [line] = await Promise.race([once(pid.stdout, 'data'), exited]);
         assert.match(String(line), /in escape transaction/);
       } finally {
         pid.kill('SIGKILL');

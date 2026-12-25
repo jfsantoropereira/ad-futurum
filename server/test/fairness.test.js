@@ -778,7 +778,8 @@ test('ground pages have their own count a minute; account streams are shared out
   t.after(() => { process.env.ADF_WORLD = 'off'; });
   const flat = { heightAt: () => 0, materialAt: () => 'regolith', lat: 18, lon: 77, name: 'flat', version: '1' };
   // (This test asks faster than any browser does, so its budget has no ceilings a second: read-budget.test.js has those.)
-  const f = await fixture(t, { ...proxied, worldProviders: new Map([['jezero', flat], ['korolev', flat]]), readBudget: makeReadBudget({ ceiling: {} }) });
+  const f = await fixture(t, { ...proxied, worldProviders: new Map([['jezero', flat], ['korolev', flat]]), readBudget: makeReadBudget({ ceiling: {}, clock: () => 0 }) });
+  const minute = t.mock.method(Date, 'now', () => 1800000000000);   // reads are counted by the clock's minute
   const get = async (route, ip = '100.64.1.2') => { const res = await f.request(route, from(ip)); await res.arrayBuffer(); return res.status; };
   const tiles = '/api/sites/jezero/tiles?x=0&z=0&radius_m=64';
   for (let i = 0; i < 24; i++) assert.equal(await get(tiles), 200);
@@ -787,6 +788,7 @@ test('ground pages have their own count a minute; account streams are shared out
   assert.deepEqual([things.filter((status) => status === 200).length, things.at(-1)], [120, 429]);
   assert.equal(await get(tiles), 200, 'the ground still loads when the other reads of the minute are spent');
   assert.equal(await get('/api/sites/jezero/placements'), 200);
+  minute.mock.restore();
 
   const { token } = await f.signup('Streamer');
   const open = [];

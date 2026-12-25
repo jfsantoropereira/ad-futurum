@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   VOXEL_M, CHUNK_SIZE, CHUNK_VOLUME, CHUNK_WORLD_M, SDF_BAND_M, SDF_SCALE, LEGACY_VOXEL_M, LEGACY_CHUNK_WORLD_M,
@@ -9,6 +9,9 @@ import {
 } from './voxels.js';
 import { CELL_M, TILE_CELLS, createGround, GRADED, PAVED } from './ground.js';
 import { lattice, terrainProvider, testTerrain } from './sim/terrain.js';
+
+// Slumping stops after 60 ms of real time, finished or not. The clock stands still here, so that every slope is finished.
+beforeEach((t) => { t.mock.method(performance, 'now', () => 0); });
 
 const flat = () => createVoxelWorld((x, z) => 0);
 const icy = (height = () => 0) => createVoxelWorld({ heightAt: height, materialAt: () => 'ice' });

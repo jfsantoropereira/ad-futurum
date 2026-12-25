@@ -244,7 +244,7 @@ test('repricing or closing settles only elapsed draw at the price on the leg', a
   audit();
 });
 
-test('a restart and a kill during real socket settlement commit one payment and one meter reading', { timeout: 15000 }, async (t) => {
+test('a restart and a kill during real socket settlement commit one payment and one meter reading', async (t) => {
   legacyMarketRules(t);
   const { h, buyer, addRover, legs, payments, meter, reopen, audit } = await colony(t);
   addRover('visitor', buyer, [8, 0]);

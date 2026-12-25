@@ -11,7 +11,7 @@ import {
 } from '../design-input.js';
 import { designContent } from '../input.js';
 import { openStore } from '../storage.js';
-import { fixture, sample } from './fixture.js';
+import { buildAdf1, fixture, sample } from './fixture.js';
 
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
 
@@ -210,6 +210,7 @@ test('validateIncomingDesign and validateIncomingDesignAsync reject new adf/0 ve
   assert.equal(validateIncomingDesign(adf0Structure).stats.ok, true);
   assert.equal(validateIncomingDesign(adf0Machine).stats.ok, true);
   assert.equal(validateIncomingDesign(adf0OmittedKind).stats.ok, true);
+  await buildAdf1(adf1Vehicle);
   const v1 = await validateIncomingDesignAsync(adf1Vehicle);
   assert.equal(v1.stats.ok, true, v1.stats.errors.join('\n'));
 });
@@ -261,6 +262,8 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   }
 
   // New adf/1 vehicle validates and saves cleanly over HTTP and MCP.
+  const renamed = { ...adf1Vehicle, name: 'Stage2 Suspension Rover MCP' };
+  for (const design of [adf1Vehicle, renamed]) await buildAdf1(design);
   const v1HttpVal = await f.json('/api/designs/validate', { method: 'POST', body: { design: adf1Vehicle } }, 200);
   assert.equal(v1HttpVal.ok, true, JSON.stringify(v1HttpVal.errors));
   const v1HttpSave = await f.json('/api/designs', { method: 'POST', token, body: { design: adf1Vehicle } }, 200);
@@ -272,7 +275,7 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   assert.equal(v1McpVal.ok, true, JSON.stringify(v1McpVal.errors));
   const v1McpSave = await client.callTool({
     name: 'design_save',
-    arguments: { design: { ...adf1Vehicle, name: 'Stage2 Suspension Rover MCP' } },
+    arguments: { design: renamed },
   });
   assert.equal(v1McpSave.isError, undefined, JSON.stringify(v1McpSave));
   assert.equal(data(v1McpSave).stats.ok, true);
@@ -372,6 +375,7 @@ test('guide({topic:"design"}) documents mandatory adf/1 vehicles, suspension fie
   }
   assert.equal(adf1Templates.length, 4, `expected 4 adf/1 JSON templates, found ${adf1Templates.length}`);
   for (const template of adf1Templates) {
+    await buildAdf1(template);
     const result = await validateIncomingDesignAsync(template);
     assert.equal(result.stats.ok, true, `template "${template.name}" failed validation: ${result.stats.errors.join('; ')}`);
   }

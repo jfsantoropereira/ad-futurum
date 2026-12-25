@@ -88,14 +88,15 @@ test('adding pieces one at a time: the plot is refused 409 plot_full like mass, 
   const each = [];
   let last;
   for (let i = 0; i < 240; i++) {
-    const started = performance.now();
+    const started = process.threadCpuUsage();
     last = await game.setCargo(loader, small[i % small.length], { add: 1 });
-    each.push(performance.now() - started);
+    const { user, system } = process.threadCpuUsage(started);
+    each.push((user + system) / 1000);
   }
   assert.equal(last.plot.placed, 240);
   const sorted = each.toSorted((a, b) => a - b);
   t.diagnostic(`240-piece hold: ${each.length} adds, ${last.plot.placed} placed, mean ${(each.reduce((a, b) => a + b) / each.length).toFixed(1)} ms, median ${sorted[sorted.length >> 1].toFixed(1)} ms, worst ${sorted.at(-1).toFixed(1)} ms`);
-  assert.ok(sorted[sorted.length >> 1] < 100, 'an add takes under 100 ms (median)');
+  assert.ok(sorted[sorted.length >> 1] < 100, 'an add takes under 100 ms of CPU (median)');
 });
 
 test('a hold that already exceeds its plot keeps its pieces, is marked, and takes nothing more', async (t) => {

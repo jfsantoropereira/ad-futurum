@@ -90,10 +90,13 @@ if (livePlan) {
   writeSync(1, JSON.stringify({ epoch: world.epoch, start: world.get('rover').thing.plan.find(({ kind }) => kind === 'drive').t0 }) + '\n');
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
+let announce = process.argv.includes('--announce');
 while (t < until) {
   t += 41;
   while (world.runTurn()) { /* keep going */ }
   store.stageTransaction(() => store.stage.runtime(t, t));
+  if (announce) writeSync(1, 'stepping\n');
+  announce = false;
 }
 // Past the point the test compares at: idle until killed.
 setInterval(() => {}, 1000);
