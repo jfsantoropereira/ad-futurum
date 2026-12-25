@@ -56,7 +56,10 @@ const DEFAULT_WAKE_SWEEP_MS = 5000;
 const WAKE_BACKOFF_MS = 2000;
 const WAKE_BACKOFF_CAP_MS = 60_000;
 const WORKER_RECONNECT_BASE_MS = 1000;
-const WORKER_RECONNECT_CAP_MS = 15_000;
+const WORKER_RECONNECT_CAP_MS = 5_000; // machines stand still until the next try
+const WORKER_HANDSHAKE_MS = 10_000;
+// Bubbles opened at once when many machines wait for a worker, so that its return is not a stampede.
+const WAKES_AT_ONCE = 4;
 const RAD_TO_DEG = 180 / Math.PI;
 // Proving-ground bubbles (server/v3/proving.js): their id is also their pose "site" and their one
 // machine's id. They never touch the world: no settlement, no meter, no voxels or things.
@@ -364,6 +367,9 @@ export function createPhysicsBridge({
   // machine_id -> the `adf/1` program step its bubble is driving (world.v3.registerPhysicsDriver):
   // { machineId, key, siteId, action, legs, leg, status: 'waking' | 'active' | 'pending', dispatches, dispatchedAt }
   const programGoals = new Map();
+  // Program steps waiting their turn to be sent to a worker (wakePending), and how many are on their way.
+  const wakeQueue = new Set();
+  let wakers = 0;
   // bubble_id -> timer that hibernates it once none of its machines runs a program step
   const parkTimers = new Map();
   let detachProgramDriver = null;
@@ -377,6 +383,7 @@ export function createPhysicsBridge({
 
   let closed = false;
   let sweepTimer = null;
+  let sweptAt = -Infinity;
   let wakeTimer = null;
 
   function authHeaders() {
@@ -414,21 +421,24 @@ export function createPhysicsBridge({
   // Worker registry & RPC transport
   // ------------------------------------------------------------------
 
+  // No word from the worker: whatever was asked of it, it may still be running what it ran.
+  const unanswered = (message) => Object.assign(new Error(message), { unanswered: true });
+
   function sendRpc(workerEntry, msg, timeoutMs = 8000) {
     if (workerEntry.adapter) {
       return Promise.resolve(workerEntry.adapter.rpc(msg));
     }
     if (!workerEntry.ws || workerEntry.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error(`worker ${workerEntry.worker_id} is not connected`));
+      return Promise.reject(unanswered(`worker ${workerEntry.worker_id} is not connected`));
     }
     const req_id = msg.req_id || randomUUID();
     const payload = { ...msg, req_id };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpc.delete(req_id);
-        reject(new Error(`worker RPC timeout (${msg.type}) on ${workerEntry.worker_id}`));
+        reject(unanswered(`worker RPC timeout (${msg.type}) on ${workerEntry.worker_id}`));
       }, timeoutMs);
-      pendingRpc.set(req_id, { resolve, reject, timer });
+      pendingRpc.set(req_id, { resolve, reject, timer, worker: workerEntry });
       workerEntry.ws.send(JSON.stringify(payload));
     });
   }
@@ -436,8 +446,9 @@ export function createPhysicsBridge({
   function connectWorkerPoseSocket(workerEntry) {
     if (workerEntry.adapter || workerEntry.poseWs || !workerEntry.endpoints?.pose || closed) return;
     const poseUrl = `${workerEntry.endpoints.pose}/*`;
-    const ws = new WebSocket(poseUrl, { headers: authHeaders(), perMessageDeflate: false });
+    const ws = new WebSocket(poseUrl, { headers: authHeaders(), perMessageDeflate: false, handshakeTimeout: WORKER_HANDSHAKE_MS });
     workerEntry.poseWs = ws;
+    ws.on('open', () => { workerEntry.poseAttempt = 0; });
     ws.on('message', (data) => {
       try {
         const msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8'));
@@ -447,11 +458,123 @@ export function createPhysicsBridge({
       } catch { /* ignore malformed pose frame */ }
     });
     ws.on('close', () => {
-      if (workerEntry.poseWs === ws) workerEntry.poseWs = null;
+      if (workerEntry.poseWs !== ws) return;
+      workerEntry.poseWs = null;
+      // With the control socket still up no hello will come to open this one again.
+      if (closed || workerEntry.ws?.readyState !== WebSocket.OPEN || !(workerReconnectBaseMs > 0)) return;
+      const timer = setTimeout(() => {
+        if (workerEntry.status === 'online') connectWorkerPoseSocket(workerEntry);
+      }, reconnectDelay(workerEntry.poseAttempt++));
+      timer.unref?.();
     });
-    ws.on('error', () => {
-      if (workerEntry.poseWs === ws) workerEntry.poseWs = null;
-    });
+    ws.on('error', () => { /* 'close' follows */ });
+  }
+
+  // ---- Losing a worker, and getting its machines going again --------------------
+
+  /**
+   * The worker may still be running this bubble, so nobody else may have its machines. That ends in two ways
+   * only: the worker answers that it has stopped the bubble or does not have it (`reclaim`), or another process
+   * says hello at its address, so the one that ran it is gone. A worker that never returns keeps its machines.
+   * So a machine is never rebuilt elsewhere while its old worker may be running it, with one exception that no
+   * answer can rule out: an open sent just before the loss and read only after "does not have it". That bubble
+   * is stopped at its first receipt (`stopLateOpen`).
+   */
+  function hold(w, bubbleId, machineIds) {
+    w.held.set(bubbleId, [...machineIds]);
+  }
+
+  const outOfReach = () => new Error('no_online_physics_worker: the worker that had it is out of reach and may still run it');
+
+  /** Whether any of these machines may still be running on a worker that is out of reach. */
+  function isHeld(machineIds, bubbleId = null) {
+    return [...workers.values()].some((w) => w.held.has(bubbleId)
+      || [...w.held.values()].some((held) => machineIds.some((id) => held.includes(id))));
+  }
+
+  /** Stop a bubble whose open this server gave up on, if the worker read it after all. True when that is what `bid` is. */
+  function stopLateOpen(w, bid) {
+    const b = bubbles.get(bid);
+    if (!w.unansweredOpens.has(bid) || w.held.has(bid) || openingBubbles.get(bid)?.worker_id === w.worker_id
+      || (b?.worker_id === w.worker_id && b.status === 'active')) return false;
+    sendRpc(w, { type: 'bubble_hibernate', bubble_id: bid }).catch(() => { /* its next receipt asks again */ });
+    return true;
+  }
+
+  /** Whether there is any use in waking this machine now: some worker is up, and none out of reach may still run it. */
+  function canWake(machineId, arch = null) {
+    return [...workers.values()].some((w) => w.status === 'online' && (!arch || w.arch === arch)) && !isHeld([machineId]);
+  }
+
+  /**
+   * These bubbles (all of the worker's, by default) can no longer be followed: put them down, to be
+   * rebuilt from the world, where every machine stands as it was last settled. The program steps
+   * they were driving wait to be sent out again, and controllers are told to come back.
+   */
+  function loseBubbles(w, lost = [...bubbles.values()].filter((b) => b.worker_id === w.worker_id && b.status === 'active')) {
+    for (const b of lost) {
+      b.status = 'hibernated';
+      b.resync = true;
+      b.snapshot = null;
+      hold(w, b.bubble_id, b.machines);
+      for (const id of b.machines) {
+        for (const h of [...(activeCtrlHandles.get(id) ?? [])]) if (h.worker_id === w.worker_id) h.terminate('worker_lost');
+        const goal = programGoals.get(id);
+        if (goal?.status === 'active') Object.assign(goal, { status: 'pending', next_wake_ms: 0 });
+      }
+      events.emit('bubble_hibernated', b);
+    }
+  }
+
+  /** A bubble that has gone wrong on a worker still in reach: end it there and build it again, more slowly each time. */
+  function restartBubble(w, b) {
+    loseBubbles(w, [b]);
+    for (const id of b.machines) {
+      const goal = programGoals.get(id);
+      if (goal?.status === 'pending') goal.next_wake_ms = now() + wakeBackoff(goal.wake_failures = (goal.wake_failures ?? 0) + 1);
+    }
+    reclaim(w);
+  }
+
+  /** Have a worker that is back stop what it was still running for us, then send its machines on. */
+  async function reclaim(w) {
+    if (w.reclaiming || !w.held.size) return;
+    w.reclaiming = true;
+    try {
+      await Promise.all([...w.held.keys()].map(async (bid) => {
+        const reply = await sendRpc(w, { type: 'bubble_hibernate', bubble_id: bid }).catch(() => null);
+        if (!reply) return; // asked again at the next sweep
+        w.held.delete(bid);
+        // Its last receipt counts only if it follows on from the last one settled: then nothing was lost.
+        const b = bubbles.get(bid);
+        if (reply.final_checkpoint && b?.worker_id === w.worker_id && b.status === 'hibernated') {
+          try { handleCheckpoint(reply.final_checkpoint, { worker: w, bubble: b }); } catch (err) { events.emit('checkpoint_error', { bubble_id: bid, error: err }); }
+        }
+      }));
+    } finally {
+      w.reclaiming = false;
+    }
+    wakePending();
+  }
+
+  /** Send out the program steps that wait for a worker, a few at a time. */
+  function wakePending() {
+    for (const goal of programGoals.values()) if (goal.status === 'pending' && (goal.next_wake_ms ?? 0) <= now()) wakeQueue.add(goal);
+    while (wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
+  }
+
+  async function runWaker() {
+    wakers++;
+    try {
+      while (wakeQueue.size && !closed) {
+        const [goal] = wakeQueue;
+        wakeQueue.delete(goal);
+        if (programGoals.get(goal.machineId) !== goal || goal.status !== 'pending') continue;
+        if (canWake(goal.machineId, bubbles.get(machineToBubble.get(goal.machineId))?.arch)) await dispatchProgramGoal(goal);
+      }
+    } finally {
+      wakers--;
+    }
   }
 
   function handleWorkerMessage(workerEntry, msg) {
@@ -473,6 +596,9 @@ export function createPhysicsBridge({
     switch (msg.type) {
       case 'worker_hello': {
         if (msg.worker_id && msg.worker_id !== workerEntry.worker_id) {
+          // Another process: whatever the one before it was running went with it.
+          workerEntry.held.clear();
+          workerEntry.unansweredOpens.clear();
           workers.delete(workerEntry.worker_id);
           workerEntry.worker_id = msg.worker_id;
           workers.set(workerEntry.worker_id, workerEntry);
@@ -486,7 +612,9 @@ export function createPhysicsBridge({
         workerEntry.reconnectAttempt = 0;
         connectWorkerPoseSocket(workerEntry);
         events.emit('worker_online', workerEntry);
-        for (const goal of programGoals.values()) if (goal.status === 'pending') dispatchProgramGoal(goal);
+        for (const goal of programGoals.values()) if (goal.status === 'pending') goal.next_wake_ms = 0;
+        reclaim(workerEntry);
+        wakePending();
         break;
       }
       case 'worker_heartbeat': {
@@ -499,6 +627,7 @@ export function createPhysicsBridge({
         break;
       }
       case 'bubble_checkpoint': {
+        if (stopLateOpen(workerEntry, msg.bubble_id)) break;
         try {
           handleCheckpoint(msg, { worker: workerEntry });
         } catch (err) {
@@ -508,6 +637,12 @@ export function createPhysicsBridge({
       }
       case 'bubble_error': {
         events.emit('bubble_error', msg);
+        if (msg.req_id) break; // the answer to a request given up on: it says nothing about the bubble
+        // Not an answer to anything: the bubble has stopped by itself, perhaps before its open was answered.
+        const opening = openingBubbles.get(msg.bubble_id);
+        if (opening?.worker_id === workerEntry.worker_id) opening.stopped = String(msg.error);
+        const b = bubbles.get(msg.bubble_id);
+        if (b?.worker_id === workerEntry.worker_id && b.status === 'active') restartBubble(workerEntry, b);
         break;
       }
       default:
@@ -515,12 +650,13 @@ export function createPhysicsBridge({
     }
   }
 
+  const reconnectDelay = (attempt) => Math.min(Math.max(workerReconnectBaseMs, workerReconnectCapMs), workerReconnectBaseMs * (2 ** Math.min(20, attempt)));
+  const wakeBackoff = (failures) => Math.min(WAKE_BACKOFF_CAP_MS, WAKE_BACKOFF_MS * 2 ** Math.min(10, failures - 1));
+
   function scheduleWorkerReconnect(entry) {
     if (closed || !entry.url || entry.adapter || entry.reconnectTimer) return;
     if (!(workerReconnectBaseMs > 0)) return;
-    const cap = Math.max(workerReconnectBaseMs, workerReconnectCapMs);
-    const delay = Math.min(cap, workerReconnectBaseMs * (2 ** entry.reconnectAttempt));
-    entry.reconnectAttempt += 1;
+    const delay = reconnectDelay(entry.reconnectAttempt++);
     const timer = setTimeout(() => {
       if (entry.reconnectTimer === timer) entry.reconnectTimer = null;
       if (closed || entry.ws) return;
@@ -539,7 +675,7 @@ export function createPhysicsBridge({
       clearTimeout(entry.reconnectTimer);
       entry.reconnectTimer = null;
     }
-    const ws = new WebSocket(entry.url, { headers: authHeaders(), perMessageDeflate: false });
+    const ws = new WebSocket(entry.url, { headers: authHeaders(), perMessageDeflate: false, handshakeTimeout: WORKER_HANDSHAKE_MS });
     entry.ws = ws;
     ws.on('open', () => {
       if (entry.ws !== ws) return;
@@ -560,6 +696,13 @@ export function createPhysicsBridge({
       if (entry.poseWs) {
         try { entry.poseWs.close(); } catch { /* ignore */ }
         entry.poseWs = null;
+      }
+      loseBubbles(entry);
+      for (const [reqId, pending] of pendingRpc) {
+        if (pending.worker !== entry) continue;
+        pendingRpc.delete(reqId);
+        clearTimeout(pending.timer);
+        pending.reject(unanswered(`worker ${entry.worker_id} is not connected`));
       }
       onSettled?.();
       scheduleWorkerReconnect(entry);
@@ -594,6 +737,13 @@ export function createPhysicsBridge({
       poseWs: null,
       reconnectTimer: null,
       reconnectAttempt: 0,
+      poseAttempt: 0,
+      // bubble_id -> machine ids it may still be running though this server lost sight of them
+      held: new Map(),
+      // bubble ids asked of it and never answered for (stopLateOpen)
+      unansweredOpens: new Set(),
+      reclaiming: false,
+      opening: 0,
       adapter: cfg.adapter || null,
       readyPromise: null,
     };
@@ -631,7 +781,7 @@ export function createPhysicsBridge({
     if (!w.adapter && heartbeatTimeoutMs > 0 && t - w.last_heartbeat_ms > heartbeatTimeoutMs) {
       return false;
     }
-    return w.active_bubbles < w.capacity;
+    return w.active_bubbles + w.opening < w.capacity;
   }
 
   /**
@@ -652,8 +802,8 @@ export function createPhysicsBridge({
     const preferred = preferWorkerId ? candidates.find((w) => w.worker_id === preferWorkerId) : null;
     if (preferred) return preferred;
     candidates.sort((a, b) => {
-      const loadA = a.active_bubbles / a.capacity;
-      const loadB = b.active_bubbles / b.capacity;
+      const loadA = (a.active_bubbles + a.opening) / a.capacity;
+      const loadB = (b.active_bubbles + b.opening) / b.capacity;
       if (Math.abs(loadA - loadB) > 1e-6) return loadA - loadB;
       return (a.latency_ms ?? 0) - (b.latency_ms ?? 0);
     });
@@ -862,6 +1012,8 @@ export function createPhysicsBridge({
           : 'no_online_physics_worker'
       );
     }
+    const asked = machines.length > 0 ? machines.map((m) => (typeof m === 'string' ? m : m.id)) : existing?.machines ?? [];
+    if (isHeld(asked, bid)) throw outOfReach();
 
     // A bubble whose worker state diverged from the world (a refused checkpoint), whose
     // machine membership changed, or that has no snapshot to restore is rebuilt from
@@ -922,13 +1074,24 @@ export function createPhysicsBridge({
     // Receipts can race the bubble_opened reply; hold them until the bubble is registered.
     openingBubbles.set(bid, { worker_id: worker.worker_id, restored, buffered: [] });
     let reply;
+    worker.opening += 1;
     try {
-      reply = await sendRpc(worker, openMsg);
+      reply = await sendRpc(worker, openMsg).finally(() => { worker.opening -= 1; });
       if (reply.arch && reply.arch !== worker.arch) {
         throw new Error(`worker_arch_mismatch: expected ${worker.arch}, got ${reply.arch}`);
       }
+      const { stopped } = openingBubbles.get(bid) ?? {};
+      if (stopped !== undefined) throw Object.assign(new Error(`bubble stopped as it opened: ${stopped}`), { stopped: true });
     } catch (err) {
       openingBubbles.delete(bid);
+      // Sent, but never answered: the worker may have opened it all the same. Or it did, and the bubble has
+      // stopped: the worker keeps a dead one until told to drop it, and would answer the next open with it.
+      if (err.unanswered || err.stopped) {
+        hold(worker, bid, machineSpecs.map((m) => m.id));
+        if (existing) existing.resync = true; // (it may have run on from the snapshot)
+      }
+      if (err.unanswered) worker.unansweredOpens.add(bid);
+      if (err.stopped) reclaim(worker);
       if (restored && existing && bubbles.get(bid) === existing && existing.status === 'hibernated'
         && existing.snapshot?.machines && existing.soil_adjust_target?.size) {
         const appliedIds = applySoilTargetsToSnapshot(existing, existing.soil_adjust_target);
@@ -944,6 +1107,7 @@ export function createPhysicsBridge({
       }
       throw err;
     }
+    worker.unansweredOpens.delete(bid);
     const openingState = openingBubbles.get(bid);
     const buffered = openingState?.buffered ?? [];
     openingBubbles.delete(bid);
@@ -953,7 +1117,9 @@ export function createPhysicsBridge({
       // Every machine in this open was detached while bubble_open was in flight: shut down the
       // worker's bubble directly without touching bubbles, machineToBubble, or buffered receipts,
       // so a newer destination binding cannot be overwritten or erased.
-      await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bid }).catch(() => {});
+      // (Held meanwhile, and until the worker is back if it never answers: they may be wanted elsewhere already.)
+      hold(worker, bid, [...staleIds]);
+      await sendRpc(worker, { type: 'bubble_hibernate', bubble_id: bid }).then(() => worker.held.delete(bid), (err) => { if (!err.unanswered) worker.held.delete(bid); });
       if (existing && bubbles.get(bid) === existing && existing.machines.every((id) => staleIds.has(id))) {
         for (const id of existing.machines) {
           if (machineToBubble.get(id) === bid) machineToBubble.delete(id);
@@ -1206,6 +1372,7 @@ export function createPhysicsBridge({
             handleCheckpoint(reply.final_checkpoint, { worker, bubble: entry });
           }
         } catch (err) {
+          if (err.unanswered) hold(worker, bubbleId, entry.machines);
           events.emit('bubble_error', { bubble_id: bubbleId, error: String(err?.message ?? err) });
         }
       }
@@ -1696,6 +1863,8 @@ export function createPhysicsBridge({
         return b;
       }
       if (b && b.status === 'hibernated') {
+        // Asked before any merge: that puts the running bubble down first, and it could not be opened again.
+        if (isHeld(b.machines, b.bubble_id)) throw outOfReach();
         // Waking next to a running bubble: join it rather than ghost through its machines.
         const target = opts.bubbleId ? null : mergeTargetFor(b.site, memberPoints(b), b.machines.length, b.bubble_id);
         if (target) return mergeBubbles(target, [b]);
@@ -1707,6 +1876,8 @@ export function createPhysicsBridge({
         return openBubble({ bubbleId: b.bubble_id, site: b.site, arch: b.arch });
       }
     }
+    // Before any terrain is worked out for it, and before it is merged into a running bubble (as above).
+    if (!canWake(machineId, opts.arch)) throw new Error('no_online_physics_worker');
     const spec = buildMachineOpenSpec({ id: machineId, ...opts });
     const site = opts.site || spec.site || 'jezero';
     if (!opts.bubbleId && !opts.center && opts.terrain === undefined) {
@@ -1761,6 +1932,18 @@ export function createPhysicsBridge({
    */
   function sweepStalledBubbles(t = now()) {
     if (closed) return [];
+    // (Not when this process itself has just been held up: what the workers said meanwhile is still unread.)
+    const listening = t - sweptAt < heartbeatTimeoutMs / 2;
+    sweptAt = t;
+    for (const w of workers.values()) {
+      if (w.ws?.readyState !== WebSocket.OPEN) continue;
+      if (listening && t - w.last_heartbeat_ms > heartbeatTimeoutMs) {
+        // Open, but nothing comes through it any more: closing it here is what starts the way back.
+        w.ws.terminate();
+        continue;
+      }
+      reclaim(w);
+    }
     const woken = [];
     for (const goal of [...programGoals.values()]) {
       const st = blockStates.get(goal.machineId);
@@ -1776,19 +1959,21 @@ export function createPhysicsBridge({
       const b = bubbles.get(machineToBubble.get(goal.machineId));
       if (b?.reshaping || b?.recentering) continue;
       if (goal.status === 'active' && b?.status === 'active') continue;
-      if ((goal.next_wake_ms ?? 0) > t) continue;
+      if ((goal.next_wake_ms ?? 0) > t || !canWake(goal.machineId, b?.arch)) continue;
       // Set before the dispatch, so a wake that hangs is not stacked by the next sweep.
       goal.next_wake_ms = t + Math.min(WAKE_BACKOFF_CAP_MS, WAKE_BACKOFF_MS * 2 ** Math.min(10, goal.wake_failures ?? 0));
       woken.push(goal.machineId);
       events.emit('program_step', { machine_id: goal.machineId, key: goal.key, action: goal.action, phase: 'rewake', bubble_status: b?.status ?? null });
-      dispatchProgramGoal(goal);
+      goal.status = 'pending';
+      wakeQueue.add(goal);
     }
+    while (wakers < WAKES_AT_ONCE && wakeQueue.size) runWaker();
     for (const [mid, ctl] of machineControl) {
       if (ctl.pending || !codeDriven(mid) || programGoals.has(mid) || pendingWakes.has(mid) || blockStates.get(mid)?.blocked) continue;
       const b = bubbles.get(machineToBubble.get(mid));
       // Hibernated under it, or left unbound by a rebuild that failed to open (a split).
       if (b && (b.status !== 'hibernated' || b.reshaping || b.recentering)) continue;
-      if ((ctl.next_wake_ms ?? 0) > t) continue;
+      if ((ctl.next_wake_ms ?? 0) > t || !canWake(mid, b?.arch)) continue;
       ctl.wake_failures = (ctl.wake_failures ?? 0) + 1;
       ctl.next_wake_ms = t + Math.min(WAKE_BACKOFF_CAP_MS, WAKE_BACKOFF_MS * 2 ** Math.min(10, ctl.wake_failures - 1));
       woken.push(mid);
@@ -1797,7 +1982,7 @@ export function createPhysicsBridge({
     for (const [mid, handles] of activeCtrlHandles) {
       if (!handles.size || programGoals.has(mid) || pendingWakes.has(mid) || blockStates.get(mid)?.blocked) continue;
       const b = bubbles.get(machineToBubble.get(mid));
-      if (!b || b.status !== 'hibernated' || b.reshaping || b.recentering) continue;
+      if (!b || b.status !== 'hibernated' || b.reshaping || b.recentering || !canWake(mid, b.arch)) continue;
       woken.push(mid);
       wakeMachine(mid).catch((err) => events.emit('bubble_error', { bubble_id: b?.bubble_id ?? null, machine_id: mid, error: `rewake_failed: ${String(err?.message ?? err)}` }));
     }
@@ -1875,6 +2060,9 @@ export function createPhysicsBridge({
     const seqCheck = validateCheckpointSequence(prev, msg);
     if (!seqCheck.ok) {
       events.emit('checkpoint_error', { bubble_id: msg.bubble_id, error: 'sequence_violation', errors: seqCheck.errors });
+      // A receipt is missing, so no later one can follow on: nothing this bubble does would ever settle
+      // again. (The same receipt twice is no such gap.)
+      if (worker?.ws && bubble.status === 'active' && msg.final_state_hash !== prev.final_state_hash) restartBubble(worker, bubble);
       return refuseReceipt('sequence_violation', seqCheck.errors);
     }
     // In sequence from the bubble's current worker: its code-control state is true whether or
@@ -2889,7 +3077,7 @@ export function createPhysicsBridge({
       if (programGoals.get(id) === goal && goal.dispatches === token) {
         goal.status = 'pending';
         goal.wake_failures = (goal.wake_failures ?? 0) + 1;
-        goal.next_wake_ms = now() + Math.min(WAKE_BACKOFF_CAP_MS, WAKE_BACKOFF_MS * 2 ** Math.min(10, goal.wake_failures - 1));
+        goal.next_wake_ms = now() + wakeBackoff(goal.wake_failures);
       }
       events.emit('program_error', { machine_id: id, key: goal.key, error: String(err?.message ?? err) });
     }
