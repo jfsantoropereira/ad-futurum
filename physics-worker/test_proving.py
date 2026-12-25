@@ -41,6 +41,7 @@ from bubble import PhysicsBubble  # noqa: E402
 # How long one run of the course may take, and what a live bubble must keep up while runs go on beside it.
 RUN_BUDGET_MS = 2000.0
 LIVE_MIN_HZ = 25.0
+STEP_MIN_HZ = 150.0
 
 
 def _queued_ms() -> float:
@@ -302,6 +303,18 @@ class TestProvingEngine(unittest.TestCase):
         self.assertGreater(frames[-1]["pos"][2], frames[0]["pos"][2] + 3.0)
         self.assertAlmostEqual(frames[-1]["pos"][0], -6.0, delta=0.5)
         self.assertGreater(r["checks"]["boulders_moguls"]["distance_m"], 3.0)
+
+
+class TestStepRate(unittest.TestCase):
+    def test_a_bubble_steps_many_times_faster_than_real_time(self) -> None:
+        """A paced bubble shows 50 ticks a second until its steps are thirty times slower: this is the room it has."""
+        b = PhysicsBubble("pace", "jezero", [{"id": "rover", "pos": [0, 0], "waypoint": [12, 0]}])
+        queued, start = _queued_ms(), time.perf_counter()
+        for _ in range(300):
+            b.step_control_tick()
+        own_s = time.perf_counter() - start - (_queued_ms() - queued) / 1000.0
+        # About 1,500 a second as measured, and the limit is a tenth of that.
+        self.assertGreater(300 / own_s, STEP_MIN_HZ)
 
 
 class TestPoseTelemetry(unittest.TestCase):
