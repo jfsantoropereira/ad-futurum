@@ -46,6 +46,7 @@ function run({ ms, rate, rtt = 150, stopAt = Infinity, busy = () => false }) {
       wire[0].left -= took;
       if (wire[0].left === 0) air.push({ at: t + rtt / 2, text: wire.shift().text });
     }
+    if (!wire.length) budget = 0; // an idle moment is not saved up for later
     while (rate(t) > 0 && air.length && air[0].at <= t) inbox.push(air.shift().text);
     while (rate(t) > 0 && back.length && back[0].at <= t) feed.answer(back.shift().n);
     while (!busy(t) && inbox.length) {
@@ -78,6 +79,14 @@ test('poses are fresh again soon after a stall, a slow-down and a page that was 
   assert.ok(p95(slower.from(6000, 9000)) < 650);
   const busy = run({ ms: 25_000, rate: () => 200, busy: (t) => t < 1500 });
   assert.ok(p95(busy.from(16_000, 25_000)) < 650, 'a late first answer is not taken for the delay of the link for good');
+});
+
+test('a stall while the delay is measured again is not taken for a longer delay', () => {
+  // About every 10 s on a full link, for one round trip: the starts are close enough together to hit it.
+  for (let start = 10_300; start <= 10_800; start += 50) {
+    const { from } = run({ ms: start + 9000, rate: (t) => (t >= start && t < start + 3000 ? 0 : 200) });
+    assert.ok(p95(from(start + 6000, start + 9000)) < 650, `stall at ${start} ms: ${p95(from(start + 6000, start + 9000))} ms`);
+  }
 });
 
 test('a waiting frame goes only when every machine in it has a newer one', () => {

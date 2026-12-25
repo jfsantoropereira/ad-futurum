@@ -124,7 +124,9 @@ export function createPoseFeed(ws, now = () => performance.now()) {
     }
     if (before) {
       // Only the delay was in question: carry on at the same bytes per ms. (A slower link shows in the next answers.)
-      window = Math.max(WINDOW_MIN, (before.window * (delayMs + QUEUE_MS)) / (before.delayMs + QUEUE_MS));
+      // Never more than before: a stall or a busy page just now looks like a longer delay, and a window that is
+      // too large shrinks only once it is full.
+      window = Math.max(WINDOW_MIN, Math.min(before.window, (before.window * (delayMs + QUEUE_MS)) / (before.delayMs + QUEUE_MS)));
       before = null;
       held = false;
       return;
