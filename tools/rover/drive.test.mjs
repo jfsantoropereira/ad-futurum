@@ -10,7 +10,7 @@ import { computeDesign, expandParts } from '../../shared/design.js';
 import { skidCommand, steerLayout, wheelSteerAngle } from '../../client/src/scenes/mars/rover/model.js';
 import { createSimulation, initPhysics, makeEquipment, prepareParts, STEP } from '../../client/src/scenes/mars/rover/physics.js';
 
-const load = (file) => JSON.parse(readFileSync(new URL(`../../content/season0/${file}.json`, import.meta.url)));
+const load = (file) => JSON.parse(readFileSync(new URL(`../../server/test/fixtures/adf0/${file}.json`, import.meta.url)));
 const flat = { heightAt: () => 0, materialAt: () => 'regolith', sampleGrid: (_x, _z, _n, _c, out) => out.fill(0), onChange: () => () => {} };
 const skid = (design) => ({ ...design, parts: design.parts.map((p) => (p.type === 'wheel' ? { ...p, steer: false } : p)) });
 

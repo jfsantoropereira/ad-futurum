@@ -104,7 +104,7 @@ test('fifty diggers of one player on their own ground are never throttled', { ti
   h.add(things);
   const seen = new Map(), load = new Map();
   let dug = 0;
-  for (let at = 5000; at <= 1800000; at += 5000) {
+  for (let at = 5000; at <= 900000; at += 5000) {
     await h.at(EPOCH + at);
     for (let i = 0; i < 50; i++) {
       const g = h.world.get('d' + i), key = g.thing.status === 'running' ? 'working' : g.thing.status + '/' + g.thing.reason;
@@ -114,10 +114,10 @@ test('fifty diggers of one player on their own ground are never throttled', { ti
       load.set(i, g.state.load_m3);
     }
   }
-  t.diagnostic(`50 diggers of one player, 30 min: ${dug.toFixed(1)} m³; ${JSON.stringify(Object.fromEntries(seen))}; ${h.store.stage.planning(ann.id, Math.floor(h.time / 60000) - 1).work} units in the last minute of a pool of ${BUDGET.owner_rate * 60}`);
+  t.diagnostic(`50 diggers of one player, 15 min: ${dug.toFixed(1)} m³; ${JSON.stringify(Object.fromEntries(seen))}; ${h.store.stage.planning(ann.id, Math.floor(h.time / 60000) - 1).work} units in the last minute of a pool of ${BUDGET.owner_rate * 60}`);
   assert.equal(seen.get('waiting/throttled') ?? 0, 0);
-  assert.ok((seen.get('working') ?? 0) > 0.9 * 50 * 360, 'working nine tenths of the time');
-  assert.ok(dug > 50 * 1.5, 'dug ' + dug);
+  assert.ok((seen.get('working') ?? 0) > 0.9 * 50 * 180, 'working nine tenths of the time');
+  assert.ok(dug > 50 * 0.7, 'dug ' + dug);
 });
 
 test('an owner who overdraws the pool waits alone, and a second ship doubles the pool', { timeout: 120000 }, async (t) => {

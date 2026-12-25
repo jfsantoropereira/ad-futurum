@@ -62,8 +62,10 @@ function inspectUsdzZip(bytes) {
 let cachedEval = null;
 async function getEvaluatedRover() {
   if (!cachedEval) {
-    cachedEval = await evaluateAdf1WithCad(makeSixLinkRoverAdf1());
-    assert.equal(cachedEval.ok, true, cachedEval.errors?.join('; '));
+    // (The kernel's cold start counts against the 5 s default.)
+    const evaluated = await evaluateAdf1WithCad(makeSixLinkRoverAdf1(), { timeoutMs: 120000 });
+    assert.equal(evaluated.ok, true, evaluated.errors?.join('; '));
+    cachedEval = evaluated;
   }
   return cachedEval;
 }
@@ -268,7 +270,7 @@ describe('Orch 1: Pure-JS Robotics & Isaac Sim Exporters (MJCF, USDA/USDZ, URDF,
     const designId = 'abcdef012345';
 
     const app = express();
-    const reads = makeReadBudget();
+    const reads = makeReadBudget({ clock: () => 0 });   // a busy host must not spend the budget
     const mockGame = {
       get(id, _caller, run) {
         assert.equal(id, designId);

@@ -172,64 +172,41 @@ test('tools/list types every argument, declares the required ones and shows each
     { error: 'bad_input', field: 'open', reason: 'expected boolean, received string' });
   assert.deepEqual((await call('market_post', { kind: 'sell', price_J: '5' })).structuredContent,
     { error: 'bad_input', field: 'price_J', reason: 'expected number, received string' });
+
+  await t.test('a reply is sent once, as JSON text; a refusal keeps its data', async () => {
+    for (const [name, args] of [['site_balances', { site: 'jezero' }], ['machine_get', { id: 'ada-bank' }], ['ships_list', {}], ['market_list', { site: 'jezero', book: 'offers' }]]) {
+      const reply = await call(name, args);
+      assert.ok(!reply.isError, name);
+      assert.equal(reply.structuredContent, undefined, name);
+      assert.deepEqual(reply.content.map(({ type }) => type), ['text'], name);
+      assert.equal(typeof JSON.parse(reply.content[0].text), 'object', name);
+    }
+    assert.deepEqual((await call('machine_get', { id: 'nobody' })).structuredContent, { error: 'not_found' });
+  });
+
+  await t.test('tools/list agrees with the handlers on whole joules, floors and cursors, and stays plain for strict clients', async () => {
+    const about = Object.fromEntries(tools.map(({ name, inputSchema }) => [name, inputSchema]));
+    const post = about.market_post.properties, take = about.market_take.properties;
+    for (const [tool, name] of [['market_post', 'J'], ['market_take', 'J'], ['redeem', 'J'], ['market_post', 'max_sols'], ['market_post', 'repay_J'], ['market_take', 'sols']]) {
+      const shown = about[tool].properties[name];
+      assert.deepEqual([shown.type, shown.minimum], ['integer', 1], tool + '.' + name);
+    }
+    assert.equal(take.to_fraction.minimum, 0.05);
+    assert.ok(post.kind.enum.includes('energy_sell'));
+    // No `type` holds a list, and nothing is a $ref: some tool bridges take neither.
+    const walk = (node, path) => {
+      if (Array.isArray(node)) return node.forEach((child, i) => walk(child, path + '[' + i + ']'));
+      if (node === null || typeof node !== 'object') return;
+      assert.ok(!Array.isArray(node.type), 'a list of types at ' + path);
+      assert.equal(node.$ref, undefined, '$ref at ' + path);
+      for (const [key, child] of Object.entries(node)) walk(child, path + '.' + key);
+    };
+    for (const [name, schema] of Object.entries(about)) walk(schema, name);
+    // A last page's `after: null` handed back is the first page again, not a refusal.
+    for (const book of ['holdings', 'sockets', 'offers']) {
+      const reply = await call('market_list', { site: 'jezero', book, after: null });
+      assert.ok(!reply.isError, book + ': ' + reply.content[0].text);
+    }
+  });
 });
 
-test('tool descriptions say what the playtest found missing or wrong', async (t) => {
-  const { client } = await openServer(t);
-  const { tools } = await client.listTools();
-  const about = Object.fromEntries(tools.map(({ name, description, inputSchema }) => [name, { description, properties: inputSchema.properties }]));
-  // B3: locked/launched/landed ships report ship_in_transit, ship_landed, or launch_cooldown.
-  assert.match(about.manifest_add.description, /ship_in_transit.*launch_cooldown.*ship_landed/);
-  assert.match(about.manifest_remove.description, /ship_in_transit.*launch_cooldown.*ship_landed/);
-  // D1: which side J counts in market_take, and what credit_mJ_per_J 900 is.
-  assert.match(about.market_take.description, /joules that reach the buyer when you fill a power buy order, joules the seller’s source sends when you take a power sell offer/);
-  assert.match(about.market_take.description, /credit_mJ_per_J 900 in a reply is the part of the price per joule paid in title/);
-  assert.match(about.market_post.properties.J.description, /for energy, joules your bank receives; for energy_sell, joules your source sends/);
-  // D10: a signed-in agent's read limit is its account's (server/limits.js), which the guide's limits
-  // topic says once. No reading tool may still call it a limit per address.
-  for (const name of ['site_things', 'machine_get', 'terrain_scan', 'site_energy', 'market_list', 'balance_get']) {
-    assert.doesNotMatch(about[name].description, /per (network )?address/, name);
-  }
-  assert.match(about.site_energy.properties.owner.description, /"me"/);
-  // C8: on_full is for programs only.
-  assert.match(about.machine_command.description, /wait, load and on_full are for programs only/);
-});
-
-test('a reply is sent once, as JSON text; a refusal keeps its data', async (t) => {
-  const { call } = await openServer(t);
-  for (const [name, args] of [['site_balances', { site: 'jezero' }], ['machine_get', { id: 'ada-bank' }], ['ships_list', {}], ['market_list', { site: 'jezero', book: 'offers' }]]) {
-    const reply = await call(name, args);
-    assert.ok(!reply.isError, name);
-    assert.equal(reply.structuredContent, undefined, name);
-    assert.deepEqual(reply.content.map(({ type }) => type), ['text'], name);
-    assert.equal(typeof JSON.parse(reply.content[0].text), 'object', name);
-  }
-  assert.deepEqual((await call('machine_get', { id: 'nobody' })).structuredContent, { error: 'not_found' });
-});
-
-test('tools/list agrees with the handlers on whole joules, floors and cursors, and stays plain for strict clients', async (t) => {
-  const { client, call } = await openServer(t);
-  const { tools } = await client.listTools();
-  const about = Object.fromEntries(tools.map(({ name, inputSchema }) => [name, inputSchema]));
-  const post = about.market_post.properties, take = about.market_take.properties;
-  for (const [tool, name] of [['market_post', 'J'], ['market_take', 'J'], ['redeem', 'J'], ['market_post', 'max_sols'], ['market_post', 'repay_J'], ['market_take', 'sols']]) {
-    const shown = about[tool].properties[name];
-    assert.deepEqual([shown.type, shown.minimum], ['integer', 1], tool + '.' + name);
-  }
-  assert.equal(take.to_fraction.minimum, 0.05);
-  assert.ok(post.kind.enum.includes('energy_sell'));
-  // No `type` holds a list, and nothing is a $ref: some tool bridges take neither.
-  const walk = (node, path) => {
-    if (Array.isArray(node)) return node.forEach((child, i) => walk(child, path + '[' + i + ']'));
-    if (node === null || typeof node !== 'object') return;
-    assert.ok(!Array.isArray(node.type), 'a list of types at ' + path);
-    assert.equal(node.$ref, undefined, '$ref at ' + path);
-    for (const [key, child] of Object.entries(node)) walk(child, path + '.' + key);
-  };
-  for (const [name, schema] of Object.entries(about)) walk(schema, name);
-  // A last page's `after: null` handed back is the first page again, not a refusal.
-  for (const book of ['holdings', 'sockets', 'offers']) {
-    const reply = await call('market_list', { site: 'jezero', book, after: null });
-    assert.ok(!reply.isError, book + ': ' + reply.content[0].text);
-  }
-});

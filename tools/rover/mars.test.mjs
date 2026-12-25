@@ -11,7 +11,7 @@ import { makeFlight } from '../../client/src/scenes/mars/rover/flight.js';
 import { createSimulation, initPhysics, makeEquipment, makeGround, prepareParts, STEP } from '../../client/src/scenes/mars/rover/physics.js';
 
 const root = new URL('../../', import.meta.url);
-const load = async (file) => JSON.parse(await readFile(new URL(`content/season0/${file}.json`, root)));
+const load = async (file) => JSON.parse(await readFile(new URL(`server/test/fixtures/adf0/${file}.json`, root)));
 const hooks = registerHooks({
   resolve(name, context, next) {
     return next(name.startsWith('@shared/') ? new URL(name.slice(1), root).href : name, context);
@@ -24,7 +24,12 @@ async function loadSite(site) {
   const fetch = globalThis.fetch;
   globalThis.fetch = async (path) => {
     const relative = path.startsWith('/mars/') ? `client/public${path}` : path.slice(1);
-    return new Response(await readFile(new URL(relative, root)));
+    const bytes = await readFile(new URL(relative, root));
+    if (!relative.endsWith('season0/site-korolev.json')) return new Response(bytes);
+    // The shipped map is bare. Stand one power hub on its flattest natural ground.
+    const map = JSON.parse(bytes);
+    map.placements.push({ key: 'hub-solar', file: 'power-hub.json', pos: [1340, -525], rot_y: 0 });
+    return Response.json(map);
   };
   try {
     const terrain = await createTerrain(site);
@@ -129,7 +134,7 @@ test('a placed Korolev power hub blocks a rover and an airborne aircraft', async
   const { terrain, base } = await loadSite('korolev');
   t.after(() => { base.dispose(); terrain.dispose(); });
   assert.equal(base.obstacles.length, base.placements.length);
-  // The solar field's hub: it stands square to the site's axes on a level pad, so its west wall is at center.x - half.x.
+  // The hub stands square to the site's axes, so its west wall is at center.x - half.x.
   const habitat = base.obstacles[base.placements.findIndex(({ key }) => key === 'hub-solar')];
   assert.ok(habitat, 'the Korolev base has no hub-solar');
   const { center, half } = habitat;

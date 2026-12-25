@@ -178,9 +178,8 @@ describe('Orch 1: Parametric B-Rep CAD Kernel & Exact 3x3 Inertia', () => {
     const check = validateAdf1Structure(rover);
     assert.equal(check.ok, true, check.errors.join('; '));
 
-    const t0 = performance.now();
-    const out = await evaluateAdf1WithCad(rover);
-    const elapsedMs = performance.now() - t0;
+    // (The pool's limit has its own test, in server/test/v3-physics-bridge.test.js. This job also loads the kernel.)
+    const out = await evaluateAdf1WithCad(rover, { timeoutMs: 120000 });
 
     assert.equal(out.ok, true, `unexpected errors: ${out.errors.join('; ')}`);
     assert.equal(out.stats.format, ADF1_FORMAT);
@@ -191,7 +190,6 @@ describe('Orch 1: Parametric B-Rep CAD Kernel & Exact 3x3 Inertia', () => {
     assert.equal(out.stats.drive_W, 1200 * 3 + 900 + 500);
     assert.equal(out.content_hash, contentHashForDesign(out.resolved));
     assert.match(out.content_hash, /^[a-f0-9]{64}$/);
-    assert.ok(elapsedMs < ADF1_LIMITS.cad_timeout_ms, `evaluation took ${elapsedMs.toFixed(1)} ms`);
 
     // Verify stowed_bbox differs from deployed bbox because arm_boom & scoop_bucket fold via stowed_q!
     assert.ok(
@@ -239,6 +237,33 @@ describe('Orch 1: Parametric B-Rep CAD Kernel & Exact 3x3 Inertia', () => {
       }).resolved;
       await pool.evaluate(tinyDesign, { includeStep: false, includeMeshes: false });
       assert.equal(pool.stats().recycled, 1);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it('keeps a worker however large the rest of the process is', async () => {
+    const cube = validateAdf1Structure({
+      format: ADF1_FORMAT,
+      name: 'Cube',
+      links: [{ id: 'base', root: true, solids: [{ material: 'steel', cad: { op: 'box', size: [0.2, 0.2, 0.2] } }] }],
+    }).resolved;
+    const opts = { includeStep: false, includeMeshes: false };
+    const mb = 1024 * 1024;
+    const pool = new CadWorkerPool({ maxWorkers: 1 });
+    try {
+      await pool.evaluate(cube, opts);
+      const [before] = pool.stats().rssBytes;
+      assert.ok(before > 64 * mb, `the kernel's WASM memory must be counted, got ${before}`);
+
+      // The server's own data, not the worker's.
+      const ballast = Buffer.alloc(200 * mb, 1);
+      pool.maxRssBytes = before + 100 * mb;
+      await pool.evaluate(cube, opts);
+      const { rssBytes: [after], recycled } = pool.stats();
+      assert.equal(ballast.length, 200 * mb);
+      assert.equal(recycled, 0);
+      assert.ok(after < before + 100 * mb, `reported ${after} after ${before}`);
     } finally {
       await pool.close();
     }

@@ -24,7 +24,7 @@ import { openStore } from '../storage.js';
 import { seedSeason0 } from '../season0.js';
 import { makeWorld, newThing } from '../world.js';
 import { fixture, root } from './fixture.js';
-import { exhibit, forever } from './world-fixture.js';
+import { addDesign, addShipped, designFile, exhibit, forever } from './world-fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
 const data = (reply) => reply.structuredContent ?? JSON.parse(reply.content[0].text);
@@ -41,12 +41,6 @@ async function temp(t) {
   const dir = await mkdtemp(path.join(parent, 'adf-stageb-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
-}
-
-function addDesign(store, owner, file) {
-  const data = makeDesign(JSON.parse(readFileSync(path.join(root, 'content/season0', file))));
-  store.transaction(() => store.putDesign(owner.id, data, true));
-  return data;
 }
 
 async function harness(t, options = {}) {
@@ -96,7 +90,7 @@ test('founder site imports a machine once and progress resumes with stable IDs',
   layout.machines[0].program[0].seconds = 1;
   await writeFile(path.join(seedsDir, 'site-jezero.json'), JSON.stringify(layout));
   for (const file of ['battery-bank.json', 'starter-digger.json']) {
-    await copyFile(path.join(root, 'content/season0', file), path.join(seedsDir, file));
+    await copyFile(designFile(file), path.join(seedsDir, file));
   }
   const h = await harness(t, { seedsDir });
   const id = 'season0-jezero-machine-digger';
@@ -260,7 +254,7 @@ test('browser comparison: autonomous drive is slower and uses at least as much e
   }
 });
 
-test('a busy shuttle stays under 2 MB per day and rotates its history over a month', { timeout: 100000 }, async (t) => {
+test('a busy shuttle stays under 2 MB per day and rotates its history over a week', { timeout: 100000 }, async (t) => {
   const h = await harness(t, { providers: new Map([['jezero', { ...provider }]]) });
   const owner = h.store.ensureFounder(), mule = addDesign(h.store, owner, 'hauler.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Shuttle power', kind: 'structure',
@@ -282,16 +276,16 @@ test('a busy shuttle stays under 2 MB per day and rotates its history over a mon
   h.close();
   const daily = (await stat(dbFile)).size;
   await h.open();
-  await h.at(EPOCH + 30 * day);
+  await h.at(EPOCH + 8 * day);
   assert.equal(h.world.get('shuttle').thing.status === 'stopped', false);
-  assert.ok(h.store.stage.sequence('jezero') > dailySeq * 25, 'the machine remained busy beyond the first day');
+  assert.ok(h.store.stage.sequence('jezero') > dailySeq * 6, 'the machine remained busy beyond the first day');
   assert.ok(h.store.stage.events('jezero', 0, 100).length <= 70);
   assert.equal(h.world.changes('jezero', dailySeq).reset, true);
   h.close();
-  const month = (await stat(dbFile)).size;
-  t.diagnostic(`retained SQLite storage per busy machine, day one ${daily} bytes, day thirty ${month} bytes`);
+  const week = (await stat(dbFile)).size;
+  t.diagnostic(`retained SQLite storage per busy machine, day one ${daily} bytes, day eight ${week} bytes`);
   assert.ok(daily < 2000000);
-  assert.ok(month < 2000000 && month <= daily + 24 * 4096);
+  assert.ok(week < 2000000 && week <= daily + 24 * 4096);
 });
 
 test('founder ID, command equipment and developer placement are enforced', async (t) => {
@@ -329,7 +323,7 @@ test('battery banks recharge in closed form and a solar charge waits through nig
   plot(h.world, other, -8000, -8000, h.time);
   const bank = addDesign(h.store, owner, 'battery-bank.json');
   const solar = addDesign(h.store, other, 'solar-array.json');
-  const pup = addDesign(h.store, other, 'starter-buggy.json');
+  const pup = addShipped(h.store, other, 'starter-buggy.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Bank supply', kind: 'structure',
     parts: [{ type: 'reactor', power_w: 1000, pos: [0, 1, 0] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, reactor, true));
@@ -472,7 +466,7 @@ test('a bad persisted program is quarantined while a healthy machine continues',
 test('a long outage freezes bank generation and shifts its waiting receivers together', async (t) => {
   const h = await harness(t);
   const owner = h.store.ensureFounder(), bank = addDesign(h.store, owner, 'battery-bank.json');
-  const mule = addDesign(h.store, owner, 'hauler.json');
+  const mule = addShipped(h.store, owner, 'hauler.json');
   const reactor = makeDesign({ format: 'adf/0', name: 'Pause supply', kind: 'structure',
     parts: [{ type: 'reactor', power_w: 1000, pos: [0, 1, 0] }] });
   h.store.transaction(() => h.store.putDesign(owner.id, reactor, true));

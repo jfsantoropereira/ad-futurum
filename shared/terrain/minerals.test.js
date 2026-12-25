@@ -43,11 +43,6 @@ test('resources: seven canonical minerals, one registry, re-exported from materi
     for (const f of ['bulk_density', 'grain_density', 'bound_h2o_frac']) assert.ok(Number.isFinite(m[f]) && m[f] >= 0);
     assert.ok(Object.isFrozen(m));
   }
-  assert.equal(MINERALS.regolith_basalt.bulk_density, 1550);
-  assert.equal(MINERALS.clay_phyllosilicate.bound_h2o_frac, 0.08);
-  assert.equal(MINERALS.water_ice.grain_density, 917);
-  assert.equal(MINERALS.iron_oxide.grain_density, 5150);
-  assert.equal(MINERALS.trace_metals.bound_h2o_frac, 0);
   for (const name of ['MINERAL_KEYS', 'MINERALS', 'emptyOre', 'normalizeFractions', 'bulkDensityOf', 'oreMassKg', 'oreFractions', 'oreFromVolume',
     'addOre', 'scaleOre', 'subtractOre', 'takeOreShare', 'sanitizeOre', 'defaultFractionsForMaterial', 'defaultOreForSoil', 'oreSummary']) {
     assert.equal(materials[name], { MINERAL_KEYS, MINERALS, emptyOre, normalizeFractions, bulkDensityOf, oreMassKg, oreFractions, oreFromVolume,

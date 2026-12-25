@@ -17,100 +17,7 @@ import { quotePrice } from '../econ/money.js';
 import { makeEconWrites } from '../econ/writes.js';
 import { deliveryOffer, digest, EPOCH, forever, harness, make, readDeliveries, readMeter, sameDigest, soilBalance, temp } from './world-fixture.js';
 import { legacyMarketRules } from './market-rules-fixture.js';
-
-// Two owners and FOUNDER: diggers sharing a quarry and a pile, charging from
-// their owner's bank, a digger loading a hauler, a shuttle, and idle machines.
-function scenario(h, { reverse = false } = {}) {
-  const names = ['ann', 'bob'];
-  if (reverse) names.reverse();
-  const players = Object.fromEntries(names.map((name) => [name, h.player(name)]));
-  const { ann, bob } = players;
-  const sprout = h.design('starter-digger.json'), mule = h.design('hauler.json'), bank = h.design('battery-bank.json');
-  const cap = sprout.stats.perf.battery_Wh;
-  for (const [owner, pos] of reverse ? [[bob, [400, 0]], [ann, [0, 0]]] : [[ann, [0, 0]], [bob, [400, 0]]]) h.plot(owner, pos);
-  const quarry = (source, pile) => forever([
-    { kind: 'if', condition: { kind: 'battery_below', fraction: 0.35 }, then: [{ kind: 'charge', source, to_fraction: 0.6 }] },
-    { kind: 'dig', from: [2, -4], to: [10, 4], depth_m: 0.5, on_full: 'next' }, { kind: 'dump', pos: pile, radius_m: 8 }]);
-  const list = [
-    make('a-bank', ann, bank, { kind: 'placement', pos: [-40, 0], battery_Wh: 40000 }),
-    make('dg0', ann, sprout, { pos: [-4, -6], battery_Wh: cap * 0.36, program: quarry('a-bank', [-20, 30]) }),
-    make('dg1', ann, sprout, { pos: [-4, 0], battery_Wh: cap * 0.5, program: quarry('a-bank', [-20, 30]) }),
-    make('dg2', ann, sprout, { pos: [-4, 6], battery_Wh: cap * 0.37, program: quarry('a-bank', [-20, 30]) }),
-    // A digger that loads a hauler, and tips for itself when the hauler is away.
-    make('loader', ann, sprout, { pos: [26, -30], program: forever([
-      { kind: 'dig', from: [30, -34], to: [36, -28], depth_m: 0.3, on_full: 'next' },
-      { kind: 'go_to', pos: [26, -24] },
-      { kind: 'transfer', to: 'hauler', seconds: 40, on: { no_receiver: [{ kind: 'dump', pos: [10, -45], radius_m: 5 }] } }]) }),
-    make('hauler', ann, mule, { pos: [22, -20], program: forever([
-      { kind: 'go_to', pos: [22, -22] }, { kind: 'load', seconds: 240 }, { kind: 'dump', pos: [-30, -40], radius_m: 8 }]) }),
-    make('idle-a', ann, mule, { pos: [6, 0] }),
-    make('b-bank', bob, bank, { kind: 'placement', pos: [360, 0], battery_Wh: 30000 }),
-    make('bd0', bob, sprout, { pos: [396, -6], battery_Wh: cap * 0.36, program: forever([
-      { kind: 'if', condition: { kind: 'battery_below', fraction: 0.35 }, then: [{ kind: 'charge', source: 'b-bank', to_fraction: 0.5 }] },
-      { kind: 'dig', from: [402, -4], to: [408, 4], depth_m: 0.4, on_full: 'next' }, { kind: 'dump', pos: [380, 30], radius_m: 8 }]) }),
-    make('mv', bob, mule, { pos: [200, -60], program: [{ kind: 'repeat', times: 40, steps: [{ kind: 'go_to', pos: [200, 60] }, { kind: 'go_to', pos: [200, -60] }] }] }),
-    // A trip that has to be searched for: the straight line crosses the other owner's closed plot.
-    make('around', ann, mule, { pos: [330, -100], program: [{ kind: 'repeat', times: 20, steps: [{ kind: 'go_to', pos: [470, 100] }, { kind: 'go_to', pos: [330, -100] }] }] }),
-    make('f-dig', h.founder, sprout, { pos: [196, 300], program: forever([
-      { kind: 'dig', from: [200, 296], to: [206, 304], depth_m: 0.3, on_full: 'next' }, { kind: 'dump', pos: [220, 320] }]) }),
-  ];
-  if (reverse) list.reverse();
-  h.world.add(list, EPOCH);
-  return { players, ids: list.map((thing) => thing.id).sort() };
-}
-
-const END = EPOCH + 1500000;
-function random(seed) {
-  return () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
-}
-async function run(t, stepper, options, kinds) {
-  const h = await harness(t, { withMeter: true });
-  if (kinds) {
-    const event = h.store.stage.event.bind(h.store.stage);
-    h.store.stage.event = (site, time, view, id) => {
-      for (const row of view.things) for (const s of row.plan ?? []) kinds.add(s.kind);
-      return event(site, time, view, id);
-    };
-  }
-  const made = scenario(h, options);
-  await stepper(h, made);
-  h.close();
-  return h;
-}
-
-test('one step, small steps, random steps, restarts and reads give the same events, things, ground and meter totals', { timeout: 120000 }, async (t) => {
-  const kinds = new Set();
-  const reference = await run(t, (h) => h.at(END), undefined, kinds);
-  const expected = digest(reference.dir);
-  for (const kind of ['drive', 'dig', 'dump', 'charge', 'transfer', 'load', 'cycle', 'waiting']) assert.ok(kinds.has(kind), 'the scenario exercises ' + kind);
-  const rnd = random(12345);
-  const variants = {
-    '1 s steps': async (h) => { for (let at = EPOCH; at < END; at += 1000) await h.at(at); await h.at(END); },
-    'random steps': async (h) => { let at = EPOCH; while (at < END) await h.at(at = Math.min(END, at + 1 + Math.floor(rnd() * 9000))); },
-    'random steps with restarts': async (h) => {
-      let at = EPOCH;
-      while (at < END) {
-        await h.at(at = Math.min(END, at + 1 + Math.floor(rnd() * 50000)));
-        h.close();
-        await h.open();
-      }
-    },
-    'reads after every step': async (h, { ids }) => {
-      for (let at = EPOCH; at < END; at += 2000) {
-        await h.at(at);
-        for (const id of ids) h.world.get(id);
-        h.world.snapshot('jezero', true);
-        h.world.scan('jezero', [6, 0], 9, 1);
-        h.world.tiles('jezero', [6, 0], 3);
-      }
-      await h.at(END);
-    },
-    'a 59 s outage': async (h) => { await h.at(EPOCH + 400000); h.close(); await h.open(EPOCH + 459000); await h.at(END); },
-  };
-  for (const [name, stepper] of Object.entries(variants)) sameDigest(expected, digest((await run(t, stepper)).dir), name);
-  // Accounts and things made in the opposite order: the same world, numbered differently.
-  sameDigest(digest(reference.dir, { loose: true }), digest((await run(t, (h) => h.at(END), { reverse: true })).dir, { loose: true }), 'reversed order');
-});
+import { scenario } from './world-scenario.js';
 
 test('the live scheduler dates new plans when it runs and replays a committed plan after SIGKILL', { timeout: 20000 }, async (t) => {
   const later = EPOCH + 30000, end = EPOCH + 180000;
@@ -137,7 +44,7 @@ test('the live scheduler dates new plans when it runs and replays a committed pl
       const exited = once(child, 'exit');
       let committed;
       try {
-        const [line] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(10000) });
+        const [line] = await Promise.race([once(child.stdout, 'data'), exited]);
         committed = JSON.parse(line);
         assert.equal(committed.start, later);
       } finally {
@@ -167,60 +74,10 @@ test('the live scheduler dates new plans when it runs and replays a committed pl
   sameDigest(continuous, await order({ late: true, kill: true }), 'committed live plan after SIGKILL');
 });
 
-test('an outage over a minute pauses every machine the same way however the server comes back', { timeout: 120000 }, async (t) => {
-  const down = EPOCH + 400000, up = down + 61000;
-  const runs = {
-    'one step after': async (h) => { await h.at(down); h.close(); await h.open(up); await h.at(END); },
-    '1 s steps after': async (h) => { await h.at(down); h.close(); await h.open(up); for (let at = up; at < END; at += 1000) await h.at(at); await h.at(END); },
-    'stepped before as well': async (h) => { for (let at = EPOCH; at <= down; at += 1000) await h.at(at); h.close(); await h.open(up); await h.at(END); },
-    'restarted again while resuming': async (h) => { await h.at(down); h.close(); await h.open(up); await h.at(up + 5000); h.close(); await h.open(); await h.at(END); },
-  };
-  let expected;
-  for (const [name, stepper] of Object.entries(runs)) {
-    const result = digest((await run(t, stepper)).dir);
-    if (!expected) {
-      expected = result;
-      assert.ok(result.events.some((row) => row.includes('link_down')), 'machines were paused');
-    } else sameDigest(expected, result, name);
-  }
-});
-
-test('SIGKILL at random moments leaves the same events, things, ground and meter totals as an unbroken run', { timeout: 120000 }, async (t) => {
-  const end = EPOCH + 600000;
-  const reference = await run(t, (h) => h.at(end));
-  const expected = digest(reference.dir);
-  const seed = Number(process.env.ADF_KILL_SEED ?? Date.now() % 100000);
-  t.diagnostic('SIGKILL seed ' + seed);
-  const rnd = random(seed);
-  const child = fileURLToPath(new URL('./world-child.mjs', import.meta.url));
-  for (let trial = 0; trial < 3; trial++) {
-    const h = await harness(t, { withMeter: true });
-    scenario(h);
-    h.close();
-    let last = EPOCH;
-    const clocks = [];
-    for (let k = 0; k < 6 && last < end - 60000; k++) {
-      const proc = spawn(process.execPath, [child, h.dir, String(last + 500), String(end - 61000)], { stdio: 'ignore' });
-      await new Promise((resolve) => setTimeout(resolve, 150 + rnd() * 500));
-      proc.kill('SIGKILL');
-      await once(proc, 'exit');
-      const db = new DatabaseSync(path.join(h.dir, 'adf.db'), { readOnly: true });
-      last = Math.min(end, db.prepare('SELECT time FROM world_runtime').get()?.time ?? last);
-      db.close();
-      clocks.push(last - EPOCH);
-    }
-    // Come back within a minute of the last durable moment, so nothing is paused.
-    await h.open(Math.min(end, last + 1000));
-    await h.at(end);
-    h.close();
-    sameDigest(expected, digest(h.dir), 'seed ' + seed + ', trial ' + (trial + 1) + ', durable clocks ' + clocks.join(', ') + ' ms');
-  }
-});
-
 test('SIGKILL after the receiver settles a transfer never meters the giver twice', { timeout: 60000 }, async (t) => {
   async function run({ kill = false, staleReference = false } = {}) {
     const h = await harness(t, { withMeter: true });
-    const owner = h.player('Owner'), sprout = h.design('starter-digger.json'), mule = h.design('hauler.json');
+    const owner = h.player('Owner'), sprout = h.shipped('starter-digger.json'), mule = h.shipped('hauler.json');
     h.plot(owner, [0, 0]);
     const giver = make('loader', owner, sprout, { pos: [4, 0] });
     giver.state.soil = [0, 0.372527744];
@@ -411,7 +268,7 @@ test('delivery approaches and unloads only a full matching load that still fits 
 test('SIGKILL after the delivery invoice was written replays the load, costs and invoice exactly once', { timeout: 60000 }, async (t) => {
   async function run(kill) {
     const h = await harness(t, { withMeter: true, delivery: () => deliveryOffer });
-    const buyer = h.player('Buyer'), seller = h.player('Seller'), digger = h.design('starter-digger.json'), plant = h.design('regolith-plant.json');
+    const buyer = h.player('Buyer'), seller = h.player('Seller'), digger = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json');
     h.plot(buyer, [0, 0]);
     h.plot(seller, [200, 0]);
     const giver = make('giver', seller, digger, { pos: [-80, 0] });
@@ -541,7 +398,7 @@ test('a refused soil invoice keeps its original order and both hoppers across a 
   h.plot(buyer, [0, 0]);
   h.plot(seller, [200, 0]);
   h.plot(recipient, [400, 0]);
-  const digger = h.design('starter-digger.json');
+  const digger = h.shipped('starter-digger.json');
   const giver = make('giver', seller, digger, { pos: [8, 0] });
   giver.state.soil = [0, 0.375];
   giver.soil_mJ = 1009;
@@ -698,7 +555,7 @@ for (const rental of [false, true]) {
 
 test('charging pays for transfer loss and the charging machines’ idle draw', async (t) => {
   const h = await harness(t, { withMeter: true });
-  const ann = h.player('ann'), sprout = h.design('starter-digger.json'), bank = h.design('battery-bank.json');
+  const ann = h.player('ann'), sprout = h.shipped('starter-digger.json'), bank = h.design('battery-bank.json');
   const cap = sprout.stats.perf.battery_Wh;
   h.plot(ann, [0, 0]);
   h.add(make('bank', ann, bank, { kind: 'placement', pos: [0, 0], battery_Wh: 50000 }),
@@ -798,7 +655,7 @@ test('a Mule transfers once to a nearly full feed bin and tips the rest', async 
 
 test('an owned feed bin waits for a batch instead of transferring a trickle', async (t) => {
   const h = await harness(t, { withMeter: true, feeds: new Map([['jezero', new Map([['bin', 3000]])]]) });
-  const owner = h.player('Owner'), mule = h.design('hauler.json'), plant = h.design('regolith-plant.json');
+  const owner = h.player('Owner'), mule = h.shipped('hauler.json'), plant = h.design('regolith-plant.json');
   h.plot(owner, [0, 0]);
   const bin = make('bin', owner, plant, { kind: 'placement' });
   bin.state.soil = [0, plant.stats.perf.hopper_m3 - 0.001];
@@ -843,7 +700,7 @@ test('a delivery that partially fills an order only pays for the soil that lande
   runtime.attach(h.world);
   const market = makeMarket({ econ, stage: h.world });
   const buyer = h.player('Buyer'), seller = h.player('Seller');
-  const sprout = h.design('starter-digger.json'), plant = h.design('regolith-plant.json'), bank = h.design('battery-bank.json');
+  const sprout = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json'), bank = h.design('battery-bank.json');
   h.plot(buyer, [0, 0]);
   h.plot(seller, [-200, 0]);
   const giver = make('giver', seller, sprout, { pos: [-80, 0] });

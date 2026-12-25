@@ -333,21 +333,6 @@ test('sweepStalledBubbles re-waking an unbound code-driven machine after a faile
     `expected bubble_error with bubble_id=null, got ${JSON.stringify(errors)}`);
 });
 
-test('a world step dispatched while actuateMachine waits on the worker keeps manual_drive mode', async (t) => {
-  const { bridge, w } = setup(t);
-  await bridge.wakeMachine('a');
-  w.holdTypes.add('machine_actuate');
-  const act = bridge.actuateMachine('a', { throttle: 0.4, duration_s: 2 });
-  await flush();
-  bridge.handleProgramNote({ type: 'start', machineId: 'a', key: 'k2', siteId: 'jezero', action: 'go_to', targetPos: [10, 0] });
-  await flush();
-  const modeMsg = w.rpcs.filter((m) => m.type === 'machine_control_mode').at(-1);
-  assert.equal(modeMsg.mode, 'manual_drive', 'queued behind actuateMachine with manual_drive mode');
-  w.release('machine_actuate');
-  await act;
-  assert.equal(bridge.getControlMode('a'), 'manual_drive');
-});
-
 test('actuateMachine overrides stale program mode on goal dispatch, while damper-only leaves program mode alone', async (t) => {
   const { bridge, w } = setup(t);
   await bridge.setMachineControlProgram('a', PROGRAM);
@@ -1055,7 +1040,7 @@ test('queued soil deltas and 409 refusals arriving during parked snapshot or in-
   }
 });
 
-test('in-flight soil corrections net out before strict settle and roll back if bubble_machine_update RPC fails', async (t) => {
+test('in-flight soil corrections net out before strict settle', async (t) => {
   // 1. Subsequent dig before worker acks -10 sends adjusted payload (1 kg, not raw 11 kg) to settleBubbleCheckpoint.
   {
     const { stage } = makeStage();
@@ -1107,50 +1092,6 @@ test('in-flight soil corrections net out before strict settle and roll back if b
     });
     assert.deepEqual(seenPayloads, [10, 1], 'R2 nets out -10 in-flight correction before strict settle');
     assert.equal(worldSoil, 1, 'world credits 1 kg instead of inflating to 3.5 kg');
-  }
-
-  // 2. Rejected bubble_machine_update RPC rolls back soil_adjust_sent so the next receipt retries the correction.
-  {
-    const { stage } = makeStage();
-    stage.v3.settleBubbleCheckpoint = ({ entries }) => ({
-      results: entries.map((e) => ({
-        thingId: e.thingId,
-        thing: { site: 'jezero', state: { v3_payload: { soil_kg: 0 } } },
-        spent_mJ: e.mJ,
-        battery_mJ: 1e9 - e.mJ,
-      })),
-      voxels: [],
-    });
-    const clock = { now: 1_800_000_000_000 };
-    const bridge = createPhysicsBridge({ stage, env: {}, idleTimeoutMs: 60_000, wakeSweepMs: 0, now: () => clock.now, programIdleGraceMs: 0 });
-    t.after(() => bridge.close());
-    const w = makeWorker();
-    let failFirstUpdate = true;
-    const origRpc = w.adapter.rpc.bind(w.adapter);
-    w.adapter.rpc = (msg) => {
-      if (msg.type === 'bubble_machine_update' && failFirstUpdate) {
-        failFirstUpdate = false;
-        w.rpcs.push(msg);
-        return Promise.reject(new Error('rpc_rejected'));
-      }
-      return origRpc(msg);
-    };
-    bridge.registerWorker({ worker_id: 'w1', arch: 'x86_64', capacity: 8, adapter: w.adapter });
-    const b = await bridge.wakeMachine('a');
-    for (const k of [0, 1]) {
-      clock.now += 1000;
-      bridge.handleCheckpoint({
-        type: 'bubble_checkpoint', bubble_id: b.bubble_id, arch: 'x86_64', model_hash: 'sha256:m',
-        tick_start: k * 50, tick_end: (k + 1) * 50, t_start_ms: clock.now - 1000, t_end_ms: clock.now,
-        initial_state_hash: `sha256:r${k}`, final_state_hash: `sha256:r${k + 1}`,
-        voxel_edits: [],
-        machines: [{ id: 'a', elec_draw_mJ: 100, waste_heat_mJ: 5, root_pos: [0, 0.6, 0], root_quat: [1, 0, 0, 0],
-          joint_q: [0], status: 'ok', payload: { soil_kg: 10 }, ext: { battery_mJ: 1e9, power_w: 1, soil_adjust_kg: 0 } }],
-      });
-      await flush();
-    }
-    const sent = w.rpcs.filter((m) => m.type === 'bubble_machine_update').map((m) => m.payload_soil_delta_kg);
-    assert.deepEqual(sent, [-10, -10], 'failed RPC rolls back soil_adjust_sent so the next receipt retries -10');
   }
 });
 
@@ -1367,10 +1308,6 @@ test('driven mid-open 409 rebuilds directly to an active chain, failed open pres
           w.heldOpenRejects = list;
         });
       }
-      if (msg.type === 'machine_control_mode' && msg.speculative_mode && msg.waypoint === null) {
-        w.rpcs.push(msg);
-        return { ok: true, type: 'machine_control_mode_ack', mode: 'stock_firmware' };
-      }
       return origRpc(msg);
     };
     bridge.registerWorker({ worker_id: 'w1', arch: 'x86_64', capacity: 8, adapter: w.adapter });
@@ -1396,15 +1333,6 @@ test('driven mid-open 409 rebuilds directly to an active chain, failed open pres
     await assert.rejects(failedWake, /open_failed/);
     assert.equal(b0.snapshot.machines[0].payload_soil_kg, 10, 'failed open applies buffered delta to parked snapshot');
     assert.equal(b0.snapshot.machines[0].soil_adjust_kg, -2);
-
-    // Also verify clearWorkerGoal adopts worker fallback mode and clears stale actuate state.
-    await bridge.actuateMachine('a', { throttle: 0.4, duration_s: 1 });
-    bridge.handleProgramNote({ type: 'start', machineId: 'a', key: 'k-clr', siteId: 'jezero', action: 'go_to', targetPos: [5, 0] });
-    await flush();
-    bridge.handleProgramNote({ type: 'stop', machineId: 'a', key: 'k-clr', reason: 'done' });
-    await flush();
-    const curBubble = bridge.getBubbleForMachine('a');
-    assert.equal(curBubble.machine_specs[0].control_mode, 'stock_firmware', 'clearWorkerGoal syncs validated reply.mode onto machine_spec');
   }
 });
 

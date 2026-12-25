@@ -1,0 +1,18 @@
+{
+  "format": "adf/0",
+  "name": "Sprout",
+  "kind": "vehicle",
+  "parts": [
+    { "type": "box", "size": [1.8, 0.25, 0.95], "pos": [0, 0.68, 0], "material": "steel", "shell": 0.003, "color": "#f1ece1" },
+    { "type": "wheel", "radius": 0.4, "width": 0.3, "motor_w": 1200, "steer": true, "pos": [0.65, 0.4, 0.72], "mirror": "z" },
+    { "type": "wheel", "radius": 0.4, "width": 0.3, "motor_w": 1200, "pos": [-0.65, 0.4, 0.72], "mirror": "z" },
+    { "type": "battery", "chem": "lfp", "size": [0.6, 0.18, 0.7], "pos": [0.45, 0.9, 0], "color": "#2b2d31" },
+    { "type": "hopper", "size": [0.85, 0.5, 0.9], "pos": [-0.45, 1.06, 0], "material": "aluminum", "shell": 0.004, "color": "#f1ece1" },
+    { "type": "scoop", "width": 0.8, "depth": 0.08, "motor_w": 500, "pos": [1.38, 0.3, 0], "material": "steel", "color": "#ff7a45" },
+    { "type": "box", "size": [0.5, 0.06, 0.06], "pos": [1.1, 0.5, 0.32], "rot": [0, 0, -28], "material": "steel", "color": "#ff7a45", "mirror": "z" },
+    { "type": "light", "radius": 0.05, "power_w": 20, "pos": [0.92, 0.72, 0.36], "mirror": "z" },
+    { "type": "computer", "size": [0.14, 0.16, 0.5], "pos": [0.82, 0.89, 0] },
+    { "type": "starlink", "size": [0.45, 0.3], "pos": [0.4, 1.12, 0] },
+    { "type": "cylinder", "radius": 0.02, "height": 0.14, "pos": [0.4, 1.05, 0], "material": "aluminum" }
+  ]
+}

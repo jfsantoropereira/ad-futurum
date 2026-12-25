@@ -208,8 +208,22 @@ test('excavator-6 can turn onto its retreat after the backup’s proposed cut', 
   assert.deepEqual(run({ minGrid_m: 1, maxExpansions: 1 }), { path: null, expansions: 1, samples: 18 });
 });
 
+// Real ground costs much to work out, and a world that is opened again asks for all of it again.
+function remembered(provider) {
+  const keep = (read) => {
+    const known = new Map();
+    return (x, z) => {
+      const key = x * 1e7 + z;
+      let value = known.get(key);
+      if (value === undefined) known.set(key, value = read(x, z));
+      return value;
+    };
+  };
+  return { ...provider, heightAt: keep(provider.heightAt), materialAt: keep(provider.materialAt) };
+}
+
 test('a Jezero delivery visitor can return to the landing lane on one drive', { timeout: 120000 }, async (t) => {
-  const provider = (await loadElevation(null, undefined, 'open')).get('jezero');
+  const provider = remembered((await loadElevation(null, undefined, 'open')).get('jezero'));
   const h = await harness(t, { provider, withMeter: true });
   const supplier = h.player('Supplier'), buyer = h.player('Buyer');
   h.plot(supplier, [2500, -2400]);
@@ -332,7 +346,7 @@ test('a long drive can go round an ice rim outside the first search window', asy
 test('a single transfer takes soil to an owned bin on a distant plot', async (t) => {
   const h = await harness(t);
   const owner = h.player('Hauler'), neighbor = h.player('Neighbour');
-  const digger = h.design('starter-digger.json'), plant = h.design('regolith-plant.json');
+  const digger = h.shipped('starter-digger.json'), plant = h.design('regolith-plant.json');
   h.plot(owner, [0, 0]);
   h.plot(neighbor, [600, 0]);
   h.plot(owner, [1200, 0]);

@@ -80,7 +80,7 @@ test('adf/1 v3 settleBubbleCheckpoint allows vehicles inside reactor radiation k
   const h = await harness(t);
   const alice = h.player('alice');
   const reactorDesign = h.design('reactor-unit.json');
-  const buggyDesign = h.design('starter-buggy.json');
+  const buggyDesign = h.shipped('starter-buggy.json');
 
   h.add(
     make('rx', alice, reactorDesign, { kind: 'placement', pos: [0, 0] }),

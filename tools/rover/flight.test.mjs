@@ -7,9 +7,9 @@ import { makeFlight } from '../../client/src/scenes/mars/rover/flight.js';
 import { updateCharge } from '../../client/src/scenes/mars/rover/model.js';
 import { createSimulation, initPhysics, makeEquipment, prepareParts, STEP } from '../../client/src/scenes/mars/rover/physics.js';
 
-const load = (file) => JSON.parse(readFileSync(new URL(`../../content/season0/${file}.json`, import.meta.url)));
+const load = (file) => JSON.parse(readFileSync(new URL(`../../server/test/fixtures/adf0/${file}.json`, import.meta.url)));
 
-function range(design) {
+function range(design, charge = 1) {
   const stats = computeDesign(design);
   const specs = prepareParts(expandParts(design), stats);
   const equipment = makeEquipment(specs, stats);
@@ -24,7 +24,7 @@ function range(design) {
   const flight = makeFlight(specs, stats, pose);
   const sim = createSimulation({ specs, stats, terrain, equipment, pose, flight });
   const capacityJ = stats.perf.battery_Wh * 3600;
-  let chargeJ = capacityJ;
+  let chargeJ = capacityJ * charge;
   let elapsed = 0;
   let powerW = 0;
   function step({ lift = 0, throttle = 0, steer = 0, solarW = 0 } = {}) {
@@ -50,9 +50,10 @@ function range(design) {
 for (const file of ['aircraft', 'starter-flyer']) {
   test(`${file} takes off, hovers at the design's power, and falls after depletion`, async (t) => {
     await initPhysics();
-    const craft = range(load(file));
+    // A quarter of the battery: hover power does not change with charge, so it flies a quarter as long.
+    const charge = 0.25, craft = range(load(file), charge);
     t.after(craft.dispose);
-    const perf = craft.stats.perf;
+    const perf = craft.stats.perf, hover_minutes = perf.hover_minutes * charge;
     assert.equal(perf.can_fly, true);
     craft.run(1);
     const launch = craft.elapsed;
@@ -66,12 +67,12 @@ for (const file of ['aircraft', 'starter-flyer']) {
     const measuredPower = (before - craft.chargeJ) / 2;
     assert.ok(Math.abs(measuredPower / perf.hover_power_W - 1) < 0.02);
 
-    const end = launch + perf.hover_minutes * 60 * 1.15;
+    const end = launch + hover_minutes * 60 * 1.15;
     while (craft.chargeJ > 0 && craft.elapsed < end) craft.step();
     assert.equal(craft.chargeJ, 0);
     const measuredTime = (craft.elapsed - launch) / 60;
-    assert.ok(Math.abs(measuredTime / perf.hover_minutes - 1) < 0.15);
-    t.diagnostic(`${craft.stats.name} ${measuredPower.toFixed(2)} / ${perf.hover_power_W.toFixed(2)} W, ${measuredTime.toFixed(4)} / ${perf.hover_minutes.toFixed(4)} min (measured / predicted)`);
+    assert.ok(Math.abs(measuredTime / hover_minutes - 1) < 0.15);
+    t.diagnostic(`${craft.stats.name} ${measuredPower.toFixed(2)} / ${perf.hover_power_W.toFixed(2)} W, ${measuredTime.toFixed(4)} / ${hover_minutes.toFixed(4)} min (measured / predicted)`);
 
     const spins = craft.flight.rotors.map(({ spin }) => spin);
     craft.run(0.5, { solarW: 20 });

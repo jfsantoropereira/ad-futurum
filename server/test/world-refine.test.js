@@ -95,7 +95,7 @@ test('strict fabricator enforcement: refuses raw dirt and Earth-only designs wit
   assert.deepEqual(partial.detail.missing[0].recipes, recipesProducing('water'));
 
   // 3. Earth-only designs are refused on both command() and program() with earth_only_parts & earth_only_kg.
-  const buggy = h.design('starter-buggy.json');
+  const buggy = h.shipped('starter-buggy.json');
   const bank = h.design('battery-bank.json');
   const titanium = makeDesign({ name: 'Ti strut', kind: 'structure',
     parts: [{ type: 'box', material: 'titanium', size: [0.2, 0.2, 0.2] }] });
@@ -128,7 +128,7 @@ test('refinery validation: not_refinery, wrong_apparatus, missing_input, and sto
   h.plot(owner, [0, 0]);
   addPower(h, owner);
   const fab = make('fab', owner, h.design('fabricator.json'), { kind: 'placement', pos: [-15, 0], time: h.time });
-  const rover = make('rover', owner, h.design('starter-buggy.json'), { pos: [0, 20], time: h.time });
+  const rover = make('rover', owner, h.shipped('starter-buggy.json'), { pos: [0, 20], time: h.time });
   const co2Plant = make('co2', owner, h.design('isru-co2-capture.json'), { kind: 'placement', pos: [0, 0], time: h.time });
   const elec = make('elec', owner, h.design('isru-electrolyzer.json'), { kind: 'placement', pos: [15, 0], time: h.time });
   const smelter = make('smelter', owner, h.design('isru-smelter.json'), { kind: 'placement', pos: [30, 0], time: h.time });
@@ -332,7 +332,7 @@ test('piped same-plot transfers (solids & fluids, resource & kg filter) and mobi
 
   // Mobile hauler carrying refined stock + raw ore drives 40m and delivers partial kg to a fabricator.
   const fab = make('fab', owner, h.design('fabricator.json'), { kind: 'placement', pos: [0, 0], time: h.time, battery_Wh: 0 });
-  const hauler = make('hauler', owner, h.design('hauler.json'), { pos: [0, -35], time: h.time });
+  const hauler = make('hauler', owner, h.shipped('hauler.json'), { pos: [0, -35], time: h.time });
   hauler.state.stock = { iron_steel: 20, aluminum: 5 };
   hauler.state.ore = { iron_oxide: 10 };
   hauler.stock_mJ = { iron_steel: 600000, aluminum: 150000, iron_oxide: 50000 };
@@ -598,19 +598,14 @@ async function propellantChain(t, { ore, ore_kg, ore_mJ, extract }) {
   return { methane_kg, refine_mJ, tailings_kg, methane_mJ: sab_after.thing.stock_mJ.methane };
 }
 
-test('full propellant chain from water_ice: CO2 capture, ice melt, electrolysis, Sabatier, water recycled', async (t) => {
-  const ice = await propellantChain(t, { ore: 'water_ice', ore_kg: 5, ore_mJ: 250000, extract: 'extract_water_ice' });
-  assert.ok(ice.methane_mJ > 0);
-  // About 126 MJ of electricity per kg CH4 from ice, most of it electrolysis.
-  const MJ_per_kg = ice.refine_mJ / 1e9 / ice.methane_kg;
-  assert.ok(MJ_per_kg > 110 && MJ_per_kg < 140, `${MJ_per_kg} MJ/kg CH4`);
-});
-
-test('full propellant chain from clay_phyllosilicate costs far more per kg CH4 than ice and leaves tailings', async (t) => {
+test('the full propellant chain (CO2 capture, water, electrolysis, Sabatier, water recycled) from clay_phyllosilicate costs far more per kg CH4 than ice and leaves tailings', async (t) => {
   const clay = await propellantChain(t, { ore: 'clay_phyllosilicate', ore_kg: 20, ore_mJ: 900000, extract: 'extract_water_clay' });
   const ice = await propellantChain(t, { ore: 'water_ice', ore_kg: 5, ore_mJ: 250000, extract: 'extract_water_ice' });
   assert.ok(near(clay.methane_kg, ice.methane_kg));
+  // About 126 MJ of electricity per kg CH4 from ice, most of it electrolysis.
+  assert.ok(ice.methane_mJ > 0);
   const clayMJ = clay.refine_mJ / 1e9 / clay.methane_kg, iceMJ = ice.refine_mJ / 1e9 / ice.methane_kg;
+  assert.ok(iceMJ > 110 && iceMJ < 140, `${iceMJ} MJ/kg CH4 from ice`);
   assert.ok(clayMJ > 1.5 * iceMJ, `clay ${clayMJ} vs ice ${iceMJ} MJ per kg CH4`);
   // 1.2 kg of water from clay leaves 13.8 kg of tailings; from ice, under 0.08 kg.
   assert.ok(near(clay.tailings_kg, 1.2 / 0.08 * 0.92) && clay.tailings_kg > 100 * ice.tailings_kg);
@@ -695,7 +690,7 @@ test('a legacy saved thing with no stock, ore or stock_mJ loads cleanly and feed
   const owner = h.player('Ann');
   h.plot(owner, [0, 0]);
   addPower(h, owner, { battery_Wh: 500000 });
-  const hauler = make('hauler', owner, h.design('hauler.json'), { pos: [0, -30], time: h.time });
+  const hauler = make('hauler', owner, h.shipped('hauler.json'), { pos: [0, -30], time: h.time });
   hauler.state.soil = [0, 0.5];
   hauler.soil_mJ = 700000;
   const smelter = make('smelter', owner, h.design('isru-smelter.json'), { kind: 'placement', pos: [0, 0], time: h.time, battery_Wh: 0 });

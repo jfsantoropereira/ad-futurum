@@ -90,9 +90,8 @@ describe('Material thermal table & component specs (shared/thermal-materials.js)
     assert.equal(Object.keys(THERMAL_MATERIALS).length, Object.keys(MATERIALS).length);
     const v = validateThermalMaterials();
     assert.equal(v.ok, true, `validation errors: ${v.errors.join('; ')}`);
-    assert.equal(BATTERY_THERMAL.t_min_K, 253);
-    assert.equal(ELECTRONICS_THERMAL.t_min_K, 233);
-    assert.equal(ELECTRONICS_THERMAL.t_max_K, 358);
+    // What a battery and electronics stand is a limit players design to.
+    assert.deepEqual([BATTERY_THERMAL.t_min_K, ELECTRONICS_THERMAL.t_min_K, ELECTRONICS_THERMAL.t_max_K], [253, 233, 358]);
     assert.ok(ISRU_THERMAL.smelter.t_throttle_K < ISRU_THERMAL.smelter.t_max_K);
     assert.ok(RADIATOR_DEFAULTS.emissivity >= 0.85);
     assert.ok(HEATER_DEFAULTS.efficiency > 0.9);

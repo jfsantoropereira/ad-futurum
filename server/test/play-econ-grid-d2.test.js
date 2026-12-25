@@ -71,6 +71,22 @@ test('D2: redeem nothing_owed explains site-wide netting, owed_J and requested_J
     return json;
   };
 
+  await t.test('pay, give and gift_accept carry field, reason and detail over HTTP and MCP', async () => {
+    const refused = async (name, args) => { const reply = await birchMcp.call(name, args); assert.equal(reply.isError, true, name); return reply.structuredContent; };
+    const small = await refused('pay', { site, to: alder.id, J: 500 });
+    assert.deepEqual([small.error, small.field, small.detail], ['payment_too_small', 'J', { min_J: MJ, got_J: 500 }]);
+    assert.match(small.reason, /1 MJ|1000000/i);
+    const unknown = await post('/api/pay', kBirch.token, { site, to: alder.id, J: MJ, bogus: 1 }, 400);
+    assert.deepEqual([unknown.error, unknown.field], ['bad_input', 'bogus']);
+    assert.match(unknown.reason, /allowed.*to.*site.*J/i);
+    const both = await refused('give', { to: alder.id, thing: 'birch-bank', plot: 'p-1' });
+    assert.deepEqual([both.error, both.field], ['bad_input', 'plot']);
+    assert.match(both.reason, /not both/i);
+    const missing = await refused('gift_accept', {});
+    assert.deepEqual([missing.error, missing.field], ['bad_input', 'id']);
+    assert.match(missing.reason, /missing/i);
+  });
+
   // Case 1: Neither player has net title (both 0).
   const zeroHttp = await post('/api/redeem', kBirch.token, {
     site, source: 'alder-bank', into: 'birch-bank', J: 5 * MJ,

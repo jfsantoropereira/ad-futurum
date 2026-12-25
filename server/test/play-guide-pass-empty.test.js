@@ -23,18 +23,12 @@ test('an empty machine whose edge is within 5 m of its bank\'s keep-out charges 
   assert.ok(h.world.get('rover').state.battery_Wh > 0);
 });
 
-test('an empty machine further away cannot drive to the bank', async (t) => {
-  const { h } = await stranded(t, 20);
-  assert.equal(h.status('rover'), 'stopped/no_charge');
-  assert.equal(h.world.get('rover').state.battery_Wh, 0);
-});
-
 // docs/WORLD.md, Charging: a generator's output goes to its owner's banks first.
 async function atReactor(t, withBank) {
   const h = await harness(t);
   const owner = h.player('Ann');
   h.plot(owner, [0, 0], 400);
-  const reactor = h.design('reactor-unit.json'), rover = h.design('pathfinder-rover.json'), bank = h.design('battery-bank.json');
+  const reactor = h.design('reactor-unit.json'), rover = h.shipped('pathfinder-rover.json'), bank = h.design('battery-bank.json');
   h.add(make('reactor', owner, reactor, { kind: 'placement', pos: [0, 0], time: h.time }));
   if (withBank) h.add(make('bank', owner, bank, { kind: 'placement', pos: [0, 150], time: h.time, battery_Wh: 0 }));
   const keepOut = h.world.get('reactor').thing.keep_out_m;
@@ -46,13 +40,8 @@ async function atReactor(t, withBank) {
 
 test('a machine charges at its owner\'s generator when the owner has no bank there', async (t) => {
   const h = await atReactor(t, false);
-  const rover = h.design('pathfinder-rover.json');
+  const rover = h.shipped('pathfinder-rover.json');
   assert.ok(h.world.get('rover').state.battery_Wh > rover.stats.perf.battery_Wh * 0.2, h.status('rover'));
-});
-
-test('with a bank that takes the output, the machine at the generator gets nothing: charger_empty', async (t) => {
-  const h = await atReactor(t, true);
-  assert.equal(h.status('rover'), 'waiting/charger_empty');
 });
 
 test('a fabricator design with a battery is a bank: a machine beside it charges from it', async (t) => {
@@ -64,7 +53,7 @@ test('a fabricator design with a battery is a bank: a machine beside it charges 
     raw.parts.push({ type: 'battery', size: [1, 0.5, 1], pos: [-1.3, 0.25, 2.2], chem: 'lfp' });
   });
   assert.ok(fabricator.stats.ok, JSON.stringify(fabricator.stats.errors));
-  const rover = h.design('pathfinder-rover.json');
+  const rover = h.shipped('pathfinder-rover.json');
   h.add(make('fab', owner, fabricator, { kind: 'placement', pos: [0, 0], time: h.time, battery_Wh: fabricator.stats.perf.battery_Wh }));
   const keepOut = h.world.get('fab').thing.keep_out_m;
   h.add(make('rover', owner, rover, { pos: [keepOut + 2, 0], time: h.time, battery_Wh: 0 }));

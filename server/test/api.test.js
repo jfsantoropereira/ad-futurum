@@ -7,7 +7,9 @@ import test from 'node:test';
 import { computeDesign } from '../../shared/design.js';
 import { ECON, PALLET, STARSHIP } from '../../shared/constants.js';
 import { makeGame } from '../game.js';
-import { fixture, root, sample, sampleAdf1 } from './fixture.js';
+import { seedSeason0 } from '../season0.js';
+import { openStore } from '../storage.js';
+import { buildAdf1, fixture, root, sample, sampleAdf1 } from './fixture.js';
 
 const box = (name, size = [1, 1, 1], material = 'aluminum') => ({
   format: 'adf/0', name, kind: 'structure', parts: [{ type: 'box', size, material }],
@@ -127,6 +129,8 @@ test('manifest constraints, retained revisions, SSE and transactional errors', a
   const set = (id, qty, status = 200) => f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: id, qty } }, status);
   const get = () => f.json('/api/manifest', { token });
   const design = { ...sampleAdf1, name: 'Manifest rover' };
+  const narrower = { ...design, params: { ...(design.params ?? {}), wheel_r: 0.24 } };
+  for (const version of [design, narrower]) await buildAdf1(version);
   const rover = await save(design);
   assert.equal(await frame(), `event: design\ndata: ${JSON.stringify({ id: rover.id, name: design.name })}`);
   assert.equal((await set(rover.id, 1, 409)).error, 'unproved_vehicle');
@@ -144,7 +148,7 @@ test('manifest constraints, retained revisions, SSE and transactional errors', a
   assert.equal(manifest.balance_after_J, undefined);
   assert.equal(manifest.placements.length, 2);
   assert.ok(manifest.placements.every(({ tilt }) => tilt === 'none'));
-  const replacement = await save({ ...design, params: { ...(design.params ?? {}), wheel_r: 0.24 } });
+  const replacement = await save(narrower);
   assert.notEqual(replacement.id, rover.id);
   assert.equal((await get()).items[0].design_id, rover.id);
   assert.equal((await f.json(`/api/designs/${rover.id}`, { token })).id, rover.id);
@@ -177,15 +181,15 @@ test('relative changes apply to what the server holds and every change bumps the
   t.after(() => reader.cancel().catch(() => {}));
   let stream = '';
   const versions = [];
-  async function drain() {
-    // read whatever frames have arrived; the server writes them before it answers
-    for (;;) {
-      const chunk = await Promise.race([reader.read(), new Promise((r) => setTimeout(() => r(null), 150))]);
-      if (!chunk) break;
-      stream += Buffer.from(chunk.value).toString();
+  async function readTo(last) {
+    while (versions.at(-1) !== last) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      stream += Buffer.from(value).toString();
+      const whole = stream.lastIndexOf('\n\n') + 1;
+      for (const m of stream.slice(0, whole).matchAll(/event: manifest\ndata: (\{.*\})/g)) versions.push(JSON.parse(m[1]).version);
+      stream = stream.slice(whole);
     }
-    for (const m of stream.matchAll(/event: manifest\ndata: (\{.*\})/g)) versions.push(JSON.parse(m[1]).version);
-    stream = '';
   }
   const { id } = await f.json('/api/designs', { method: 'POST', token, body: { design: box('Crate', [0.5, 0.5, 0.5], 'aluminum') } });
   const post = (body, status = 200) => f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: id, ...body } }, status);
@@ -227,7 +231,7 @@ test('relative changes apply to what the server holds and every change bumps the
   await f.json('/api/manifest/items', { method: 'POST', token, body: { design_id: id, add: 1, slot: 0 } });
   assert.equal((await f.json(`/api/manifest/items/${id}`, { method: 'DELETE', token })).version, v + 2);
 
-  await drain();
+  await readTo(v + 2);
   // one event per change, each carrying the version it produced
   assert.deepEqual(versions, Array.from({ length: v + 2 }, (_, i) => i + 1));
 });
@@ -247,6 +251,11 @@ test('pallet slots persist and requests target a slot or the ship total', async 
   await mode('invalid', 400);
   const empty = await mode('pallets');
   assert.equal(empty.mode, 'pallets');
+  // The deck's own mass comes off what a pallet may carry: 16.0 t of steel is under a sixth of the ship's 100 t, and refused.
+  assert.equal(PALLET.deck_mass_kg, Math.PI * 4 ** 2 * 25);
+  assert.equal(PALLET.payload_kg, 100000 / 6 - PALLET.deck_mass_kg);
+  const { id: plate } = await save(box('Over deck limit', [2, 1, 1.02], 'steel'));
+  assert.equal((await set(plate, 1, 0, 409)).error, 'mass');
   assert.deepEqual(empty.ship.pallet, PALLET);
   assert.deepEqual(empty.slots, [0, 1, 2, 3, 4, 5].map((slot) => ({ slot, mass_kg: 0, cost_J: 0, fits: true })));
   await set(id, 1, 6, 400);
@@ -330,22 +339,6 @@ test('piece caps apply to a bay, each pallet and the whole ship', async (t) => {
   assert.equal((await get()).placements.length, STARSHIP.max_pieces);
 });
 
-test('pallet deck mass is reserved from the load allowance', async (t) => {
-  const f = await fixture(t);
-  const { token } = await f.signup('Deck');
-  const { ship: { pallet } } = await f.json('/api/manifest', { token });
-  assert.equal(pallet.deck_mass_kg, Math.PI * 4 ** 2 * 25);
-  assert.equal(pallet.payload_kg, 100000 / 6 - pallet.deck_mass_kg);
-  await f.json('/api/manifest', { method: 'PATCH', token, body: { mode: 'pallets' } });
-  const { id } = await f.json('/api/designs', {
-    method: 'POST', token, body: { design: box('Over deck limit', [2, 1, 1.02], 'steel') },
-  });
-  const rejected = await f.json('/api/manifest/items', {
-    method: 'POST', token, body: { design_id: id, qty: 1, slot: 0 },
-  }, 409);
-  assert.equal(rejected.error, 'mass');
-});
-
 test('manifest reads reuse cached placements and only repack changed pallets', async () => {
   const player = { id: 'player' };
   let site = 'jezero';
@@ -425,11 +418,11 @@ test('manifest uses the design hull and reports tilt for Season 0 cargo', async 
   const set = (id, qty, status = 200) => f.json('/api/manifest/items', {
     method: 'POST', token, body: { design_id: id, qty },
   }, status);
-  for (const file of ['habitat', 'greenhouse', 'regolith-plant', 'propellant-plant', 'tank-methane', 'aircraft', 'solar-array']) {
+  for (const file of ['habitat', 'greenhouse', 'regolith-plant', 'propellant-plant', 'tank-methane', 'solar-array']) {
     const design = JSON.parse(await readFile(path.join(root, 'content', 'season0', `${file}.json`), 'utf8'));
     const { id } = designs.find(({ name }) => name === design.name);
-    if (file === 'aircraft' || file === 'solar-array') {
-      assert.equal((await set(id, 1, 409)).error, file === 'aircraft' ? 'folding_required' : 'footprint');
+    if (file === 'solar-array') {
+      assert.equal((await set(id, 1, 409)).error, 'footprint');
       continue;
     }
     const manifest = await set(id, 1);
@@ -500,9 +493,13 @@ test('Season 0 reimports changed files and keeps the last valid site layout', as
   ];
   for (const link of invalidLinks) {
     await write('site-jezero.json', { placements, links: [link] });
-    await f.start({ root: testRoot });
-    assert.deepEqual(await f.json('/api/sites/jezero/placements'), initial);
-    await f.close();
+    const store = openStore(path.join(f.dir, 'data'), 7);
+    try {
+      const kept = [store.siteLinks('jezero'), store.placements('jezero')];
+      seedSeason0(store, seed);
+      assert.deepEqual([store.siteLinks('jezero'), store.placements('jezero')], kept);
+      assert.equal(kept[0].length, 2);
+    } finally { store.close(); }
   }
 
   const changed = box('Habitat', [1.5, 1, 1]);

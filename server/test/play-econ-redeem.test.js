@@ -145,7 +145,7 @@ test('a redemption closed by an active socket charge reports spendable_exhausted
   // before the grid round so the active socket reservation consumes the entire 1 MJ spendable
   // balance while debtor still owes creditor and posting holds are zero.
   addBank('seller-bank', host, 1200 * MJ, [400, 0]);
-  h.add(make('rover', creditor, h.design('starter-buggy.json'), { pos: [404, 0], time: h.time, battery_Wh: 100 }));
+  h.add(make('rover', creditor, h.shipped('starter-buggy.json'), { pos: [404, 0], time: h.time, battery_Wh: 100 }));
   makeEconWrites({ econ: h.store.econ, stage: h.world }).pay(debtor, { to: creditor.id, site, J: 1 * MJ });
   market().write.socket(host, { bank: 'seller-bank', price: 2000 });
   const since = mark();

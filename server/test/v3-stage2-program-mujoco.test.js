@@ -7,11 +7,8 @@
 // ADF_TEST_PYTHON names a Python with MuJoCo 4.1, as server/test/v3-physics-bridge.test.js does.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import path from 'node:path';
 import test from 'node:test';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 
 import { makeKey } from '../auth.js';
 import { makeBooks } from '../econ/books.js';
@@ -24,9 +21,8 @@ import { attachPhysicsBridge, close as closeOrch2 } from '../v3/orch2-physics.js
 // Registers the adf/1 pipeline stages (CAD, structure, thermal, propulsion) makeDesign uses.
 import '../v3/mount.js';
 import { EPOCH, flat, harness, make } from './world-fixture.js';
+import { pythonWorker } from './python-worker.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 // Rolling ground with a scatter of 10-15 cm stones on the drive from (10, 10) to (16, 10),
 // and a 2.5 m wall at x > 53.5 for the rovers that must fail.
@@ -276,31 +272,6 @@ test('the physics driver ends steps: complete moves on, failure runs the on fall
 // Live MuJoCo 4.1 worker
 // ---------------------------------------------------------------------------
 
-async function spawnWorker(t) {
-  const child = spawn(process.env.ADF_TEST_PYTHON, [path.join(REPO_ROOT, 'physics-worker', 'server.py'),
-    '--host', '127.0.0.1', '--port', '0', '--token', 'e2e-tok'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(() => {
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
-  });
-  return new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => reject(new Error('Python worker startup timeout')), 15000);
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) {
-        clearTimeout(timer);
-        resolve(JSON.parse(buf.slice(0, nl)));
-      }
-    });
-    child.stderr.on('data', (chunk) => { buf += chunk.toString('utf8'); });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Python worker exited early (${code}): ${buf}`));
-    });
-  });
-}
-
 /** Run the world on a clock that keeps pace with the worker's real time. */
 function realtime(t, { clock, world }) {
   const real0 = Date.now(), base = clock.now;
@@ -339,7 +310,7 @@ test('live MuJoCo: program_set drives an adf/1 rover over rocks, fails genuinely
 }, async (t) => {
   const stage = await makeStage(t);
   const { clock, store, world, books, alice, rover, buggy } = stage;
-  const worker = await spawnWorker(t);
+  const worker = await pythonWorker(t, 'e2e-tok');
   const bridge = createPhysicsBridge({
     stage: world, store, idleTimeoutMs: 0, now: () => clock.now, programIdleGraceMs: 300,
     env: { ADF_PHYSICS_TOKEN: 'e2e-tok', ADF_PHYSICS_WORKERS: `ws://127.0.0.1:${worker.port}/worker` },
@@ -444,7 +415,7 @@ test('live MuJoCo: driving >20 m across the 16 m patch boundary recenters the te
 }, async (t) => {
   const stage = await makeStage(t);
   const { clock, store, world, books, alice, rover } = stage;
-  const worker = await spawnWorker(t);
+  const worker = await pythonWorker(t, 'e2e-tok');
   const bridge = createPhysicsBridge({
     stage: world, store, idleTimeoutMs: 0, now: () => clock.now, programIdleGraceMs: 300,
     env: { ADF_PHYSICS_TOKEN: 'e2e-tok', ADF_PHYSICS_WORKERS: `ws://127.0.0.1:${worker.port}/worker` },

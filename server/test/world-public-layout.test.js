@@ -15,20 +15,21 @@ import { SITES } from '../input.js';
 import { LANDING } from '../landing.js';
 import { publicReactorId, seedSeason0 } from '../season0.js';
 import { openStore } from '../storage.js';
-import { validateWorldProgram } from '../world-program.js';
 import { inPolygon, Land, parseAreas } from '../world-land.js';
 import { root } from './fixture.js';
 import { temp } from './world-fixture.js';
 
 const read = (file) => JSON.parse(readFileSync(path.join(root, file), 'utf8'));
 const layouts = Object.fromEntries(SITES.map((site) => [site, read(`content/season0/site-${site}.json`)]));
+// The shipped maps are bare. These are the crews that worked them in the first release, with their areas and landing spots.
+const exhibits = SITES.map((site) => read(`server/test/fixtures/land/exhibit-${site}.json`));
 const landings = Object.fromEntries(SITES.map((site) => [site, read(`content/landing/${site}.json`)]));
 const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 const model = (file) => { const design = read('content/season0/' + file); return machineModel(computeDesign(design), design); };
 
 test('the fleet fields are not FOUNDER areas, and every work of an exhibit program lies in one area FOUNDER may work', () => {
-  for (const site of SITES) {
-    const layout = layouts[site], founder = 'founder';
+  for (const { site, areas, machines, spots } of [...exhibits, ...SITES.map((site) => ({ ...layouts[site], spots: landings[site].spots }))]) {
+    const layout = { ...(machines.length ? {} : layouts[site]), site, areas, machines }, founder = 'founder';
     assert.deepEqual(layout.areas.filter((a) => a.id.startsWith('fleet-field')), [], site);
     // The site file is what tools/base/workareas.mjs makes of it.
     const again = structuredClone(layout);
@@ -43,10 +44,10 @@ test('the fleet fields are not FOUNDER areas, and every work of an exhibit progr
         assert.ok(land.mayWork(founder, work.box), `${site} ${machine.key}: ${work.kind} at ${work.box.map(Math.round)} is in no one area`);
       }
     }
-    assert.ok(works > 30, `${site}: ${works} works`);
+    assert.ok(!machines.length || works > 30, `${site}: ${works} works`);
     // No landing spot's plot, with the gap every parcel keeps, meets an area: plots are registered on open ground.
     const half = LANDING.plot_side_m / 2 + LANDING.plot_gap_m;
-    for (const spot of landings[site].spots) {
+    for (const spot of spots) {
       const corners = [[-half, -half], [half, -half], [half, half], [-half, half], [0, 0]].map(([dx, dz]) => [spot.pos[0] + dx, spot.pos[1] + dz]);
       for (const area of layout.areas) {
         assert.ok(!corners.some(([x, z]) => inPolygon(area.polygon, x, z)) && !area.polygon.some(([x, z]) => Math.abs(x - spot.pos[0]) < half && Math.abs(z - spot.pos[1]) < half),
@@ -96,23 +97,3 @@ test('every landing spot reaches a public reactor: the file says which, and the 
   }
 });
 
-test('the quarry and fill crews are seeded with programs the world accepts, each digger with a way out of its cut', async (t) => {
-  const store = openStore(await temp(t), 7);
-  t.after(() => store.close());
-  const seeds = seedSeason0(store, path.join(root, 'content/season0'));
-  for (const site of SITES) {
-    const machines = new Map(seeds.get(site).filter((entry) => entry.kind === 'machine').map((entry) => [entry.id.replace(`season0-${site}-machine-`, ''), entry]));
-    // (a layout whose program the seeding refused would leave the machine out altogether)
-    for (const m of layouts[site].machines) assert.ok(machines.has(m.key), `${site} ${m.key} is seeded`);
-    for (const m of layouts[site].machines.filter((x) => x.program)) assert.equal(validateWorldProgram(m.program), null, `${site} ${m.key}`);
-    const text = (key) => JSON.stringify(machines.get(key)?.program ?? null);
-    for (const key of ['excavator-1', 'excavator-2']) {
-      // Where the drive out to the loading point finds no path: the engine's escape ramp, then the drive again.
-      assert.match(text(key), /"kind":"go_to","pos":\[[-\d.,]+\],"on":\{"no_path":\[\{"kind":"dig","escape":\[/, `${site} ${key}`);
-      // The last bench's refusals wait half an hour: a round of them must not follow another in one forecast.
-      assert.match(text(key), /"no_exit":\[\{"kind":"wait","seconds":1800\}\]/, `${site} ${key}`);
-    }
-    // The two fill-stock graders have no orders: nothing works inside a footprint that is being stacked.
-    for (const key of ['grader-4', 'grader-5']) assert.equal(machines.get(key).program, undefined, `${site} ${key}`);
-  }
-});

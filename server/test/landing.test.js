@@ -338,10 +338,17 @@ test('a busy world is asked again; nothing is recorded until it has applied the 
   const errors = [];
   const landing = makeLanding({ ...job, store, world, env, clock: () => closes, log: { error: (...a) => errors.push(a), log() {} } });
   t.after(() => landing.stop());
+  // Refused at once and a second later, landed a second after that.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const landed = () => store.landingWindow(store.world().window.closes_at)?.landed.length;
   landing.start();
-  assert.equal(store.landingWindow(store.world().window.closes_at), undefined);
-  for (let i = 0; i < 40 && !store.landingWindow(store.world().window.closes_at); i++) await new Promise((r) => setTimeout(r, 100));
-  assert.equal(store.landingWindow(store.world().window.closes_at).landed.length, 3);
+  await landing.ready;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(landed(), undefined);
+  t.mock.timers.tick(1000);
+  assert.equal(landed(), undefined);
+  t.mock.timers.tick(1000);
+  assert.equal(landed(), 3);
   assert.equal(inner.calls.length, 1);
   assert.deepEqual(errors, []);
 });

@@ -9,7 +9,6 @@
 // ADF_TEST_PYTHON names a Python with MuJoCo 4.1 (as the other live tests).
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
@@ -22,6 +21,7 @@ import { makeDesign } from '../input.js';
 import { getPhysicsBridge } from '../v3/orch2-physics.js';
 import { makeTestReadBudget, PASSWORD } from './fixture.js';
 import { flat, make } from './world-fixture.js';
+import { pythonWorker } from './python-worker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -56,31 +56,6 @@ function controlRover() {
   };
 }
 
-async function spawnWorker(t) {
-  const child = spawn(process.env.ADF_TEST_PYTHON, [path.join(REPO_ROOT, 'physics-worker', 'server.py'),
-    '--host', '127.0.0.1', '--port', '0', '--token', TOKEN], { stdio: ['ignore', 'pipe', 'pipe'] });
-  t.after(() => {
-    try { child.kill('SIGTERM'); } catch { /* ignore */ }
-  });
-  return new Promise((resolve, reject) => {
-    let buf = '';
-    const timer = setTimeout(() => reject(new Error('Python worker startup timeout')), 15000);
-    child.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) {
-        clearTimeout(timer);
-        resolve(JSON.parse(buf.slice(0, nl)));
-      }
-    });
-    child.stderr.on('data', (chunk) => { buf += chunk.toString('utf8'); });
-    child.once('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Python worker exited early (${code}): ${buf}`));
-    });
-  });
-}
-
 function waitFor(check, ms, what, intervalMs = 250) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
@@ -108,7 +83,7 @@ test('live MuJoCo: machine_telemetry, machine_actuate, machine_set_damping and a
   skip: LIVE_SKIP,
   timeout: 240_000,
 }, async (t) => {
-  const worker = await spawnWorker(t);
+  const worker = await pythonWorker(t, TOKEN);
   const parent = process.env.DATA_DIR ?? process.env.TMPDIR ?? '/tmp';
   await mkdir(parent, { recursive: true });
   const dir = await mkdtemp(path.join(parent, 'adf-track-e-'));
@@ -219,7 +194,8 @@ test('live MuJoCo: machine_telemetry, machine_actuate, machine_set_damping and a
   const actDisp = afterAct.pos[0] - x0;
   assert.ok(actDisp > 1.5, `machine_actuate moved the rover: ${actDisp.toFixed(2)} m`);
   assert.ok(afterAct.battery_mJ < live.battery_mJ, 'and drew its battery');
-  await sleep(1500);
+  // (Read in the process: the MCP tool answers 90 calls a minute.)
+  await waitFor(async () => (await bridge.getMachineTelemetry(ID))?.speed_mps < 0.1, 15000, 'the rover to stop', 50);
   const held = await telemetry();
   await sleep(1000);
   const heldLater = await telemetry();

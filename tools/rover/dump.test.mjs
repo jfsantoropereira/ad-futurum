@@ -16,7 +16,7 @@ test('a refused dump keeps its soil in the hopper, by volume and by mass', async
   let terrain;
   try { terrain = await createTerrain('korolev'); } finally { globalThis.fetch = fetch; }
   t.after(() => terrain.dispose());
-  const design = JSON.parse(await readFile(new URL('content/season0/excavator.json', root)));
+  const design = JSON.parse(await readFile(new URL('server/test/fixtures/adf0/excavator.json', root)));
   const stats = computeDesign(design), specs = prepareParts(expandParts(design), stats), equipment = makeEquipment(specs, stats);
   const pose = { position: new THREE.Vector3(0, terrain.heightAt(0, 0) - stats.bbox.min[1] + 0.012, 0), rotation: new THREE.Quaternion(),
     linear: new THREE.Vector3(), angular: new THREE.Vector3() };
