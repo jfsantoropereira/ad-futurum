@@ -84,9 +84,13 @@ test('ADF_WORLD=off: no engine, no terrain grids read, and everything else works
     assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
   }
   assert.deepEqual(await server.json('/api/admin/world/machines/x/program', { method: 'PUT', headers: { Authorization: 'Bearer ' + ADMIN }, body: { steps: [] } }, 404), { error: 'world_off' });
-  const { client, names } = await mcp(server.url(), token);
+  for (const [route, body] of [['/api/machines/abc/command', { kind: 'go_to', pos: [0, 0] }], ['/api/sites/jezero/claims', {}]]) {
+    assert.deepEqual(await server.json(route, { method: 'POST', token, body }, 404), { error: 'world_off' }, route);
+  }
+  const { client, names, call } = await mcp(server.url(), token);
   t.after(() => client.close());
   for (const name of [...READS, ...ORDERS]) assert.ok(!names.includes(name), name + ' is not offered');
+  assert.ok(!(await call('guide', { topic: 'all' })).text.includes('# Mars world'), 'the guide leaves the engine out');
   assert.ok(!client.getInstructions().includes('machine') || !/machine_|site_snapshot|terrain_scan/.test(client.getInstructions()));
 });
 

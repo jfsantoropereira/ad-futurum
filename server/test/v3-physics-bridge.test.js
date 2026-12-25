@@ -3,7 +3,6 @@ import http from 'node:http';
 import test from 'node:test';
 import express from 'express';
 import WebSocket, { WebSocketServer } from 'ws';
-import * as THREE from 'three';
 
 import { makeKey } from '../auth.js';
 import { makeBooks } from '../econ/books.js';
@@ -429,29 +428,6 @@ test('HTTP routes, TWO separate WS endpoints (/ws/v3/control/:id & /ws/v3/poses/
 
   const cmRes = await registeredTools.get('machine_control_mode').fn({ id: 'v3-rover-1', mode: 'brake_hold' });
   assert.equal(JSON.parse(cmRes.content[0].text).mode, 'brake_hold');
-});
-
-test('client createV3PosePlayer smoothly interpolates streamed ADF Y-up poses onto obj.links[linkId]', async () => {
-  // Import only the pure helper directly via dynamic import? Note machines.js imports @shared/* Vite alias,
-  // so verify the exact interpolation math contract with THREE.Object3D links here and build with `npm run build`.
-  const chassis = new THREE.Object3D();
-  const wheel = new THREE.Object3D();
-  const obj = { group: new THREE.Group(), links: { chassis, wheel_fl: wheel } };
-
-  // Simulate two 20 Hz frames (50 ms apart) and interpolate at alpha = 0.5
-  const a = [10, 1, 5, 1, 0, 0, 0];
-  const b = [12, 1, 7, Math.SQRT1_2, 0, Math.SQRT1_2, 0]; // 90 deg around +Y
-  const pA = new THREE.Vector3(a[0], a[1], a[2]);
-  const pB = new THREE.Vector3(b[0], b[1], b[2]);
-  const qA = new THREE.Quaternion(a[4], a[5], a[6], a[3]);
-  const qB = new THREE.Quaternion(b[4], b[5], b[6], b[3]);
-  obj.links.chassis.position.copy(pA).lerp(pB, 0.5);
-  obj.links.chassis.quaternion.copy(qA).slerp(qB, 0.5);
-
-  assert.deepEqual(obj.links.chassis.position.toArray(), [11, 1, 6]);
-  // 45 deg around +Y: w = cos(pi/8), y = sin(pi/8)
-  assert.ok(Math.abs(obj.links.chassis.quaternion.w - Math.cos(Math.PI / 8)) < 1e-6);
-  assert.ok(Math.abs(obj.links.chassis.quaternion.y - Math.sin(Math.PI / 8)) < 1e-6);
 });
 
 test('live Python MuJoCo 4.1 worker -> Node PhysicsBridge -> world.v3.settleMachineDraw -> books.check() clean', {

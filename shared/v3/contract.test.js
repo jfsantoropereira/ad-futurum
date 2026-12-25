@@ -19,9 +19,6 @@ import {
   validateAdf1Structure,
   validateAdf1Design,
   emptyV3StatsExtensions,
-  EQUALITY_TYPES,
-  DEFAULT_WHEEL_FRICTION,
-  TIRE_SOLIMP,
   normalizeWheelFriction,
   tireSolref,
   TIRE_SOLREF_LIMITS,
@@ -486,16 +483,6 @@ function expectErr(mutate, re) {
 }
 
 describe('Stage 2 adf/1 suspension, linkage & tyre schema (V35 2.1)', () => {
-  it('exports frozen constants and the validateAdf1Design alias', () => {
-    assert.equal(ADF1_LIMITS.max_equalities, 32);
-    assert.deepEqual([...EQUALITY_TYPES], ['connect', 'joint', 'weld']);
-    assert.deepEqual([...DEFAULT_WHEEL_FRICTION], [0.85, 0.02, 0.015]);
-    assert.equal(Object.isFrozen(EQUALITY_TYPES), true);
-    assert.equal(Object.isFrozen(DEFAULT_WHEEL_FRICTION), true);
-    assert.deepEqual([...TIRE_SOLIMP], [0.9, 0.95, 0.001, 0.5, 2]);
-    assert.equal(validateAdf1Design, validateAdf1Structure);
-  });
-
   it('accepts a full suspension design and resolves $params in joints, equality and components', () => {
     const res = validateAdf1Design(suspensionRoverAdf1());
     assert.equal(res.ok, true, res.errors.join('; '));

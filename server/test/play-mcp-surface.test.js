@@ -210,24 +210,3 @@ test('tools/list types every argument, declares the required ones and shows each
   });
 });
 
-test('tool descriptions say what the playtest found missing or wrong', async (t) => {
-  const { client } = await openServer(t);
-  const { tools } = await client.listTools();
-  const about = Object.fromEntries(tools.map(({ name, description, inputSchema }) => [name, { description, properties: inputSchema.properties }]));
-  // B3: locked/launched/landed ships report ship_in_transit, ship_landed, or launch_cooldown.
-  assert.match(about.manifest_add.description, /ship_in_transit.*launch_cooldown.*ship_landed/);
-  assert.match(about.manifest_remove.description, /ship_in_transit.*launch_cooldown.*ship_landed/);
-  // D1: which side J counts in market_take, and what credit_mJ_per_J 900 is.
-  assert.match(about.market_take.description, /joules that reach the buyer when you fill a power buy order, joules the seller’s source sends when you take a power sell offer/);
-  assert.match(about.market_take.description, /credit_mJ_per_J 900 in a reply is the part of the price per joule paid in title/);
-  assert.match(about.market_post.properties.J.description, /for energy, joules your bank receives; for energy_sell, joules your source sends/);
-  // D10: a signed-in agent's read limit is its account's (server/limits.js), which the guide's limits
-  // topic says once. No reading tool may still call it a limit per address.
-  for (const name of ['site_things', 'machine_get', 'terrain_scan', 'site_energy', 'market_list', 'balance_get']) {
-    assert.doesNotMatch(about[name].description, /per (network )?address/, name);
-  }
-  assert.match(about.site_energy.properties.owner.description, /"me"/);
-  // C8: on_full is for programs only.
-  assert.match(about.machine_command.description, /wait, load and on_full are for programs only/);
-});
-

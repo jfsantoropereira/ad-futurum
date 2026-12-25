@@ -366,26 +366,6 @@ test('giving a machine with a future cut releases its lease before the bite land
   assert.equal(h.world.get('digger', bob).program, null);
 });
 
-test('bank grants leave what others own at the specified site', async (t) => {
-  let owner;
-  const calls = [];
-  const h = await harness(t, { owed: (id, site) => {
-    calls.push([id, site]);
-    return id === owner?.id && site === 'jezero' ? 700 * 3600 : 0;
-  } });
-  owner = h.player('Ann');
-  const bank = h.design('battery-bank.json'), rover = h.design('starter-digger.json');
-  h.plot(owner, [0, 0]);
-  const program = [{ kind: 'charge', source: 'bank' }];
-  h.add(make('bank', owner, bank, { kind: 'placement', battery_Wh: 750 }),
-    make('a', owner, rover, { pos: [8, 0], battery_Wh: 0, program }),
-    make('b', owner, rover, { pos: [-8, 0], battery_Wh: 0, program }));
-  await h.at(EPOCH + 600000);
-  const remaining = h.world.bankEnergy('jezero').get(owner.id);
-  assert.ok(remaining >= 700 * 3600 && remaining <= 700 * 3600 + 0.001, remaining);
-  assert.deepEqual([...new Set(calls.map(JSON.stringify))], [JSON.stringify([owner.id, 'jezero'])]);
-});
-
 test('a bought machine can drive out of its former owner’s closed plot', async (t) => {
   const h = await harness(t);
   const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json');

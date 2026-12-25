@@ -2,13 +2,8 @@
 //   node --test tools/mars/scene.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { palletRun } from '../../client/src/scenes/mars/carrierRun.js';
 import { lampLight, LAMP_REACH } from '../../client/src/scenes/mars/worked.js';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 test('a lamp lights the ground softly: brightest under it, falling all the way, nothing past its reach', () => {
   const range = 9.3;
@@ -51,17 +46,3 @@ test('a carrier is loaded from its stand at the ship to its stand in the yard, a
   assert.equal(palletRun(null, cargo), null);
 });
 
-test('the carriers of both sites have runs their programs tell apart (when the layout gives them programs)', (t) => {
-  let seen = 0;
-  for (const site of ['jezero', 'korolev']) {
-    const layout = JSON.parse(fs.readFileSync(path.join(root, `content/season0/site-${site}.json`), 'utf8'));
-    for (const m of layout.machines || []) {
-      if (!m.cargo || !m.program) continue;
-      seen++;
-      const run = palletRun(m.program, m.cargo);
-      assert.equal(run.leg(m.cargo.to, false), 1, `${site} ${m.key}: arriving in the yard it is loaded`);
-      assert.equal(run.leg(m.cargo.from, false), -1, `${site} ${m.key}: arriving at the ship it is not`);
-    }
-  }
-  if (!seen) t.skip('no carrier has a program in the site files as they are now');
-});

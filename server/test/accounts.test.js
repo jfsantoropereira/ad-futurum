@@ -490,13 +490,6 @@ async function providerFixture(t) {
   return { f, fake, start, callback, finish, signInWith, link };
 }
 
-test('the provider list has every provider off with an empty credentials environment', async (t) => {
-  const f = await fixture(t, { env: {} });
-  assert.deepEqual((await f.json('/api/auth/providers')).providers, [
-    { id: 'x', name: 'X', on: false }, { id: 'github', name: 'GitHub', on: false }, { id: 'google', name: 'Google', on: false },
-  ]);
-});
-
 test('providers are off without credentials and on with them', async (t) => {
   const { f, start } = await providerFixture(t);
   const { providers } = await f.json('/api/auth/providers');

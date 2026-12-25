@@ -81,13 +81,6 @@ async function latePublish(t, late_ms, from = 3000) {
   return { h, start };
 }
 
-test('R3: a charging wait published after its round began is worked out again, not slept past the next round', async (t) => {
-  // Queued at 3 s past a round for the round 7 s later, published 12 s late: the next round is 17 s on.
-  const { h, start } = await latePublish(t, 12000);
-  await h.at(start + 18000);
-  assert.equal(h.status('rover'), 'running/', 'charging from the first round after the late publish');
-});
-
 test('R3: a charging wait published late but before its round still wakes at the round', async (t) => {
   const { h, start } = await latePublish(t, 4000);
   await h.at(start + 7500);

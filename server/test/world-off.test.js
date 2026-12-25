@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import test from 'node:test';
-import { fixture, sample, sampleAdf1 } from './fixture.js';
+import { fixture, sample } from './fixture.js';
 
 async function tools(url, token) {
   const client = new Client({ name: 'world-test', version: '1' });
@@ -11,35 +11,6 @@ async function tools(url, token) {
   const list = (await client.listTools()).tools.map((tool) => tool.name);
   return { list, client };
 }
-
-test('ADF_WORLD=off: the server runs without the engine’s routes, tools and scheduler, and everything else works', async (t) => {
-  process.env.ADF_WORLD = 'off';
-  t.after(() => { delete process.env.ADF_WORLD; });
-  const server = await fixture(t);
-  const { token } = await server.signup('OFFPLAYER');
-  // The rest of the game.
-  assert.equal((await server.json('/api/world')).season, 1);
-  const design = await server.json('/api/designs', { method: 'POST', token, body: { design: sampleAdf1 } });
-  assert.equal(typeof design.id, 'string');
-  assert.ok(Array.isArray((await server.json('/api/sites/jezero/placements')).placements));
-  assert.ok(JSON.stringify(await server.json('/api/me', { token })).includes('OFFPLAYER'));
-  // The engine's routes say it is off.
-  for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events', '/api/sites/jezero/changes', '/api/sites/jezero/scan?x=0&z=0',
-    '/api/sites/jezero/tiles?x=0&z=0', '/api/sites/jezero/things?x=0&z=0', '/api/sites/jezero/land', '/api/machines', '/api/machines/abc', '/api/land']) {
-    assert.deepEqual(await server.json(route, { token }, 404), { error: 'world_off' }, route);
-  }
-  assert.deepEqual(await server.json('/api/machines/abc/command', { method: 'POST', token, body: { kind: 'go_to', pos: [0, 0] } }, 404), { error: 'world_off' });
-  assert.deepEqual(await server.json('/api/sites/jezero/claims', { method: 'POST', token, body: {} }, 404), { error: 'world_off' });
-  const { list, client } = await tools(server.url(), token);
-  t.after(() => client.close());
-  for (const name of ['site_snapshot', 'site_changes', 'machines_list', 'machine_get', 'terrain_scan', 'site_things', 'land_get',
-    'claim_register', 'machine_command', 'program_set', 'program_stop']) assert.ok(!list.includes(name), name + ' is not offered');
-  assert.ok(list.includes('design_save') || list.includes('guide'), 'the other tools are: ' + list.join(' '));
-  const guide = await client.callTool({ name: 'guide', arguments: { topic: 'all' } });
-  assert.ok(!guide.content[0].text.includes('# Mars world'), 'the guide leaves the engine out');
-  // No world tables were touched by a scheduler.
-  await new Promise((resolve) => setTimeout(resolve, 300));
-});
 
 test('with the engine on: land over HTTP and MCP, the development plot, and limits on every read', { timeout: 90000 }, async (t) => {
   process.env.ADF_DEV_PLACE = '1';

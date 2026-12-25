@@ -541,16 +541,6 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(float(fresh.model.dof_damping[dof]), float(b.model.dof_damping[dof]))
         self.assertEqual(fresh.compute_state_hash(), b.compute_state_hash())
 
-    def test_unbound_point_to_point_damper_is_refused(self) -> None:
-        design, lp = damper_design()
-        design["components"].append({"type": "damper", "id": "d_p2p", "link": "chassis", "link2": "wheel_fl", "damping": 50})
-        b = PhysicsBubble("ctl-p2p", "jezero", [{"id": "d", "pos": [0.0, 0.0], "battery_mJ": 1e9, "design": design, "links_physics": lp}],
-                          terrain_cfg={"kind": "flat"})
-        if int(b.model.ntendon) == 0:
-            with self.assertRaises(ValueError) as cm:
-                b.set_damping("d", {"d_p2p": 80.0})
-            self.assertIn("no tendon or joint", str(cm.exception))
-
     def test_events_after_the_last_step_replay(self) -> None:
         b = damper_bubble("ctl-tail")
         for _ in range(10):

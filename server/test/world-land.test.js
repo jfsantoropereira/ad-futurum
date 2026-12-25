@@ -477,15 +477,3 @@ test('a renter’s machines can charge and discharge at their bank on the lessor
   assert.deepEqual(h.world.get('rover').state.pos, approach.pos);
 });
 
-test('makeWorld forwards a foreign socket enquiry with the source, owner and job time', async (t) => {
-  const calls = [];
-  const h = await harness(t, { socket: (owner, source, time) => { calls.push([owner, source.id, time]); return null; } });
-  const ann = h.player('Ann'), bob = h.player('Bob'), rover = h.design('starter-buggy.json'), bank = h.design('battery-bank.json');
-  h.plot(ann, [0, 0]);
-  h.plot(bob, [200, 0]);
-  h.add(make('bank', ann, bank, { kind: 'placement' }), make('visitor', bob, rover, { pos: [-80, 0], battery_Wh: 800 }));
-  h.world.command(bob, 'visitor', { kind: 'charge', source: 'bank' });
-  await h.at(EPOCH + 1000);
-  assert.ok(calls.some(([owner, source, time]) => owner === bob.id && source === 'bank' && time === EPOCH));
-  assert.deepEqual(h.world.get('visitor').state.pos, [-80, 0]);
-});

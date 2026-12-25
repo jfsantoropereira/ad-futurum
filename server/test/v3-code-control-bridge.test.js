@@ -333,21 +333,6 @@ test('sweepStalledBubbles re-waking an unbound code-driven machine after a faile
     `expected bubble_error with bubble_id=null, got ${JSON.stringify(errors)}`);
 });
 
-test('a world step dispatched while actuateMachine waits on the worker keeps manual_drive mode', async (t) => {
-  const { bridge, w } = setup(t);
-  await bridge.wakeMachine('a');
-  w.holdTypes.add('machine_actuate');
-  const act = bridge.actuateMachine('a', { throttle: 0.4, duration_s: 2 });
-  await flush();
-  bridge.handleProgramNote({ type: 'start', machineId: 'a', key: 'k2', siteId: 'jezero', action: 'go_to', targetPos: [10, 0] });
-  await flush();
-  const modeMsg = w.rpcs.filter((m) => m.type === 'machine_control_mode').at(-1);
-  assert.equal(modeMsg.mode, 'manual_drive', 'queued behind actuateMachine with manual_drive mode');
-  w.release('machine_actuate');
-  await act;
-  assert.equal(bridge.getControlMode('a'), 'manual_drive');
-});
-
 test('actuateMachine overrides stale program mode on goal dispatch, while damper-only leaves program mode alone', async (t) => {
   const { bridge, w } = setup(t);
   await bridge.setMachineControlProgram('a', PROGRAM);

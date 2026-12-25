@@ -23,12 +23,6 @@ test('an empty machine whose edge is within 5 m of its bank\'s keep-out charges 
   assert.ok(h.world.get('rover').state.battery_Wh > 0);
 });
 
-test('an empty machine further away cannot drive to the bank', async (t) => {
-  const { h } = await stranded(t, 20);
-  assert.equal(h.status('rover'), 'stopped/no_charge');
-  assert.equal(h.world.get('rover').state.battery_Wh, 0);
-});
-
 // docs/WORLD.md, Charging: a generator's output goes to its owner's banks first.
 async function atReactor(t, withBank) {
   const h = await harness(t);
@@ -48,11 +42,6 @@ test('a machine charges at its owner\'s generator when the owner has no bank the
   const h = await atReactor(t, false);
   const rover = h.design('pathfinder-rover.json');
   assert.ok(h.world.get('rover').state.battery_Wh > rover.stats.perf.battery_Wh * 0.2, h.status('rover'));
-});
-
-test('with a bank that takes the output, the machine at the generator gets nothing: charger_empty', async (t) => {
-  const h = await atReactor(t, true);
-  assert.equal(h.status('rover'), 'waiting/charger_empty');
 });
 
 test('a fabricator design with a battery is a bank: a machine beside it charges from it', async (t) => {

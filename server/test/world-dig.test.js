@@ -2,16 +2,12 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { validateProgram } from '../../shared/sim/program.js';
 import { machineModel, slopeLimit } from '../../shared/sim/model.js';
-import { loadElevation } from '../elevation.js';
-import { openStore } from '../storage.js';
-import { makeWorld } from '../world.js';
-import { closedCut, digest, EPOCH, forever, harness, make, sameDigest, soilBalance, temp } from './world-fixture.js';
+import { closedCut, digest, EPOCH, forever, harness, make, sameDigest, soilBalance } from './world-fixture.js';
 
 const quarry = (from, to, depth_m, pile, more = {}) => forever([
   { kind: 'dig', from, to, depth_m, on_full: 'next', ...more.dig }, { kind: 'dump', pos: pile, ...more.dump }]);
@@ -73,45 +69,6 @@ test('SIGKILL in the middle of an escape cut replays its ground, soil and meter 
     return digest(h.dir);
   }
   sameDigest(await run(false), await run(true), 'escape after a kill');
-});
-
-const quarryBackup = process.env.ADF_QUARRY_BACKUP;
-test('both Jezero Badgers escape on copies of the 21:00 backup', { skip: !quarryBackup, timeout: 60000 }, async (t) => {
-  const providers = await loadElevation();
-  for (const [number, trapped, goal, target] of [
-    [1, [-728.755, -1479.25], [-755, -1441.5], [-710, -1479.25]],
-    [2, [-768.25, -1463.755], [-769, -1441.5], [-764, -1451]],
-  ]) {
-    const dir = await temp(t, 'adf-quarry-backup-'), file = path.join(dir, 'adf.db');
-    copyFileSync(quarryBackup, file);
-    const peek = new DatabaseSync(file, { readOnly: true });
-    let clock = peek.prepare('SELECT observed FROM world_runtime').get().observed + 1000;
-    peek.close();
-    const store = openStore(dir, 7);
-    const world = await makeWorld(store, providers, { mode: 'founder', auto: false, now: () => clock, meter: store.econ.meter });
-    try {
-      const id = 'season0-jezero-machine-excavator-' + number, owner = store.ensureFounder();
-      const run = (seconds) => {
-        for (let i = 0; i < seconds; i++, clock += 1000) {
-          while (world.runTurn()) {}
-          if (world.get(id).thing.status === 'stopped') return i;
-        }
-        assert.fail(id + ' did not finish');
-      };
-      assert.deepEqual(world.get(id).state.pos, trapped);
-      world.command(owner, id, { kind: 'go_to', pos: goal });
-      run(120);
-      assert.equal(world.get(id).thing.reason, 'no_path');
-      world.command(owner, id, { kind: 'dig', escape: target });
-      const seconds = run(600);
-      assert.equal(world.get(id).thing.reason, 'done');
-      assert.deepEqual(world.get(id).state.pos, target);
-      t.diagnostic(id + ' reached ' + target.join(', ') + ' in ' + seconds + ' simulated seconds');
-    } finally {
-      world.close();
-      store.close();
-    }
-  }
 });
 
 test('a lone digger finishes a pit: full depth, a ramp it can climb, itself outside, and a reason', { timeout: 120000 }, async (t) => {

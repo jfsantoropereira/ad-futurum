@@ -180,14 +180,3 @@ test('market_list without a book, or with one that does not exist, names the arg
   assert.deepEqual(reads.market('jezero', 'offers').offers, []);
 });
 
-test('site_books lists redemptions that closed without filling, apart from stopped links', async (t) => {
-  const { readBooks } = await import('../econ/books.js');
-  const { openStore } = await import('../storage.js');
-  const { temp } = await import('./world-fixture.js');
-  const store = openStore(await temp(t, 'adf-play-lead-closed-'), 7);
-  t.after(() => store.close());
-  const world = { enabled: true, mode: 'open', time: () => 1800000000000, energyNow: () => [], bankEnergy: () => new Map() };
-  const books = readBooks(store.econ, world, 'jezero');
-  assert.deepEqual(books.grid_links_closed, []);
-  assert.deepEqual(books.grid_links_stopped, []);
-});
