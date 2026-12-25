@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import test from 'node:test';
-import { makeReadBudget } from '../read-budget.js';
+import { makeReadBudget, READ_CEILING } from '../read-budget.js';
 import { fixture } from './fixture.js';
 
 // A tool reply's JSON: a refusal's data, or the text a reply is sent as.
@@ -88,6 +88,17 @@ test('a ceiling a second is shared out: a refused read uses none of it, and one 
   assert.equal(run('192.0.2.99'), 'ok');
   // Reads from the database have no ceiling at all.
   for (let i = 0; i < 5000; i++) budget.run({ ip: '192.0.2.200' }, () => {}, 'design');
+});
+
+test('the mineral assay is given sixty times a second at most, to all readers together', () => {
+  assert.equal(READ_CEILING.minerals, 60);
+  const budget = makeReadBudget({ clock: () => 0, now: () => 0 });
+  // Four groups, a quarter each: the server's own ceiling, as it runs.
+  let given = 0;
+  for (let i = 0; i < 100; i++) for (let g = 0; g < 4; g++) {
+    try { budget.run({ ip: '203.0.113.' + g }, () => {}, 'minerals'); given++; } catch (error) { assert.ok(['read_budget', 'overloaded'].includes(error.message), error.message); }
+  }
+  assert.equal(given, 60);
 });
 
 test('the floors are one pool taken in turn: all readers together get the server\'s rate, however many groups there are', () => {

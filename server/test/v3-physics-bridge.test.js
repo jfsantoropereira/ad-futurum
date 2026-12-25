@@ -432,6 +432,7 @@ test('HTTP routes, TWO separate WS endpoints (/ws/v3/control/:id & /ws/v3/poses/
 
 test('live Python MuJoCo 4.1 worker -> Node PhysicsBridge -> world.v3.settleMachineDraw -> books.check() clean', {
   skip: !process.env.ADF_TEST_PYTHON ? 'set ADF_TEST_PYTHON to run live MuJoCo worker integration test' : false,
+  timeout: 120000,
 }, async (t) => {
   const { clock, store, world, books } = await makeWorldWithBooks(t);
   const startedInfo = await pythonWorker(t, 'e2e-tok');

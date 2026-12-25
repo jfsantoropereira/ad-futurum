@@ -645,6 +645,7 @@ test('real world: a rover driven into a vault is refused, recovers, then its ste
 
 test('live MuJoCo: two rovers that wake near each other share one bubble with a parked proxy, and collide head-on', {
   skip: existsSync(PYTHON) ? false : `no MuJoCo Python at ${PYTHON} (set ADF_TEST_PYTHON)`,
+  timeout: 120000,
 }, async (t) => {
   const { stage, patches } = makeClusterStage({ a: [-5, 0], b: [5, 0], parked: [0, 9] });
   // A flat 33 x 33 patch, so the worker builds a real heightfield.

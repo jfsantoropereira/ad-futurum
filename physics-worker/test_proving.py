@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import Any
 
@@ -36,6 +37,20 @@ sys.path.insert(0, HERE)
 import proving as P  # noqa: E402
 import test_suspension as ts  # noqa: E402
 from bubble import PhysicsBubble  # noqa: E402
+
+# How long one run of the course may take, and what a live bubble must keep up while runs go on beside it.
+RUN_BUDGET_MS = 2000.0
+LIVE_MIN_HZ = 25.0
+
+
+def _queued_ms() -> float:
+    """How long this thread has stood ready while other programs had the CPU (Linux; 0 elsewhere)."""
+    try:
+        with open("/proc/thread-self/schedstat", encoding="ascii") as fh:
+            return int(fh.read().split()[1]) / 1e6
+    except (OSError, IndexError):
+        return 0.0
+
 
 _NODE_COURSE = r"""
 import { writeFileSync } from 'node:fs';
@@ -141,7 +156,12 @@ class TestProvingEngine(unittest.TestCase):
 
     def run_course(self, design: dict[str, Any], lp: Any = None, terrain: Any = "course") -> dict[str, Any]:
         cfg = self.course if terrain == "course" else terrain
+        queued, start = _queued_ms(), time.perf_counter()
         r = P.run_proving(design, terrain_cfg=cfg, link_physics=lp)
+        # Work and waiting of the run's own. Time queued behind other programs is left out: on a busy host it alone passes the limit.
+        own_ms = (time.perf_counter() - start) * 1000.0 - (_queued_ms() - queued)
+        # (The digger works both banks besides: 2.2 s of its own on a busy host, where the others take about one.)
+        self.assertLess(own_ms, RUN_BUDGET_MS * (2 if r["checks"]["dig_bank"]["applicable"] else 1), design.get("name"))
         json.dumps(r)  # plain JSON, nothing numpy-only
         return r
 
@@ -399,20 +419,23 @@ class TestProvingRpc(unittest.TestCase):
                     await asyncio.sleep(1.0 if mode == "process" else 0.5)  # process pool: let the workers finish starting
 
                     ticks = [rec.bubble.tick]  # the live bubble's clock at the start and as each run ends
+                    t0 = time.perf_counter()
                     for i, (d, lp, _) in enumerate(jobs):
                         await ws.send(json.dumps({"type": "proving_run", "req_id": f"p{i}", "design": d, "link_physics": lp,
                                                   "course_version": "pg-v35-1", "seed": 0, "replay_hz": 10}))
                     # The reader is not blocked by the runs: a ping is answered at once.
+                    tp = time.perf_counter()
                     await ws.send(json.dumps({"type": "ping", "req_id": "ping"}))
                     results: dict[str, Any] = {}
-                    runs_before_ping = None
+                    runs_before_ping = ping_ms = None
                     while len(results) < len(jobs):
                         msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
                         if msg.get("req_id") == "ping":
-                            runs_before_ping = len(results)
+                            runs_before_ping, ping_ms = len(results), (time.perf_counter() - tp) * 1000.0
                         elif msg.get("type") in ("proving_result", "bubble_error") and str(msg.get("req_id", "")).startswith("p"):
                             results[msg["req_id"]] = msg
                             ticks.append(rec.bubble.tick)
+                    live_hz = (ticks[-1] - ticks[0]) / (time.perf_counter() - t0)
                     # A bad request answers bubble_error, not a stored failing proof.
                     await ws.send(json.dumps({"type": "proving_run", "req_id": "bad", "design": "nope"}))
                     while True:
@@ -420,7 +443,7 @@ class TestProvingRpc(unittest.TestCase):
                         if msg.get("req_id") == "bad":
                             out["bad"] = msg
                             break
-                    out.update(results=results, runs_before_ping=runs_before_ping, ticks=ticks,
+                    out.update(results=results, runs_before_ping=runs_before_ping, ping_ms=ping_ms, ticks=ticks, live_hz=live_hz,
                                peak=srv.proving_peak, runs=srv.proving_runs)
             finally:
                 await srv.stop()
@@ -441,11 +464,15 @@ class TestProvingRpc(unittest.TestCase):
         self.assertIn("design", out["bad"]["error"])
         self.assertEqual(out["peak"], 2, "two runs at once, never more")
         self.assertEqual(out["runs"], 5)
-        # Order, not speed, so that a busy host changes nothing.
         self.assertEqual(out["runs_before_ping"], 0, "the ping is answered before any run ends")
         ticks = out["ticks"]
         self.assertGreater(ticks[1], ticks[0], "the live bubble goes on while the runs go")
         self.assertGreater(ticks[-1], ticks[1])
+        # And it keeps real time: 50 ticks a second. A busy host has been seen to bring it down to 38, so half of real time is the limit.
+        self.assertGreater(out["live_hz"], LIVE_MIN_HZ)
+        self.assertLess(out["ping_ms"], 250.0)
+        for r in res.values():
+            self.assertLess(r["wall_ms"], 2.5 * RUN_BUDGET_MS)
 
 
 if __name__ == "__main__":

@@ -77,6 +77,8 @@ test('ADF_WORLD=off: no engine, no terrain grids read, and everything else works
   const server = await fixture(t, { elevationDir: '/nonexistent/grids', env: { ...process.env, ADF_ADMIN_KEY: ADMIN } });
   const { token } = await server.signup('OFFMODE');
   assert.equal((await server.json('/api/world')).season, 1);
+  assert.ok(Array.isArray((await server.json('/api/sites/jezero/placements')).placements));
+  assert.equal((await server.json('/api/me', { token })).player.name, 'OFFMODE');
   assert.equal(typeof (await server.json('/api/designs', { method: 'POST', token, body: { design: crate } })).id, 'string');
   for (const route of ['/api/sites/jezero/snapshot', '/api/sites/jezero/events?x=0&z=0', '/api/sites/jezero/changes', '/api/sites/jezero/scan?x=0&z=0',
     '/api/sites/jezero/tiles?x=0&z=0', '/api/sites/jezero/things?x=0&z=0', '/api/sites/jezero/land', '/api/sites/jezero/landed', '/api/machines', '/api/machines/abc', '/api/land',

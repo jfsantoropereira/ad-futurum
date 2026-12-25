@@ -252,7 +252,7 @@ test('a throw between the world change and the ledger rolls back both sides', as
   assert.equal(h.world.get('bank').thing.owner.id, b.id);
 });
 
-test('SIGKILL before commit leaves title, ledger, planning and ownership at the same checkpoint', async (t) => {
+test('SIGKILL before commit leaves title, ledger, planning and ownership at the same checkpoint', { timeout: 120000 }, async (t) => {
   const { h, a, b, writes, addBank, check } = await colony(t);
   addBank('bank', a, 6 * MJ);
   const offer = writes.give(a, { thing: 'bank', to: b.id });

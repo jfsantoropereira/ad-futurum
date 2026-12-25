@@ -156,6 +156,7 @@ test('adf/1 rover and flyer flow end-to-end via MCP: validate -> save -> prove -
   // (v3-proving.test.js runs the course itself.)
   server.proveDesign(savedRover.id);
   assert.equal((await callJson('design_get', { id: savedRover.id })).can_ship, true);
+  assert.equal((await callJson('design_validate', { design: ADF1_ROVER })).can_ship, true, 'the proof holds for a draft of the same content');
 
   // 3. Validate & save adf/1 methalox flyer
   const valFlyer = await callJson('design_validate', { design: ADF1_FLYER });

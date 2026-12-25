@@ -210,8 +210,9 @@ test('validateIncomingDesign and validateIncomingDesignAsync reject new adf/0 ve
   assert.equal(validateIncomingDesign(adf0Structure).stats.ok, true);
   assert.equal(validateIncomingDesign(adf0Machine).stats.ok, true);
   assert.equal(validateIncomingDesign(adf0OmittedKind).stats.ok, true);
-  await buildAdf1(adf1Vehicle);
-  const v1 = await validateIncomingDesignAsync(adf1Vehicle);
+  const rover = { ...adf1Vehicle, name: 'Suspension Rover, checked' };
+  await buildAdf1(rover);
+  const v1 = await validateIncomingDesignAsync(rover);
   assert.equal(v1.stats.ok, true, v1.stats.errors.join('\n'));
 });
 
@@ -262,8 +263,10 @@ test('HTTP and MCP reject new adf/0 vehicles with actionable error while allowin
   }
 
   // New adf/1 vehicle validates and saves cleanly over HTTP and MCP.
+  // Only the kernel is loaded ahead, by a design of its own. The vehicle has never been built when the server
+  // is asked to check and save it, so both happen within the 5 s a player gets.
   const renamed = { ...adf1Vehicle, name: 'Stage2 Suspension Rover MCP' };
-  for (const design of [adf1Vehicle, renamed]) await buildAdf1(design);
+  await buildAdf1({ format: 'adf/1', name: 'Kernel warm-up', kind: 'structure', links: [{ id: 'crate', root: true, solids: [{ id: 'crate', material: 'aluminum', cad: { op: 'box', size: [1, 1, 1] } }] }] });
   const v1HttpVal = await f.json('/api/designs/validate', { method: 'POST', body: { design: adf1Vehicle } }, 200);
   assert.equal(v1HttpVal.ok, true, JSON.stringify(v1HttpVal.errors));
   const v1HttpSave = await f.json('/api/designs', { method: 'POST', token, body: { design: adf1Vehicle } }, 200);

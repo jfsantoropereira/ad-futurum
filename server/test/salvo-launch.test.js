@@ -366,9 +366,24 @@ async function stepped(t) {
     });
   };
   return {
-    store, game, start, closes, load,
+    store, game, start_ms: start, closes, load,
     ships: (player) => game.ships(player),
     launch: (player, transit_seconds) => { store.setLaunchConfig({ transit_seconds }); return game.launchSalvo(player, now); },
+    /** Leaves the job to its own timer, which moves only with `run`. */
+    async start() {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      t.after(() => landing.stop());
+      landing.start();
+      await landing.ready;
+      await yieldTurn();
+    },
+    async run(to) {
+      const by = to - now;
+      now = to;
+      while (world.runTurn()) await yieldTurn();
+      t.mock.timers.tick(by);
+      await yieldTurn();
+    },
     /** The clock moves on, the world catches up, and the landing job looks at both of its lists. */
     async step(to) {
       now = to;
@@ -387,11 +402,11 @@ test('pending on-demand transit never clobbers window close and window close nev
   for (const player of [a, b, c]) s.load(player, 1);
   await s.launch(a, 600);
   const launchedB = await s.launch(b, 2 * 3600), arrivesB = launchedB.lands_at_ms, spotB = launchedB.launched[0].spot;
-  assert.equal(arrivesB, s.start + 2 * HOUR);
+  assert.equal(arrivesB, s.start_ms + 2 * HOUR);
 
-  assert.equal((await s.step(s.start + 599000)).status, 'waiting');
+  assert.equal((await s.step(s.start_ms + 599000)).status, 'waiting');
   assert.equal(s.ships(a).ships[0].status, 'in_transit');
-  assert.equal((await s.step(s.start + 600000)).status, 'waiting', 'a transit that lands does not close the window');
+  assert.equal((await s.step(s.start_ms + 600000)).status, 'waiting', 'a transit that lands does not close the window');
   assert.equal(s.ships(a).ships[0].status, 'landed');
   assert.equal(s.ships(c).ships[0].landed, false);
 
@@ -409,6 +424,29 @@ test('pending on-demand transit never clobbers window close and window close nev
   await s.step(arrivesB);
   const landedB = s.ships(b).ships[0];
   assert.deepEqual([landedB.status, landedB.landing_plot.spot, landedB.landed_at_ms], ['landed', spotB, arrivesB]);
+});
+
+test('the landing job waits for the window and for each transit by itself, whichever comes first', async (t) => {
+  const s = await stepped(t);
+  const [a, b, c] = ['Before', 'After', 'Never Launched'].map((name) => s.store.createPlayer(name));
+  for (const player of [a, b, c]) s.load(player, 1);
+  // Started an hour before the close with nothing in transit: the first thing it waits for is the close.
+  await s.start();
+  await s.launch(a, 600);
+  await s.launch(b, 2 * 3600);
+  await s.run(s.start_ms);
+  const landed = () => [a, b, c].map((player) => s.ships(player).ships[0].landed);
+  assert.deepEqual(landed(), [false, false, false]);
+  await s.run(s.start_ms + 599000);
+  assert.deepEqual(landed(), [false, false, false]);
+  await s.run(s.start_ms + 600000);
+  assert.deepEqual(landed(), [true, false, false]);
+  await s.run(s.closes - 1000);
+  assert.deepEqual(landed(), [true, false, false]);
+  await s.run(s.closes + 60000);
+  assert.deepEqual(landed(), [true, false, true], 'the close lands the ship nobody launched, with no other call');
+  await s.run(s.start_ms + 2 * HOUR);
+  assert.deepEqual(landed(), [true, true, true]);
 });
 
 test('window-landed or legacy 3-landed account enters cooldown and receives salvo 2 instead of stranding', async (t) => {

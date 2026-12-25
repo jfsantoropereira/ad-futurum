@@ -22,6 +22,10 @@ import {
   normalizeWheelFriction,
   tireSolref,
   TIRE_SOLREF_LIMITS,
+  DEFAULT_SUSPENSION_DAMPING_RATIO,
+  DAMPER_LIMITS,
+  DRILL_LIMITS,
+  DIG_BREACH_DEFAULTS,
 } from './contract.js';
 import {
   CTRL_FRAME_BYTES,
@@ -654,6 +658,9 @@ describe('Wave 2 frozen contracts (dampers, drills, actuate, adf-ctrl/1)', () =>
   }
 
   it('validates Mode A joint dampers, Mode B spatial tendon dampers, and rejects bypasses', () => {
+    // The limits the physics worker shares.
+    assert.deepEqual([DEFAULT_SUSPENSION_DAMPING_RATIO, DAMPER_LIMITS.max_damping, DRILL_LIMITS.min_radius_m, DIG_BREACH_DEFAULTS.min_breach_m], [0.65, 5000, 0.04, 0.03]);
+
     const ok = validateAdf1Structure(damperDrillRover());
     assert.equal(ok.ok, true, `unexpected errors: ${ok.errors.join('; ')}`);
 
