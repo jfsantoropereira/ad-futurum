@@ -4,6 +4,7 @@
 // and lossless ISO 10303-21 `.step` assembly bytes with strict `.delete()` hygiene.
 
 import { isMainThread, parentPort } from 'node:worker_threads';
+import { deserialize, getHeapStatistics, serialize } from 'node:v8';
 import * as replicad from 'replicad';
 import {
   MATERIALS,
@@ -33,12 +34,24 @@ import {
   rotateInertia3x3,
 } from './inertia.js';
 import { buildLinkColliders } from './collision.js';
+import { GeometryCache, contentKey } from './geometry-cache.js';
 import {
   computeForwardKinematics,
   expandWorldBBox,
   finalizeBBox,
   mat3Vec,
 } from './kinematics.js';
+
+/**
+ * This thread's own memory: its JavaScript heap, plus everything V8 holds outside the heap for
+ * it, which already includes the WASM memory of both kernels. Not `process.memoryUsage().rss`:
+ * that is the whole server's, so a server past the pool's limit lost a worker, with its loaded
+ * kernel, after every single job.
+ */
+function ownMemoryBytes() {
+  const { total_heap_size, external_memory } = getHeapStatistics();
+  return total_heap_size + external_memory;
+}
 
 function flatToRows3x3(m) {
   return [
@@ -250,8 +263,11 @@ function componentPhysics(comp) {
   };
 }
 
+const sharedGeometry = new GeometryCache();
+
 /**
  * Evaluate a resolved `adf/1` design directly inside the current thread using OCCT WASM.
+ * Solids and hulls seen before come from this thread's cache, or from `options.geometryCache`.
  */
 export async function evaluateDesignInThread(resolved, options = {}) {
   const { oc } = await initCadKernel();
@@ -259,6 +275,7 @@ export async function evaluateDesignInThread(resolved, options = {}) {
   const includeMeshes = options.includeMeshes !== false;
   const meshTolerance = options.meshTolerance ?? 0.015;
   const angularTolerance = options.angularTolerance ?? 0.3;
+  const geometry = options.geometryCache ?? sharedGeometry;
 
   const deployedPoses = computeForwardKinematics(resolved, 'deployed');
   const stowedPoses = computeForwardKinematics(resolved, 'stowed');
@@ -292,6 +309,7 @@ export async function evaluateDesignInThread(resolved, options = {}) {
     for (const link of resolved.links) {
       const inertiaItems = [];
       const builtSolids = [];
+      const meshKeys = [];
       const solidMeshes = [];
       let linkVolume = 0;
       const linkBBoxAcc = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
@@ -301,11 +319,24 @@ export async function evaluateDesignInThread(resolved, options = {}) {
       for (let si = 0; si < link.solids.length; si++) {
         const solid = link.solids[si];
         const mat = MATERIALS[solid.material] ?? MATERIALS.steel;
-        const shape = buildCadShape(oc, solid.cad);
+        // All that the box and the mesh come from; the mass also needs the density.
+        const meshKey = contentKey(solid.cad, meshTolerance, angularTolerance);
+        const solidKey = contentKey('solid', meshKey, mat.density);
+        meshKeys.push(meshKey);
+        let made = geometry.get(solidKey);
+        const placing = includeStep && deployedPose;
+        const shape = made && !placing ? null : buildCadShape(oc, solid.cad);
         try {
-          const phys = extractShapeInertia(oc, shape, mat.density);
-          const bbox = shapeBoundingBox(shape);
-          const mesh = tessellateShape(shape, { tolerance: meshTolerance, angularTolerance });
+          if (!made) {
+            made = {
+              phys: extractShapeInertia(oc, shape, mat.density),
+              bbox: shapeBoundingBox(shape),
+              mesh: tessellateShape(shape, { tolerance: meshTolerance, angularTolerance }),
+            };
+            const { vertices, normals, triangles } = made.mesh;
+            geometry.set(solidKey, made, vertices.byteLength + normals.byteLength + triangles.byteLength);
+          }
+          const { phys, bbox, mesh } = made;
 
           linkVolume += phys.volume_m3;
           totalCostJ += phys.mass_kg * mat.energy * 1e6 * (1 + ECON.structure_manufacturing_factor);
@@ -320,19 +351,20 @@ export async function evaluateDesignInThread(resolved, options = {}) {
             if (bbox.max[k] > linkBBoxAcc.max[k]) linkBBoxAcc.max[k] = bbox.max[k];
           }
 
-          builtSolids.push({ solid, mesh, bbox });
+          builtSolids.push({ solid: { cad: solid.cad }, mesh, bbox });
           if (includeMeshes) {
             solidMeshes.push({
               id: solid.id ?? `${link.id}_solid_${si}`,
               material: solid.material,
               color: solid.color ?? mat.color,
-              vertices: mesh.vertices,
-              normals: mesh.normals,
-              triangles: mesh.triangles,
+              // Copies: the worker gives these buffers away, and the cache keeps its own.
+              vertices: mesh.vertices.slice(),
+              normals: mesh.normals.slice(),
+              triangles: mesh.triangles.slice(),
             });
           }
 
-          if (includeStep && deployedPose) {
+          if (placing) {
             const placed = transformShapeForStep(oc, shape, deployedPose);
             stepEntries.push({
               shape: placed,
@@ -373,7 +405,15 @@ export async function evaluateDesignInThread(resolved, options = {}) {
       }
 
       const combined = combineInertias(inertiaItems);
-      const collider_hulls = await buildLinkColliders(oc, link, builtSolids);
+      // Given only what the key holds, so nothing else about the link can change the hulls.
+      // Kept packed: exact, of known size, and every reader unpacks a copy of its own.
+      const hullKey = contentKey('hulls', link.collision, meshKeys);
+      let packedHulls = geometry.get(hullKey);
+      if (!packedHulls) {
+        packedHulls = serialize(await buildLinkColliders(oc, { collision: link.collision }, builtSolids));
+        geometry.set(hullKey, packedHulls, packedHulls.byteLength);
+      }
+      const collider_hulls = deserialize(packedHulls);
       const linkBBox = finalizeBBox(linkBBoxAcc);
 
       if (deployedPose) {
@@ -430,7 +470,7 @@ export async function evaluateDesignInThread(resolved, options = {}) {
       battery_Wh: totalBatteryWh,
       drive_W: totalDriveW,
       stepBytes,
-      rssBytes: process.memoryUsage().rss,
+      rssBytes: ownMemoryBytes(),
     };
   } finally {
     for (const entry of stepEntries) {
@@ -445,7 +485,7 @@ if (!isMainThread && parentPort) {
     try {
       if (type === 'ping') {
         await initCadKernel();
-        parentPort.postMessage({ id, ok: true, result: { ready: true }, rssBytes: process.memoryUsage().rss });
+        parentPort.postMessage({ id, ok: true, result: { ready: true }, rssBytes: ownMemoryBytes() });
         return;
       }
       if (type === 'evaluate') {
@@ -469,7 +509,7 @@ if (!isMainThread && parentPort) {
         ok: false,
         error: err?.message ?? String(err),
         stack: err?.stack,
-        rssBytes: process.memoryUsage().rss,
+        rssBytes: ownMemoryBytes(),
       });
     }
   });
