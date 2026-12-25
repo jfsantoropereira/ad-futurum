@@ -13,6 +13,7 @@
 //   - WebSockets (TWO separate WebSocketServer instances — NEVER shared!):
 //       /ws/v3/control/:machineId  (50 Hz authenticated 88 B binary control + 380 B obs)
 //       /ws/v3/poses/:site         (20 Hz lightweight WebGL pose fan-out)
+//                                  (`?marks=1`: paced by the page's answers, pose-feed.js)
 //   - MCP tools:
 //       bubble_status, machine_control_mode, machine_ml_endpoint,
 //       machine_telemetry, machine_actuate, machine_set_damping, machine_control_program
@@ -35,6 +36,7 @@ import {
   validateControlProgram,
 } from '../../shared/v3/worker-protocol.js';
 import { createPhysicsBridge, isProvingId } from '../physics-bridge.js';
+import { createPoseFeed } from './pose-feed.js';
 
 export const MCP_WRITES = ['machine_control_mode', 'machine_actuate', 'machine_set_damping', 'machine_control_program'];
 
@@ -693,16 +695,23 @@ export function attachUpgrade(server, ctx) {
   poseWss.on('connection', (ws, _req, meta) => {
     const { site } = meta;
     trackAdd(poseBySite, site, ws);
+    // Pages that open the stream with `?marks=1` get a feed paced by their answers; others all that Node can pass on.
+    const feed = meta.marks ? createPoseFeed(ws) : null;
     const unsubscribe = bridge.subscribeSitePoses(site, (poseFrame) => {
       if (ws.readyState !== ws.OPEN) return;
-      // Drop stale pose frames for slow browser clients instead of building latency
-      if (ws.bufferedAmount > POSE_BACKPRESSURE_BYTES) return;
-      ws.send(JSON.stringify(poseFrame));
+      if (feed) feed.push(poseFrame);
+      else {
+        // Drop stale pose frames for slow browser clients instead of building latency
+        if (ws.bufferedAmount > POSE_BACKPRESSURE_BYTES) return;
+        ws.send(JSON.stringify(poseFrame));
+      }
       if (poseFrame?.type === 'proving_closed') ws.close(1000, 'proving_closed');
     });
+    if (feed) ws.on('message', (data) => feed.answer(Number(data)));
     const cleanup = () => {
       trackDel(poseBySite, site, ws);
       unsubscribe();
+      feed?.clear();
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);
@@ -795,7 +804,7 @@ export function attachUpgrade(server, ctx) {
           return;
         }
         poseWss.handleUpgrade(req, socket, head, (ws) => {
-          poseWss.emit('connection', ws, req, { site });
+          poseWss.emit('connection', ws, req, { site, marks: urlObj.searchParams.get('marks') === '1' });
         });
         return;
       }

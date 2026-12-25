@@ -82,6 +82,7 @@ import { unpackPlan } from '@shared/sim/state.js';
 import { biteBounds, GRADED, PAVED } from '@shared/ground.js';
 import { expandParts, computeDesign } from '@shared/design.js';
 import { isAdf1 } from '@shared/v3/contract.js';
+import { openPoseSocket } from '../../poseSocket.js';
 import { disposeDesignObject, acquireAdf1Template, cloneAdf1Instance, releaseAdf1Template } from '../../design/buildMesh.js';
 import { buildOutlineHulls } from '../../gfx/light.js';
 import { makeKit, soup, soupGeometry } from './baseKits.js';
@@ -200,7 +201,7 @@ function shared() {
 export function createV3PosePlayer({
   site,
   url = null,
-  socketOf = (wsUrl) => (typeof WebSocket !== 'undefined' ? new WebSocket(wsUrl) : null),
+  socketOf = (wsUrl) => (typeof WebSocket !== 'undefined' ? openPoseSocket(wsUrl) : null),
   interpWindowMs = 50,
   liveTimeoutMs = 2500,
   eagerConnect = false,
