@@ -1,7 +1,8 @@
 // Pooled Node `worker_threads` manager for the OCCT 8.0 WASM CAD kernel.
 // Enforces `ADF1_LIMITS.cad_timeout_ms` (5000 ms) per evaluation, counted from enqueue so
 // a job cannot wait in the queue forever, caps the queue (`maxQueue`, refusing with a
-// 503 `cad_busy` error beyond it), and recycles any worker whose RSS exceeds 512 MB.
+// 503 `cad_busy` error beyond it), and recycles any worker whose own memory (what the worker
+// reports as `rssBytes`, not the size of the whole process) exceeds 512 MB.
 
 import { Worker } from 'node:worker_threads';
 import os from 'node:os';

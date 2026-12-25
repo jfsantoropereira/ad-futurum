@@ -4,6 +4,7 @@
 // and lossless ISO 10303-21 `.step` assembly bytes with strict `.delete()` hygiene.
 
 import { isMainThread, parentPort } from 'node:worker_threads';
+import { getHeapStatistics } from 'node:v8';
 import * as replicad from 'replicad';
 import {
   MATERIALS,
@@ -39,6 +40,17 @@ import {
   finalizeBBox,
   mat3Vec,
 } from './kinematics.js';
+
+/**
+ * This thread's own memory: its JavaScript heap, plus everything V8 holds outside the heap for
+ * it, which already includes the WASM memory of both kernels. Not `process.memoryUsage().rss`:
+ * that is the whole server's, so a server past the pool's limit lost a worker, with its loaded
+ * kernel, after every single job.
+ */
+function ownMemoryBytes() {
+  const { total_heap_size, external_memory } = getHeapStatistics();
+  return total_heap_size + external_memory;
+}
 
 function flatToRows3x3(m) {
   return [
@@ -430,7 +442,7 @@ export async function evaluateDesignInThread(resolved, options = {}) {
       battery_Wh: totalBatteryWh,
       drive_W: totalDriveW,
       stepBytes,
-      rssBytes: process.memoryUsage().rss,
+      rssBytes: ownMemoryBytes(),
     };
   } finally {
     for (const entry of stepEntries) {
@@ -445,7 +457,7 @@ if (!isMainThread && parentPort) {
     try {
       if (type === 'ping') {
         await initCadKernel();
-        parentPort.postMessage({ id, ok: true, result: { ready: true }, rssBytes: process.memoryUsage().rss });
+        parentPort.postMessage({ id, ok: true, result: { ready: true }, rssBytes: ownMemoryBytes() });
         return;
       }
       if (type === 'evaluate') {
@@ -469,7 +481,7 @@ if (!isMainThread && parentPort) {
         ok: false,
         error: err?.message ?? String(err),
         stack: err?.stack,
-        rssBytes: process.memoryUsage().rss,
+        rssBytes: ownMemoryBytes(),
       });
     }
   });

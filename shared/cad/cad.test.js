@@ -243,4 +243,31 @@ describe('Orch 1: Parametric B-Rep CAD Kernel & Exact 3x3 Inertia', () => {
       await pool.close();
     }
   });
+
+  it('keeps a worker however large the rest of the process is', async () => {
+    const cube = validateAdf1Structure({
+      format: ADF1_FORMAT,
+      name: 'Cube',
+      links: [{ id: 'base', root: true, solids: [{ material: 'steel', cad: { op: 'box', size: [0.2, 0.2, 0.2] } }] }],
+    }).resolved;
+    const opts = { includeStep: false, includeMeshes: false };
+    const mb = 1024 * 1024;
+    const pool = new CadWorkerPool({ maxWorkers: 1 });
+    try {
+      await pool.evaluate(cube, opts);
+      const [before] = pool.stats().rssBytes;
+      assert.ok(before > 64 * mb, `the kernel's WASM memory must be counted, got ${before}`);
+
+      // The server's own data, not the worker's.
+      const ballast = Buffer.alloc(200 * mb, 1);
+      pool.maxRssBytes = before + 100 * mb;
+      await pool.evaluate(cube, opts);
+      const { rssBytes: [after], recycled } = pool.stats();
+      assert.equal(ballast.length, 200 * mb);
+      assert.equal(recycled, 0);
+      assert.ok(after < before + 100 * mb, `reported ${after} after ${before}`);
+    } finally {
+      await pool.close();
+    }
+  });
 });
