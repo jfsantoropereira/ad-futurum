@@ -7,6 +7,7 @@ import './proving.css';
 import { createSky, SKY_LOOK_GLSL } from '../mars/sky.js';
 import { createLighting } from '../../gfx/light.js';
 import { MARS_AC } from '../../gfx/looks.js';
+import { openPoseSocket } from '../../poseSocket.js';
 import { buildDesignObject, disposeDesignObject } from '../../design/buildMesh.js';
 import { createProvingTerrain, normalizeZones } from './terrain.js';
 
@@ -900,7 +901,7 @@ export async function create(ctx) {
     try {
       const pUrl = wsUrlFor(posePath);
       if (pUrl) {
-        const sock = new WebSocket(pUrl);
+        const sock = openPoseSocket(pUrl);
         poseWs = sock;
         sock.onmessage = (ev) => {
           if (token !== navToken || poseWs !== sock) return;
