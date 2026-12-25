@@ -686,8 +686,8 @@ test('live MuJoCo: two rovers that wake near each other share one bubble with a 
     if (byId.a && byId.b) track.push([byId.a[0], byId.b[0]]);
   });
   const manual = { throttle: 1, steer: 0, arm_pitch: 1.1, scoop_pitch: 0 };
-  await bridge.setControlMode('a', 'manual_drive', { manual });
-  await bridge.setControlMode('b', 'manual_drive', { manual });
+  // Both at once: on a busy host the first would otherwise get a head start and hit the other standing.
+  await Promise.all(['a', 'b'].map((id) => bridge.setControlMode(id, 'manual_drive', { manual })));
   const deadline = Date.now() + 60_000;
   while (track.length < 14 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
   assert.ok(track.length >= 14, `got ${track.length} receipts`);
